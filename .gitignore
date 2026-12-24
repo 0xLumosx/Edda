@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+
+# Ephemeral Impeccable runtime & review artifacts
+.impeccable/review/
+.impeccable/mocks/
+.impeccable/reference/
+.impeccable/questions/
+.impeccable/brief-draft.md
+.impeccable/hook.cache.json
+.impeccable/config.local.json

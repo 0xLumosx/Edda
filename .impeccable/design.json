@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-24T13:55:00.000Z",
+  "title": "Design System: Bragi（布拉吉）Minimalist Fiction Studio",
+  "extensions": {
+    "colorMeta": {
+      "canvas-light": {
+        "role": "neutral",
+        "displayName": "Pure Canvas White",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#181a1f", "#343842", "#525866", "#737b8c", "#9aa1b0", "#c5cbd5", "#eaedf1", "#ffffff"]
+      },
+      "sidebar-light": {
+        "role": "neutral",
+        "displayName": "Mist Gray Sidebar",
+        "canonical": "#f7f8fa",
+        "tonalRamp": ["#17191f", "#313640", "#4e5460", "#6e7685", "#969eab", "#c2c8d2", "#e6e9ef", "#f7f8fa"]
+      },
+      "accent-charcoal": {
+        "role": "primary",
+        "displayName": "Graphite Charcoal",
+        "canonical": "#181a1f",
+        "tonalRamp": ["#0b0c0e", "#181a1f", "#2d313a", "#474d59", "#68707e", "#949ba8", "#cfd4dd", "#f2f4f7"]
+      },
+      "status-online": {
+        "role": "semantic",
+        "displayName": "Pine Online",
+        "canonical": "#1b7352",
+        "tonalRamp": ["#0b2f21", "#134d37", "#1b7352", "#2b946c", "#42b488", "#65cf9f", "#a3e4c7", "#e3f8ef"]
+      },
+      "canvas-dark": {
+        "role": "neutral",
+        "displayName": "Calm Charcoal Dark",
+        "canonical": "#141518",
+        "tonalRamp": ["#0a0b0d", "#141518", "#1e2025", "#2d3139", "#464c58", "#6f7785", "#a2a8b4", "#eceef2"]
+      }
+    },
+    "typographyMeta": {
+      "ui-brand": { "displayName": "Brand Wordmark", "purpose": "Clean sidebar/topbar Bragi wordmark." },
+      "chapter-title": { "displayName": "Chapter Heading", "purpose": "Inline-editable 28px chapter title." },
+      "prose": { "displayName": "Manuscript Prose", "purpose": "17.5px / 1.98 Noto Serif SC reading body." },
+      "ui-body": { "displayName": "UI Sans", "purpose": "Sidebar navigation, buttons, chips, and menus." },
+      "telemetry-mono": { "displayName": "Tabular Mono", "purpose": "Model IDs, latency, word count, and tok/s only." }
+    },
+    "shadows": [
+      { "name": "shadow-composer", "value": "0 4px 20px rgba(17, 19, 24, 0.06), 0 1px 3px rgba(17, 19, 24, 0.04)", "purpose": "Floating bottom prompt composer card." },
+      { "name": "shadow-popover", "value": "0 12px 32px rgba(17, 19, 24, 0.1), 0 2px 6px rgba(17, 19, 24, 0.05)", "purpose": "Model switcher, dropdowns, and slide-over drawers." }
+    ],
+    "motion": [
+      { "name": "ease", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Subtle 150ms hover and state transitions." }
+    ],
+    "breakpoints": [
+      { "name": "mobile", "value": "640px" },
+      { "name": "tablet", "value": "900px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Pill CTA",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "High-contrast monochrome charcoal pill button for starting or continuing writing.",
+      "html": "<button class=\"ds-send-btn\" type=\"button\">开始写作</button>",
+      "css": ".ds-send-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; padding: 0 16px; border-radius: 999px; border: none; background: #181a1f; color: #ffffff; font-size: 13px; font-weight: 600; cursor: pointer; } .ds-send-btn:hover { background: #2d313a; }"
+    },
+    {
+      "name": "Model Switcher Pill",
+      "kind": "nav",
+      "refersTo": "model-pill",
+      "description": "Minimalist pill displaying active weights, live status dot, and Base/LoRA tag.",
+      "html": "<button class=\"ds-model-pill\" type=\"button\"><span class=\"ds-dot-ok\"></span><strong>Bragi · 原典</strong><span class=\"ds-id\">Qwen/Qwen3-8B</span><span class=\"ds-tag\">Base</span></button>",
+      "css": ".ds-model-pill { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid #dce0e6; background: #ffffff; color: #111318; font-size: 13px; cursor: pointer; } .ds-dot-ok { width: 7px; height: 7px; border-radius: 50%; background: #1b7352; } .ds-id { font-family: monospace; font-size: 11.5px; color: #68707e; } .ds-tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #f2f4f7; color: #4e5460; }"
+    },
+    {
+      "name": "Parameter Chip",
+      "kind": "chip",
+      "description": "Soft pill trigger inside the composer footer for style, word count, and thinking mode.",
+      "html": "<button class=\"ds-chip\" type=\"button\">白描冷峻</button>",
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border-radius: 999px; border: 1px solid transparent; background: #f2f4f7; color: #4e5460; font-size: 12px; font-weight: 500; cursor: pointer; } .ds-chip:hover { background: #eceff3; color: #111318; }"
+    },
+    {
+      "name": "Inline Thinking Card",
+      "kind": "card",
+      "description": "Collapsible pale-gray disclosure placed cleanly above the manuscript prose.",
+      "html": "<div class=\"ds-think\">思考过程（320 字）</div>",
+      "css": ".ds-think { padding: 10px 14px; border-radius: 10px; border: 1px solid #eaedf1; background: #f7f8fa; color: #4e5460; font-size: 12.5px; font-weight: 500; }"
+    },
+    {
+      "name": "Floating Composer Card",
+      "kind": "input",
+      "refersTo": "composer-card",
+      "description": "16px-rounded centered prompt container with soft ambient elevation.",
+      "html": "<div class=\"ds-composer\">输入本章剧情细纲、场景氛围或人物对话要求…</div>",
+      "css": ".ds-composer { border-radius: 16px; border: 1px solid #dce0e6; background: #ffffff; box-shadow: 0 4px 20px rgba(17,19,24,0.06); padding: 14px 16px; color: #68707e; font-size: 14px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Modern Writing Room",
+    "overview": "Bragi is a distraction-free, modern minimalist workbench for serialized Chinese novel writing on self-hosted Qwen/Qwen3-8B and LoRA weights. Pure white daylight pages (#ffffff) and whisper-light cool gray sidebars (#f7f8fa) keep all visual weight on the manuscript itself, inverting effortlessly into a calm charcoal night studio (#141518 / #101114).",
+    "keyCharacteristics": [
+      "Generous breathing room via a clean 2-column layout (264px collapsible sidebar + centered 720px reading and writing stage).",
+      "Restrained monochrome charcoal accent (#181a1f light / #eceef2 dark) with soft 6px-16px radii and pill triggers.",
+      "Inline collapsible thinking trace directly above the prose so long-form reading stays wide and uninterrupted.",
+      "Floating minimalist prompt composer card anchored at the bottom with compact pill controls for style, target length, thinking mode, and sampling."
+    ],
+    "rules": [
+      {
+        "name": "The Quiet Surface Rule",
+        "body": "Never add decorative borders, gradients, or saturated accents to static panels; let whitespace and subtle tonal contrast do the work.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do keep the reading area wide, centered (720px), and free of permanent side panels on the right.",
+      "Do maintain >=4.5:1 AA contrast across both light (#ffffff) and dark (#141518) themes.",
+      "Do use custom upward popovers rather than native select dropdowns for consistent cross-browser styling."
+    ],
+    "donts": [
+      "Don't add ornate vintage frames, dense multi-rail chrome, gradients, or chat bubbles.",
+      "Don't fabricate GPU or LoRA status; always reflect live /api/health responses."
+    ]
+  }
+}
