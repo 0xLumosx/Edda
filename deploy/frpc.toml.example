@@ -1,0 +1,17 @@
+# frpc.toml — Runs on your always-on Mac Mini alongside Edda Control Plane (port 3880)
+# Connects outbound to your VPS running frps so collaborators anywhere (including mainland China
+# without VPN) can visit https://edda.yourdomain.com, and Colab GPU Workers can connect to
+# wss://edda.yourdomain.com/ws/worker.
+
+serverAddr = "YOUR_VPS_PUBLIC_IP"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_THE_SAME_SECRET_AS_FRPS"
+
+[[proxies]]
+name = "edda-web"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 3880
+customDomains = ["edda.yourdomain.com"]

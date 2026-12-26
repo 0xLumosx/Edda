@@ -1,0 +1,37 @@
+services:
+  edda:
+    build: .
+    container_name: edda-control-plane
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3880:3880"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - EDDA_PORT=3880
+      - EDDA_DATA_DIR=/app/data
+      # Optional: bootstrap initial admin automatically on fresh DB
+      # - EDDA_ADMIN_USER=admin
+      # - EDDA_ADMIN_PASS=change-me-now
+
+  # Optional: automatic HTTPS when deployed directly on a public VPS with a domain
+  caddy:
+    image: caddy:2-alpine
+    container_name: edda-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - edda
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      - EDDA_DOMAIN=${EDDA_DOMAIN:-edda.example.com}
+
+volumes:
+  caddy_data:
+  caddy_config:

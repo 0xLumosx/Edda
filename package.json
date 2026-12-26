@@ -1,7 +1,7 @@
 {
-  "name": "bragi-studio",
+  "name": "edda-studio",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "concurrently \"npm:dev:server\" \"npm:dev:client\"",
@@ -14,7 +14,8 @@
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.1"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

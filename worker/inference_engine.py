@@ -1,0 +1,253 @@
+"""
+Edda Inference Engine — Runs Qwen/Qwen3-8B (auto BF16 on >=22GB Ampere+ GPUs, 4-bit NF4 on T4/16GB)
+with dynamic PEFT LoRA hot-switching, Qwen3 <think> trace preservation, and clean VRAM unload/reload
+so single-GPU Colab nodes can seamlessly alternate between inference and LoRA training.
+"""
+
+import gc
+import re
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import torch
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    StoppingCriteria,
+    StoppingCriteriaList,
+    TextIteratorStreamer,
+)
+
+
+class EventStoppingCriteria(StoppingCriteria):
+    def __init__(self, stop_event: threading.Event):
+        self.stop_event = stop_event
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
+        return self.stop_event.is_set()
+
+
+EOS_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|im_start|>")
+
+
+def _clean_chunk(txt: str) -> str:
+    for marker in EOS_MARKERS:
+        if marker in txt:
+            txt = txt.replace(marker, "")
+    return txt
+
+
+class EddaInferenceEngine:
+    def __init__(self, base_model_id: str = "Qwen/Qwen3-8B", max_model_len: int = 8192):
+        self.base_model_id = base_model_id
+        self.max_model_len = max_model_len
+        self.tokenizer = None
+        self.model = None
+        self.has_peft_wrapper = False
+        self.loaded_loras: Dict[str, str] = {}
+        self.precision_mode = "unloaded"
+        self.gpu_lock = threading.Lock()
+
+    @staticmethod
+    def hardware_info() -> Dict[str, Any]:
+        if not torch.cuda.is_available():
+            return {"gpuName": "CPU", "vramTotalMb": 0, "computeCap": "0.0"}
+        props = torch.cuda.get_device_properties(0)
+        cc_major, cc_minor = torch.cuda.get_device_capability(0)
+        return {
+            "gpuName": props.name,
+            "vramTotalMb": int(round(props.total_memory / (1024 * 1024))),
+            "computeCap": f"{cc_major}.{cc_minor}",
+        }
+
+    def is_loaded(self) -> bool:
+        return self.model is not None and self.tokenizer is not None
+
+    def load(self) -> None:
+        with self.gpu_lock:
+            if self.model is not None:
+                return
+            info = self.hardware_info()
+            vram_gb = info["vramTotalMb"] / 1024.0
+            cc_major = int(str(info["computeCap"]).split(".")[0]) if info["computeCap"] else 0
+
+            print(
+                f"[Edda Infer] Loading {self.base_model_id} on {info['gpuName']} "
+                f"({vram_gb:.1f}GB, CC {info['computeCap']})...",
+                flush=True,
+            )
+
+            if self.tokenizer is None:
+                self.tokenizer = AutoTokenizer.from_pretrained(self.base_model_id)
+
+            size_match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", self.base_model_id)
+            param_b = float(size_match.group(1)) if size_match else 8.0
+            min_full_vram_gb = max(22.0, param_b * 2.4)
+            use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
+            compute_dtype = torch.bfloat16 if cc_major >= 8 else torch.float16
+
+            load_kwargs: Dict[str, Any] = {
+                "device_map": {"": 0} if (torch.cuda.is_available() and (use_4bit or param_b <= 14.0)) else "auto",
+                "low_cpu_mem_usage": True,
+            }
+            if use_4bit:
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=compute_dtype,
+                )
+                load_kwargs["dtype"] = compute_dtype
+            else:
+                load_kwargs["dtype"] = compute_dtype
+
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(self.base_model_id, **load_kwargs)
+            except TypeError:
+                dt = load_kwargs.pop("dtype", compute_dtype)
+                load_kwargs["torch_dtype"] = dt
+                self.model = AutoModelForCausalLM.from_pretrained(self.base_model_id, **load_kwargs)
+
+            self.model.eval()
+            self.has_peft_wrapper = False
+            self.loaded_loras = {}
+            dtype_name = str(compute_dtype).replace("torch.", "")
+            self.precision_mode = f"4bit-nf4-{dtype_name}" if use_4bit else dtype_name
+            print(f"[Edda Infer] Ready ({self.precision_mode}).", flush=True)
+
+    def unload(self) -> None:
+        with self.gpu_lock:
+            if self.model is not None:
+                print("[Edda Infer] Unloading inference model to free GPU VRAM...", flush=True)
+                del self.model
+                self.model = None
+            self.has_peft_wrapper = False
+            self.loaded_loras = {}
+            self.precision_mode = "unloaded"
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+
+    def mount_adapter(self, adapter_key: str, local_dir: Path) -> List[str]:
+        with self.gpu_lock:
+            if self.model is None:
+                raise RuntimeError("Inference model is not loaded")
+            from peft import PeftModel
+
+            path_str = str(local_dir)
+            if adapter_key in self.loaded_loras and self.loaded_loras[adapter_key] == path_str:
+                return list(self.loaded_loras.keys())
+
+            print(f"[Edda Infer] Hot-mounting LoRA '{adapter_key}' from {path_str}...", flush=True)
+            if not self.has_peft_wrapper:
+                self.model = PeftModel.from_pretrained(self.model, path_str, adapter_name=adapter_key)
+                self.has_peft_wrapper = True
+            else:
+                if adapter_key in self.loaded_loras:
+                    try:
+                        self.model.delete_adapter(adapter_key)
+                    except Exception:
+                        pass
+                self.model.load_adapter(path_str, adapter_name=adapter_key)
+            self.model.eval()
+            self.loaded_loras[adapter_key] = path_str
+            return list(self.loaded_loras.keys())
+
+    def stream_chat(
+        self,
+        model_id: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        top_p: float,
+        repetition_penalty: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        stop_event: threading.Event,
+        on_chunk: Callable[[str], None],
+    ) -> None:
+        with self.gpu_lock:
+            if self.model is None or self.tokenizer is None:
+                raise RuntimeError("Inference model is not loaded")
+
+            try:
+                prompt_text = self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
+            except TypeError:
+                prompt_text = self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+
+            prefilled_think = prompt_text.rstrip().endswith("<think>")
+            inputs = self.tokenizer(
+                [prompt_text],
+                return_tensors="pt",
+                truncation=True,
+                max_length=self.max_model_len,
+            )
+            inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
+
+            streamer = TextIteratorStreamer(
+                self.tokenizer,
+                skip_prompt=True,
+                skip_special_tokens=False,
+            )
+
+            do_sample = temperature > 0.01
+            gen_kwargs: Dict[str, Any] = {
+                **inputs,
+                "max_new_tokens": max(16, min(int(max_tokens), 6144)),
+                "do_sample": do_sample,
+                "streamer": streamer,
+                "stopping_criteria": StoppingCriteriaList([EventStoppingCriteria(stop_event)]),
+                "pad_token_id": self.tokenizer.eos_token_id,
+            }
+            if do_sample:
+                gen_kwargs["temperature"] = max(0.05, min(float(temperature), 2.0))
+                gen_kwargs["top_p"] = max(0.1, min(float(top_p), 1.0))
+            if repetition_penalty and repetition_penalty > 1.0:
+                gen_kwargs["repetition_penalty"] = float(repetition_penalty)
+
+            gen_error: List[Exception] = []
+
+            def run_gen():
+                try:
+                    if self.has_peft_wrapper:
+                        if model_id in self.loaded_loras:
+                            self.model.set_adapter(model_id)
+                            with torch.inference_mode():
+                                self.model.generate(**gen_kwargs)
+                        else:
+                            with self.model.disable_adapter(), torch.inference_mode():
+                                self.model.generate(**gen_kwargs)
+                    else:
+                        with torch.inference_mode():
+                            self.model.generate(**gen_kwargs)
+                except Exception as exc:
+                    gen_error.append(exc)
+                    streamer.end()
+
+            thread = threading.Thread(target=run_gen, daemon=True)
+            thread.start()
+
+            if prefilled_think:
+                on_chunk("<think>\n")
+
+            for text in streamer:
+                if stop_event.is_set():
+                    break
+                cleaned = _clean_chunk(text)
+                if cleaned:
+                    on_chunk(cleaned)
+
+            thread.join(timeout=10)
+            if gen_error:
+                raise gen_error[0]

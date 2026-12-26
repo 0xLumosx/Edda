@@ -1,0 +1,9 @@
+# frps.toml — Runs on a lightweight public VPS (e.g., 1C1G AliCloud/Tencent/HK VPS)
+# Exposes your always-on Mac Mini's Edda server cleanly over HTTPS for all collaborators.
+# Put Caddy or Nginx in front of port 8080 for TLS (https://edda.yourdomain.com -> 127.0.0.1:8080).
+
+bindPort = 7000
+vhostHTTPPort = 8080
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_A_STRONG_RANDOM_SECRET"

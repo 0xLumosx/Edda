@@ -1,24 +1,30 @@
 ---
-version: 1
+version: 2
 slug: "src-app-tsx"
 primary_target: "src/App.tsx"
-related_targets: []
+related_targets:
+  - "src/components/AuthView.tsx"
+  - "src/components/WriteView.tsx"
+  - "src/components/DatasetsView.tsx"
+  - "src/components/TrainView.tsx"
+  - "src/components/MonitorView.tsx"
+  - "src/components/NodesView.tsx"
+  - "src/components/LineChart.tsx"
 ---
 
-# Surface Brief: Bragi（布拉吉）Novel Craft Workbench
+# Surface Brief: Edda Multi-Collaborator Novel Training & Writing Platform
 
-- **Scope:** Main single-page serialized novel-writing workbench (`/`, `src/App.tsx`)
+- **Scope:** Full multi-workspace web platform (`Auth`, `Write`, `Datasets`, `Train`, `Monitor`, `Nodes`)
 - **Mode:** operate
-- **Audience:** Chinese serialized fiction writer testing self-hosted `Qwen/Qwen3-8B` on Colab GPU and preparing LoRA fine-tuning comparisons across daytime and night sessions
-- **Job:** Maintain story continuity (Story Bible + chapters), switch between base Qwen3-8B and upcoming LoRA weights, configure literary craft parameters, stream readable Chinese prose, inspect optional Qwen3 thinking traces, and save/continue chapters
-- **Proof:** Live SSE streaming from Colab-hosted `Qwen/Qwen3-8B`, live `/v1/models` discovery, honest reserved LoRA slot status, and on-demand telemetry/snapshot drawer
-- **Constraints:** Light & dark themes calibrated independently (≥4.5:1 AA contrast); zero fake statuses; local persistence in `localStorage`; clean modern minimalist aesthetic requested directly by user
+- **Audience:** Chinese fiction writer and invited co-creators training custom `Qwen/Qwen3-8B` LoRA adapters on Google Colab GPUs and drafting serialized chapters from anywhere
+- **Job:** Authenticate with invite codes, upload and validate novel datasets (JSONL/JSON or auto-chunked TXT/MD), configure and launch PEFT LoRA/QLoRA runs with full hyperparameter control, monitor real-time GPU/Loss/Sample curves, publish LoRAs to the team, and write chapters with Base vs LoRA hot-switching
+- **Proof:** Live SSE telemetry from a real Colab GPU Worker, real QLoRA training curves + periodic novel sample excerpts, post-training adapter upload & hot-mount into `Write`, and strict per-user data isolation
+- **Constraints:** Pure English `Edda` branding (zero Chinese brand alias); calm modern minimalist light/dark themes (≥4.5:1 AA contrast); zero native `<select>` dropdowns; zero fake GPU or training metrics
 
 ## Direction contract
 
-- **THESIS:** Bragi provides a quiet, distraction-free modern minimalist writing room where generous whitespace puts serialized Chinese prose first and tucks secondary metadata into on-demand drawers.
-- **OWN-WORLD:** Pure minimalist white (`#FFFFFF`) and whisper-light cool gray sidebar (`#F7F8FA`) with crisp charcoal primary controls (`#181A1F`), subtle `1px` dividers (`#EAEDF1`), soft `10px–16px` radii, and calm charcoal night mode (`#141518` canvas, `#101114` sidebar, `#ECEEF2` primary controls).
-- **STORY:** The writer checks model & Colab readiness from the quiet top bar, manages chapters and Story Bible in the collapsible left sidebar, reads uninterrupted Chinese serif prose in a wide centered column with inline collapsible Qwen3 thinking, and composes prompts from a grounded minimalist card below.
-- **FIRST VIEWPORT:** A serene 2-column layout (`264px` collapsible light sidebar + open centered reading stage) topped by a `54px` header (model pill switcher, Colab status dot, history/info drawer trigger, day/night toggle) and anchored by a centered floating prompt card (`720px` max-width) holding compact style/word-count/thinking chips and a crisp primary submit button.
-- **FORM:** `seed: none (pinned)` — user explicitly requested `"web风格换成简约风"` to replace the previous ruled reference aesthetic.
-- **FINISH:** "unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance"
+- **THESIS:** Edda extends a quiet modern minimalist writing room into a full training and monitoring platform without losing clarity or restraint—every workspace shares the same neutral monochrome palette, hairline dividers, and calm typography.
+- **OWN-WORLD:** Crisp white (`#FFFFFF`) and cool light gray (`#F7F8FA`) in daytime; grounded charcoal (`#141518` / `#101114`) at night; monochrome charcoal/ivory primary actions with muted semantic indicators (emerald online/eval, amber LoRA/grad-norm, cobalt LR) reserved strictly for live state and chart lines.
+- **FIRST VIEWPORT:** A `54px` global top navigation bar (`Edda` wordmark, workspace tabs, live GPU status pill, theme toggle, user sign-out) framing the active workspace without visual clutter.
+- **FORM:** `seed: none (pinned)` — continues the user-approved modern minimalist direction.
+- **FINISH:** Verified live end-to-end against a connected Colab GPU across light and dark modes, desktop and mobile viewports, with zero console/network errors and updated `DESIGN.md`.

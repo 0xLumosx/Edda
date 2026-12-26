@@ -1,0 +1,278 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
+
+export const DATA_DIR = path.resolve(process.env.EDDA_DATA_DIR || DEFAULT_DATA_DIR);
+export const DATASETS_DIR = path.join(DATA_DIR, 'datasets');
+export const LORAS_DIR = path.join(DATA_DIR, 'loras');
+export const DB_PATH = path.join(DATA_DIR, 'edda.db');
+
+fs.mkdirSync(DATASETS_DIR, { recursive: true });
+fs.mkdirSync(LORAS_DIR, { recursive: true });
+
+export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'collaborator',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS invite_codes (
+  code TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL,
+  used_by TEXT,
+  used_at INTEGER,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS datasets (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  format TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  sample_count INTEGER NOT NULL,
+  total_chars INTEGER NOT NULL,
+  avg_chars INTEGER NOT NULL,
+  preview_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS training_runs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  dataset_id TEXT,
+  dataset_name TEXT NOT NULL,
+  name TEXT NOT NULL,
+  base_model TEXT NOT NULL,
+  worker_id TEXT,
+  worker_gpu TEXT,
+  status TEXT NOT NULL DEFAULT 'queued',
+  config_json TEXT NOT NULL,
+  current_step INTEGER NOT NULL DEFAULT 0,
+  total_steps INTEGER NOT NULL DEFAULT 0,
+  current_epoch REAL NOT NULL DEFAULT 0,
+  latest_loss REAL,
+  eval_loss REAL,
+  latest_lr REAL,
+  eta_sec INTEGER,
+  error_msg TEXT,
+  started_at INTEGER,
+  finished_at INTEGER,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS training_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL,
+  epoch REAL,
+  train_loss REAL,
+  eval_loss REAL,
+  lr REAL,
+  grad_norm REAL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES training_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS training_samples (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  output TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES training_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS training_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  line TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES training_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS lora_adapters (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  run_id TEXT,
+  name TEXT NOT NULL,
+  adapter_key TEXT UNIQUE NOT NULL,
+  base_model TEXT NOT NULL,
+  storage_type TEXT NOT NULL DEFAULT 'local',
+  storage_uri TEXT NOT NULL,
+  is_shared INTEGER NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  final_loss REAL,
+  size_mb REAL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novels (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  world_setting TEXT NOT NULL DEFAULT '',
+  characters TEXT NOT NULL DEFAULT '',
+  recap TEXT NOT NULL DEFAULT '',
+  inject_into_prompt INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chapters (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  thinking TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT 'Qwen/Qwen3-8B',
+  model_label TEXT NOT NULL DEFAULT 'Edda Base',
+  style_id TEXT NOT NULL DEFAULT 'minimal-cold',
+  style_label TEXT NOT NULL DEFAULT '白描冷峻',
+  target_words INTEGER NOT NULL DEFAULT 1000,
+  thinking_enabled INTEGER NOT NULL DEFAULT 1,
+  tokens_per_sec REAL,
+  duration_sec REAL,
+  snapshots_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_datasets_user ON datasets(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_user ON training_runs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_metrics_run ON training_metrics(run_id, step ASC);
+CREATE INDEX IF NOT EXISTS idx_samples_run ON training_samples(run_id, step ASC);
+CREATE INDEX IF NOT EXISTS idx_logs_run ON training_logs(run_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_loras_vis ON lora_adapters(user_id, is_shared);
+CREATE INDEX IF NOT EXISTS idx_chapters_novel ON chapters(novel_id, number ASC);
+`);
+
+export function getSetting(key, fallback = '') {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : fallback;
+}
+
+export function setSetting(key, value) {
+  db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, String(value ?? ''));
+}
+
+// Bootstrap persistent worker token and storage defaults
+if (!getSetting('worker_token')) {
+  const envToken = process.env.EDDA_WORKER_TOKEN?.trim();
+  setSetting('worker_token', envToken || `edda_wk_${crypto.randomBytes(18).toString('hex')}`);
+}
+if (!getSetting('storage_mode')) {
+  setSetting('storage_mode', process.env.EDDA_STORAGE_MODE || 'hf');
+}
+if (!getSetting('hf_repo_id') && process.env.EDDA_HF_REPO_ID) {
+  setSetting('hf_repo_id', process.env.EDDA_HF_REPO_ID);
+}
+if (!getSetting('hf_token') && process.env.EDDA_HF_TOKEN) {
+  setSetting('hf_token', process.env.EDDA_HF_TOKEN);
+}
+if (!getSetting('s3_endpoint') && process.env.EDDA_S3_ENDPOINT) {
+  setSetting('s3_endpoint', process.env.EDDA_S3_ENDPOINT);
+}
+if (!getSetting('s3_bucket') && process.env.EDDA_S3_BUCKET) {
+  setSetting('s3_bucket', process.env.EDDA_S3_BUCKET);
+}
+if (!getSetting('s3_access_key') && process.env.EDDA_S3_ACCESS_KEY) {
+  setSetting('s3_access_key', process.env.EDDA_S3_ACCESS_KEY);
+}
+if (!getSetting('s3_secret_key') && process.env.EDDA_S3_SECRET_KEY) {
+  setSetting('s3_secret_key', process.env.EDDA_S3_SECRET_KEY);
+}
+
+// Recover any stale 'running' jobs left over after a server restart
+db.prepare(
+  "UPDATE training_runs SET status = 'failed', error_msg = 'Server restarted before training completed', finished_at = ? WHERE status = 'running'"
+).run(Date.now());
+
+export function getStorageConfigForWorker() {
+  const mode = getSetting('storage_mode', 'hf');
+  const hfToken = getSetting('hf_token', '');
+  const hfRepoId = getSetting('hf_repo_id', '');
+  const s3Endpoint = getSetting('s3_endpoint', '');
+  const s3Bucket = getSetting('s3_bucket', '');
+  const s3AccessKey = getSetting('s3_access_key', '');
+  const s3SecretKey = getSetting('s3_secret_key', '');
+
+  if (mode === 'hf' && hfToken && hfRepoId) {
+    return { mode: 'hf', hfToken, hfRepoId };
+  }
+  if (mode === 's3' && s3Endpoint && s3Bucket && s3AccessKey && s3SecretKey) {
+    return { mode: 's3', s3Endpoint, s3Bucket, s3AccessKey, s3SecretKey };
+  }
+  return { mode: 'local' };
+}
+
+export function getPublicStorageSettings() {
+  return {
+    storageMode: getSetting('storage_mode', 'hf'),
+    hfRepoId: getSetting('hf_repo_id', ''),
+    hasHfToken: Boolean(getSetting('hf_token', '')),
+    s3Endpoint: getSetting('s3_endpoint', ''),
+    s3Bucket: getSetting('s3_bucket', ''),
+    hasS3Keys: Boolean(getSetting('s3_access_key', '') && getSetting('s3_secret_key', '')),
+  };
+}
+
+export function ensureDefaultNovelForUser(userId) {
+  let novel = db
+    .prepare('SELECT * FROM novels WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
+    .get(userId);
+  if (!novel) {
+    const novelId = `nov_${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO novels (id, user_id, title, world_setting, characters, recap, inject_into_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+    ).run(novelId, userId, '未命名长篇', '', '', '', now);
+
+    const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
+    db.prepare(
+      'INSERT INTO chapters (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 1000, 1, ?)'
+    ).run(chapId, novelId, userId, '第1章', 'Qwen/Qwen3-8B', 'Edda Base', 'minimal-cold', '白描冷峻', now);
+
+    novel = db.prepare('SELECT * FROM novels WHERE id = ?').get(novelId);
+  }
+  const chapters = db
+    .prepare('SELECT * FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+    .all(novel.id, userId);
+  return { novel, chapters };
+}

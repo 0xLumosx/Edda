@@ -1,151 +1,60 @@
----
-name: Bragi（布拉吉）Minimalist Fiction Studio
-description: A serene, modern minimalist serialized novel workbench connected to self-hosted Qwen/Qwen3-8B and LoRA weights on Google Colab.
-colors:
-  canvas-light: "#ffffff"
-  sidebar-light: "#f7f8fa"
-  subtle-light: "#f2f4f7"
-  ink-primary: "#111318"
-  ink-secondary: "#4e5460"
-  ink-muted: "#68707e"
-  border-subtle: "#eaedf1"
-  border-default: "#dce0e6"
-  accent-charcoal: "#181a1f"
-  accent-hover: "#2d313a"
-  status-online: "#1b7352"
-  status-reserved: "#a15c07"
-  canvas-dark: "#141518"
-  sidebar-dark: "#101114"
-  surface-dark: "#1b1d21"
-  ink-dark: "#eceef2"
-typography:
-  ui-brand:
-    fontFamily: "Inter, Noto Sans SC, sans-serif"
-    fontSize: "16px"
-    fontWeight: 700
-    lineHeight: 1.2
-    letterSpacing: "0.06em"
-  chapter-title:
-    fontFamily: "Noto Serif SC, Songti SC, Georgia, serif"
-    fontSize: "28px"
-    fontWeight: 700
-    lineHeight: 1.3
-  prose:
-    fontFamily: "Noto Serif SC, Songti SC, Georgia, serif"
-    fontSize: "17.5px"
-    fontWeight: 400
-    lineHeight: 1.98
-    letterSpacing: "0.012em"
-  ui-body:
-    fontFamily: "Inter, Noto Sans SC, -apple-system, sans-serif"
-    fontSize: "14px"
-    fontWeight: 400
-    lineHeight: 1.5
-  telemetry-mono:
-    fontFamily: "JetBrains Mono, ui-monospace, monospace"
-    fontSize: "12px"
-    fontWeight: 400
-    lineHeight: 1.5
-    fontFeature: "'tnum' 1"
-rounded:
-  sm: "6px"
-  md: "10px"
-  lg: "16px"
-  pill: "999px"
-spacing:
-  xs: "6px"
-  sm: "10px"
-  md: "16px"
-  lg: "24px"
-  xl: "36px"
-components:
-  button-primary:
-    backgroundColor: "{colors.accent-charcoal}"
-    textColor: "{colors.canvas-light}"
-    rounded: "{rounded.pill}"
-    padding: "0 16px"
-    height: "34px"
-  button-primary-hover:
-    backgroundColor: "{colors.accent-hover}"
-  model-pill:
-    backgroundColor: "{colors.canvas-light}"
-    textColor: "{colors.ink-primary}"
-    rounded: "{rounded.pill}"
-    padding: "0 12px"
-    height: "34px"
-  composer-card:
-    backgroundColor: "{colors.canvas-light}"
-    textColor: "{colors.ink-primary}"
-    rounded: "{rounded.lg}"
-    padding: "12px 14px 10px"
----
+# Edda Design System
 
-# Design System: Bragi（布拉吉）Minimalist Fiction Studio
+## Identity & North Star
 
-## Overview
+- **Name:** Edda — Minimalist Novel Training & Writing Platform
+- **North Star:** "The Quiet Modern Writing Room, Extended to Training & Telemetry"
+- **Mode:** Operate (multi-workspace studio: `Write`, `Datasets`, `Train`, `Monitor`, `Nodes`)
 
-**Creative North Star: "The Quiet Modern Writing Room"**
+## Color Tokens (`src/styles/tokens.css`)
 
-Bragi is a distraction-free, modern minimalist workbench for serialized Chinese novel writing on self-hosted `Qwen/Qwen3-8B` and LoRA weights. Pure white daylight pages (`#ffffff`) and whisper-light cool gray sidebars (`#f7f8fa`) keep all visual weight on the manuscript itself, inverting effortlessly into a calm charcoal night studio (`#141518` / `#101114`). Secondary metadata (draft history, token telemetry) lives in an on-demand slide-over drawer while Qwen3 thinking traces fold cleanly above the prose.
+### Light Theme
+- `--bg-canvas`: `#ffffff` (primary writing surface, global nav)
+- `--bg-sidebar`: `#f7f8fa` (left chapter rail, secondary workspace ground, form subpanels)
+- `--bg-surface`: `#ffffff` (elevated panels, floating composer, popovers)
+- `--bg-subtle`: `#f2f4f7` (pills, segmented tracks, inactive chips)
+- `--text-primary`: `#111318`
+- `--text-secondary`: `#4e5460`
+- `--text-muted`: `#68707e`
+- `--border-subtle`: `#eaedf1`
+- `--border-default`: `#dce0e6`
+- `--border-strong`: `#c5cbd5`
+- `--accent`: `#181a1f` (primary CTA, active indicators, progress fill)
+- `--status-ok`: `#1b7352`, `--status-warn`: `#a15c07`, `--status-error`: `#c23030`
+- Chart series: `--chart-1` `#181a1f`, `--chart-2` `#1b7352`, `--chart-3` `#b45309`, `--chart-4` `#2563eb`
 
-**Key Characteristics:**
-- Generous breathing room via a clean 2-column layout (`264px` collapsible sidebar + centered `720px` reading and writing stage).
-- Restrained monochrome charcoal accent (`#181a1f` light / `#eceef2` dark) with soft `6px–16px` radii and pill triggers.
-- Inline collapsible thinking trace directly above the prose so long-form reading stays wide and uninterrupted.
-- Floating minimalist prompt composer card anchored at the bottom with compact pill controls for style, target length, thinking mode, and sampling.
-
-## Colors
-
-A pure neutral monochrome palette calibrated independently for daylight clarity and nocturnal eye comfort, using color strictly for semantic connection and model states.
-
-### Primary
-- **Accent Charcoal** (`#181a1f`, dark mode `#eceef2`): Primary submit pill (`开始写作` / `续写`), active checkboxes, focus rings, and selected highlights.
-
-### Semantic
-- **Status Online** (`#1b7352`, dark mode `#52c493`): Live Colab GPU connection dot and online model label.
-- **Status Reserved** (`#a15c07`, dark mode `#e5a34b`): Reserved/unmounted LoRA adapter badge.
-- **Status Error** (`#c23030`, dark mode `#f06d6d`): Actionable connection or generation error banner.
-
-### Neutral
-- **Canvas** (`#ffffff`, dark mode `#141518`): Main manuscript reading stage.
-- **Sidebar** (`#f7f8fa`, dark mode `#101114`): Left chapter/Story Bible rail and slide-over inspector drawer.
-- **Subtle Surface** (`#f2f4f7`, dark mode `#1e2025`): Compact parameter chips and status pills.
-- **Primary Ink** (`#111318`, dark mode `#eceef2`): Headings and prose (≥13:1 contrast).
-- **Secondary / Muted Ink** (`#4e5460` / `#68707e`, dark mode `#a2a8b4` / `#848b99`): Labels, metadata, and placeholders (all ≥4.5:1 AA).
-- **Borders** (`#eaedf1` / `#dce0e6`, dark mode `#22252b` / `#2d3139`): Whisper-quiet structural hairlines.
-
-**The Quiet Surface Rule.** Never add decorative borders, gradients, or saturated accents to static panels; let whitespace and subtle tonal contrast do the work.
+### Dark Theme
+- `--bg-canvas`: `#141518`
+- `--bg-sidebar`: `#101114`
+- `--bg-surface`: `#1b1d21`
+- `--bg-subtle`: `#1e2025`
+- `--text-primary`: `#eceef2`
+- `--text-secondary`: `#a2a8b4`
+- `--text-muted`: `#848b99`
+- `--border-subtle`: `#22252b`
+- `--border-default`: `#2d3139`
+- `--accent`: `#eceef2` (with `--accent-on`: `#111318`)
+- `--status-ok`: `#52c493`, `--status-warn`: `#e5a34b`, `--status-error`: `#f06d6d`
+- Chart series: `--chart-1` `#eceef2`, `--chart-2` `#52c493`, `--chart-3` `#e5a34b`, `--chart-4` `#60a5fa`
 
 ## Typography
 
-**UI / Prose / Telemetry Fonts:** `Inter` + `Noto Sans SC` for all interface controls, navigation, and chips; `Noto Serif SC` (`17.5px`, `1.98` line-height, `2em` indent) for comfortable long-form Chinese novel reading; `JetBrains Mono` with `tabular-nums` strictly for model IDs, latencies, and numeric counts.
+- **UI & Navigation (`--font-ui`):** `Inter`, `Noto Sans SC`, system sans-serif (`14px` base; `16px` brand; `22px` page title; `14.5px` panel title).
+- **Literary Prose (`--font-prose`):** `Noto Serif SC`, Songti SC, Georgia (`28px` chapter title; `17.5px` / `1.98` line-height prose with `2em` Chinese paragraph indent; `15px` probe sample excerpts).
+- **Technical Telemetry & Code (`--font-mono`):** `JetBrains Mono` strictly reserved for Loss/LR/GradNorm, VRAM/GPU metrics, `tok/s`, adapter keys, shell commands, and live logs. UI counters use `--font-ui` with `.tabular` (`font-variant-numeric: tabular-nums`).
 
-## Layout
+## Layout & Spacing Rules
 
-2-column full-viewport (`100dvh`) shell: `264px` collapsible left sidebar (book title, chapter list, collapsible Story Bible card) + open main stage (`54px` header, centered `720px` scrolling manuscript reader, centered `720px` floating prompt composer). Version history and live telemetry open on demand in a `320px` right slide-over drawer. Below `900px`, the sidebar slides in on demand.
+- **The Quiet Surface Rule:** Rely on subtle tonal separation (`#ffffff` vs `#f7f8fa` in light, `#141518` vs `#101114` in dark) and `1px` hairline dividers instead of heavy borders, gradients, or neon glows.
+- **No Native `<select>` Elements:** All selectors use custom accessible `<button>` + popover menus or segmented pill controls so light and dark themes render identically across browsers.
+- **Icons:** Strictly `@phosphor-icons/react` (no emojis or raw Unicode arrows as UI icons).
+- **No Eyebrows / Kickers or Nested Card Grids:** Section headings stand cleanly without uppercase kickers; data is organized in hairline-separated rows and balanced 2-column splits.
 
-## Elevation & Depth
+## Core Components
 
-Flat planar surfaces for sidebar and reading canvas, paired with soft ambient shadows exclusively on the floating composer card (`0 4px 20px rgba(17, 19, 24, 0.06)`) and floating popovers/drawers (`0 12px 32px rgba(17, 19, 24, 0.1)`).
-
-## Shapes
-
-Consistent modern soft radii: `6px` (`--radius-sm`) on sidebar rows and compact buttons, `10px` (`--radius-md`) on cards and popovers, `16px` (`--radius-lg`) on the floating composer card, and `999px` (`--radius-pill`) on model switchers, parameter chips, and the primary action button.
-
-## Components
-
-- **Model Switcher Pill (`model-pill`):** Top-bar `34px` pill showing live status dot, display name (`Bragi · 原典`), model ID, and `Base`/`LoRA` tag; opens a clean popover listing online weights, reserved LoRA slots, and custom adapter registration.
-- **Inline Thinking Disclosure (`think-card`):** Soft rounded collapsible card above the manuscript streaming Qwen3 `<think>` reasoning without stealing horizontal reading space.
-- **Floating Composer Card (`composer-card`):** `16px`-rounded centered card housing the borderless prompt textarea above a single-line control bar (style popover, target length popover, thinking toggle, sampling sliders, and charcoal pill CTA).
-- **Version & Telemetry Drawer (`inspector-drawer`):** On-demand slide-over displaying current generation stats (`tok/s`, duration, model ID) and archived chapter snapshots for base-vs-LoRA comparison.
-
-## Do's and Don'ts
-
-### Do:
-- **Do** keep the reading area wide, centered (`720px`), and free of permanent side panels on the right.
-- **Do** maintain ≥4.5:1 AA contrast across both light (`#ffffff`) and dark (`#141518`) themes.
-- **Do** use custom upward popovers rather than native `<select>` dropdowns for consistent cross-browser styling.
-
-### Don't:
-- **Don't** add ornate vintage frames, dense multi-rail chrome, gradients, or chat bubbles.
-- **Don't** fabricate GPU or LoRA status; always reflect live `/api/health` responses.
+1. **Global Top Nav (`src/App.tsx`):** `54px` persistent bar with `Edda` wordmark, 4–5 pill workspace tabs, live GPU status indicator pill, theme toggle, and user sign-out pill.
+2. **Writing Room (`src/components/WriteView.tsx`):** Collapsible `264px` chapter + Story Bible rail, centered `720px` serif prose canvas, inline collapsible Qwen3 thinking card, grounded floating prompt composer, and slide-over snapshot drawer.
+3. **Interactive SVG Telemetry Chart (`src/components/LineChart.tsx`):** Lightweight dual-series line chart with solid/dashed visual differentiation, hover crosshair readout, and responsive viewBox scaling.
+4. **Dataset Vault (`src/components/DatasetsView.tsx`):** Drag-and-drop JSONL/JSON/TXT/MD uploader with raw novel chapter/length chunking controls and expandable 5-record sample previews.
+5. **LoRA Training Launcher (`src/components/TrainView.tsx`):** GPU VRAM preset bar (`T4` / `L4` / `A100` / `6-step smoke`), visible core hyperparameters, collapsible expert LoRA/optimizer drawer, and fixed novel prose probe prompt.
+6. **Live Monitor (`src/components/MonitorView.tsx`):** Per-worker 2s GPU VRAM/Util curves, run queue list, Train/Eval Loss + GradNorm/LR charts, periodic novel sample prose cards, live logs, and 1-click Load in Write / Publish to Shared controls.

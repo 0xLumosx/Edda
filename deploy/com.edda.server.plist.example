@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent for running Edda Control Plane 24/7 on an always-on Mac Mini.
+  Install steps on your Mac Mini:
+    1. Replace YOUR_USER and paths below (check `which node` — Apple Silicon Homebrew is usually /opt/homebrew/bin/node).
+    2. cp deploy/com.edda.server.plist.example ~/Library/LaunchAgents/com.edda.server.plist
+    3. launchctl load -w ~/Library/LaunchAgents/com.edda.server.plist
+-->
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.edda.server</string>
+
+    <key>ProgramArguments</key>
+    <array>
+      <string>/opt/homebrew/bin/node</string>
+      <string>/Users/YOUR_USER/Edda/server/index.mjs</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/YOUR_USER/Edda</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>EDDA_HOST</key>
+      <string>0.0.0.0</string>
+      <key>EDDA_PORT</key>
+      <string>3880</string>
+      <key>EDDA_DATA_DIR</key>
+      <string>/Users/YOUR_USER/Edda/data</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USER/Edda/data/edda-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USER/Edda/data/edda-stderr.log</string>
+  </dict>
+</plist>

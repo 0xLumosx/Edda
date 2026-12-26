@@ -1,0 +1,11 @@
+# Caddyfile for Edda Control Plane (automatic Let's Encrypt HTTPS + WebSocket + SSE streaming)
+# Set EDDA_DOMAIN=edda.yourdomain.com when running `docker compose --profile https up -d`
+
+{$EDDA_DOMAIN:edda.example.com} {
+  encode zstd gzip
+
+  reverse_proxy edda:3880 {
+    # Critical for SSE (/api/events, /api/chat/stream) to flush tokens immediately
+    flush_interval -1
+  }
+}
