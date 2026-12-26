@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
 
+export const DEFAULT_BASE_MODEL = (process.env.EDDA_DEFAULT_BASE_MODEL || 'Qwen/Qwen3-14B').trim();
 export const DATA_DIR = path.resolve(process.env.EDDA_DATA_DIR || DEFAULT_DATA_DIR);
 export const DATASETS_DIR = path.join(DATA_DIR, 'datasets');
 export const LORAS_DIR = path.join(DATA_DIR, 'loras');
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS training_runs (
   dataset_name TEXT NOT NULL,
   name TEXT NOT NULL,
   base_model TEXT NOT NULL,
+  train_method TEXT NOT NULL DEFAULT 'sft_lora',
   worker_id TEXT,
   worker_gpu TEXT,
   status TEXT NOT NULL DEFAULT 'queued',
@@ -127,9 +129,11 @@ CREATE TABLE IF NOT EXISTS lora_adapters (
   name TEXT NOT NULL,
   adapter_key TEXT UNIQUE NOT NULL,
   base_model TEXT NOT NULL,
+  artifact_type TEXT NOT NULL DEFAULT 'lora',
+  train_method TEXT NOT NULL DEFAULT 'sft_lora',
   storage_type TEXT NOT NULL DEFAULT 'local',
   storage_uri TEXT NOT NULL,
-  is_shared INTEGER NOT NULL DEFAULT 0,
+  is_shared INTEGER NOT NULL DEFAULT 1,
   notes TEXT NOT NULL DEFAULT '',
   final_loss REAL,
   size_mb REAL,
@@ -141,8 +145,10 @@ CREATE TABLE IF NOT EXISTS novels (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   title TEXT NOT NULL,
+  theme TEXT NOT NULL DEFAULT '',
   world_setting TEXT NOT NULL DEFAULT '',
   characters TEXT NOT NULL DEFAULT '',
+  character_cards_json TEXT NOT NULL DEFAULT '[]',
   recap TEXT NOT NULL DEFAULT '',
   inject_into_prompt INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL,
@@ -157,12 +163,14 @@ CREATE TABLE IF NOT EXISTS chapters (
   title TEXT NOT NULL,
   prompt TEXT NOT NULL DEFAULT '',
   content TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  foreshadowing TEXT NOT NULL DEFAULT '',
   thinking TEXT NOT NULL DEFAULT '',
-  model_id TEXT NOT NULL DEFAULT 'Qwen/Qwen3-8B',
+  model_id TEXT NOT NULL DEFAULT 'Qwen/Qwen3-14B',
   model_label TEXT NOT NULL DEFAULT 'Edda Base',
   style_id TEXT NOT NULL DEFAULT 'minimal-cold',
   style_label TEXT NOT NULL DEFAULT '白描冷峻',
-  target_words INTEGER NOT NULL DEFAULT 1000,
+  target_words INTEGER NOT NULL DEFAULT 2000,
   thinking_enabled INTEGER NOT NULL DEFAULT 1,
   tokens_per_sec REAL,
   duration_sec REAL,
@@ -173,13 +181,31 @@ CREATE TABLE IF NOT EXISTS chapters (
 );
 
 CREATE INDEX IF NOT EXISTS idx_datasets_user ON datasets(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_datasets_created ON datasets(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_user ON training_runs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_created ON training_runs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_metrics_run ON training_metrics(run_id, step ASC);
 CREATE INDEX IF NOT EXISTS idx_samples_run ON training_samples(run_id, step ASC);
 CREATE INDEX IF NOT EXISTS idx_logs_run ON training_logs(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_loras_vis ON lora_adapters(user_id, is_shared);
 CREATE INDEX IF NOT EXISTS idx_chapters_novel ON chapters(novel_id, number ASC);
 `);
+
+function ensureColumn(table, column, definition) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+// Idempotent incremental migrations for existing SQLite databases
+ensureColumn('novels', 'theme', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('novels', 'character_cards_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('chapters', 'foreshadowing', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('training_runs', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
+ensureColumn('lora_adapters', 'artifact_type', "TEXT NOT NULL DEFAULT 'lora'");
+ensureColumn('lora_adapters', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 
 export function getSetting(key, fallback = '') {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
@@ -218,6 +244,9 @@ if (!getSetting('s3_access_key') && process.env.EDDA_S3_ACCESS_KEY) {
 if (!getSetting('s3_secret_key') && process.env.EDDA_S3_SECRET_KEY) {
   setSetting('s3_secret_key', process.env.EDDA_S3_SECRET_KEY);
 }
+if (!getSetting('shared_fs_dir') && process.env.EDDA_SHARED_FS_DIR) {
+  setSetting('shared_fs_dir', process.env.EDDA_SHARED_FS_DIR);
+}
 
 // Recover any stale 'running' jobs left over after a server restart
 db.prepare(
@@ -232,12 +261,16 @@ export function getStorageConfigForWorker() {
   const s3Bucket = getSetting('s3_bucket', '');
   const s3AccessKey = getSetting('s3_access_key', '');
   const s3SecretKey = getSetting('s3_secret_key', '');
+  const sharedFsDir = getSetting('shared_fs_dir', '');
 
   if (mode === 'hf' && hfToken && hfRepoId) {
     return { mode: 'hf', hfToken, hfRepoId };
   }
   if (mode === 's3' && s3Endpoint && s3Bucket && s3AccessKey && s3SecretKey) {
     return { mode: 's3', s3Endpoint, s3Bucket, s3AccessKey, s3SecretKey };
+  }
+  if (mode === 'shared_fs' && sharedFsDir) {
+    return { mode: 'shared_fs', sharedFsDir };
   }
   return { mode: 'local' };
 }
@@ -250,6 +283,7 @@ export function getPublicStorageSettings() {
     s3Endpoint: getSetting('s3_endpoint', ''),
     s3Bucket: getSetting('s3_bucket', ''),
     hasS3Keys: Boolean(getSetting('s3_access_key', '') && getSetting('s3_secret_key', '')),
+    sharedFsDir: getSetting('shared_fs_dir', ''),
   };
 }
 
@@ -261,13 +295,13 @@ export function ensureDefaultNovelForUser(userId) {
     const novelId = `nov_${crypto.randomBytes(6).toString('hex')}`;
     const now = Date.now();
     db.prepare(
-      'INSERT INTO novels (id, user_id, title, world_setting, characters, recap, inject_into_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
-    ).run(novelId, userId, '未命名长篇', '', '', '', now);
+      'INSERT INTO novels (id, user_id, title, theme, world_setting, characters, character_cards_json, recap, inject_into_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)'
+    ).run(novelId, userId, '未命名长篇', '', '', '', '[]', '', now);
 
     const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
     db.prepare(
-      'INSERT INTO chapters (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 1000, 1, ?)'
-    ).run(chapId, novelId, userId, '第1章', 'Qwen/Qwen3-8B', 'Edda Base', 'minimal-cold', '白描冷峻', now);
+      'INSERT INTO chapters (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 2000, 1, ?)'
+    ).run(chapId, novelId, userId, '第1章', DEFAULT_BASE_MODEL, 'Edda Base', 'minimal-cold', '白描冷峻', now);
 
     novel = db.prepare('SELECT * FROM novels WHERE id = ?').get(novelId);
   }

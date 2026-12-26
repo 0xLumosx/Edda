@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Edda — Universal Linux / Domestic Cloud GPU Worker Launcher (AutoDL / CompShare / Any CUDA Host)
+# Usage:
+#   ./scripts/start_linux_worker.sh <server_ws_url> <worker_token> [role: infer|train|both] [node_name] [base_model] [engine: transformers|vllm] [gpu_index]
+# Example (Inference card on GPU 0 with vLLM Prefix Caching):
+#   ./scripts/start_linux_worker.sh wss://edda.yourdomain.com/ws/worker edda_wk_xxx infer gpu-infer-1 Qwen/Qwen3-14B vllm 0
+# Example (On-demand training card):
+#   ./scripts/start_linux_worker.sh wss://edda.yourdomain.com/ws/worker edda_wk_xxx train gpu-train-1 Qwen/Qwen3-14B transformers 0
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+SERVER_WS_URL="${1:?Missing SERVER_WS_URL (e.g. wss://edda.yourdomain.com/ws/worker)}"
+WORKER_TOKEN="${2:?Missing WORKER_TOKEN from Edda Nodes & Access}"
+ROLE="${3:-both}"
+NODE_NAME="${4:-gpu-${ROLE}-1}"
+BASE_MODEL="${5:-Qwen/Qwen3-14B}"
+ENGINE="${6:-transformers}"
+GPU_INDEX="${7:-}"
+
+# Auto-detect common domestic cloud data disks (AutoDL / CompShare / general Linux)
+if [[ -z "${EDDA_DATA_ROOT:-}" ]]; then
+  if [[ -d "/root/autodl-tmp" ]]; then
+    EDDA_DATA_ROOT="/root/autodl-tmp"
+  elif [[ -d "/data" && -w "/data" ]]; then
+    EDDA_DATA_ROOT="/data"
+  else
+    EDDA_DATA_ROOT="${PROJECT_DIR}"
+  fi
+fi
+
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export HF_HOME="${HF_HOME:-${EDDA_DATA_ROOT}/hf_cache}"
+CACHE_DIR="${EDDA_CACHE_DIR:-${EDDA_DATA_ROOT}/edda_cache}"
+MAX_MODEL_LEN="${EDDA_MAX_MODEL_LEN:-24576}"
+
+if [[ -n "${GPU_INDEX}" ]]; then
+  export CUDA_VISIBLE_DEVICES="${GPU_INDEX}"
+fi
+
+mkdir -p "${HF_HOME}" "${CACHE_DIR}"
+
+echo "[Edda Linux Worker] Checking lightweight Python dependencies..."
+python3 - <<'EOF'
+import importlib, subprocess, sys
+
+required = [
+    ("websockets", "websockets>=13.0"),
+    ("bitsandbytes", "bitsandbytes"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("boto3", "boto3"),
+]
+missing = [pkg for mod, pkg in required if importlib.util.find_spec(mod) is None]
+if missing:
+    print("Installing missing packages:", missing, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+else:
+    print("All worker dependencies already present.", flush=True)
+EOF
+
+LOG_FILE="${CACHE_DIR}/worker_${NODE_NAME}.log"
+CMD=(
+  python3 -u "${PROJECT_DIR}/worker/edda_worker.py"
+  --server "${SERVER_WS_URL}"
+  --token "${WORKER_TOKEN}"
+  --name "${NODE_NAME}"
+  --role "${ROLE}"
+  --engine "${ENGINE}"
+  --model "${BASE_MODEL}"
+  --max-model-len "${MAX_MODEL_LEN}"
+  --cache-dir "${CACHE_DIR}"
+)
+
+echo "[Edda Linux Worker] Starting '${NODE_NAME}' (role=${ROLE}, engine=${ENGINE}, model=${BASE_MODEL}, cache=${CACHE_DIR})"
+echo "[Edda Linux Worker] HF_ENDPOINT=${HF_ENDPOINT} | CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-auto}"
+
+if command -v tmux >/dev/null 2>&1; then
+  TMUX_NAME="edda_${NODE_NAME//[^a-zA-Z0-9_-]/_}"
+  tmux kill-session -t "${TMUX_NAME}" 2>/dev/null || true
+  printf -v QUOTED_CMD '%q ' "${CMD[@]}"
+  tmux new-session -d -s "${TMUX_NAME}" \
+    "HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}' CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES:-}' ${QUOTED_CMD} 2>&1 | tee '${LOG_FILE}'"
+  echo "[Edda Linux Worker] Running inside tmux session '${TMUX_NAME}'."
+  echo "  Attach: tmux attach -t ${TMUX_NAME}"
+  echo "  Logs:   tail -f ${LOG_FILE}"
+else
+  nohup "${CMD[@]}" > "${LOG_FILE}" 2>&1 < /dev/null &
+  echo "[Edda Linux Worker] Running in background (PID $!)."
+  echo "  Logs:   tail -f ${LOG_FILE}"
+fi

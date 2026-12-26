@@ -2,11 +2,15 @@ import type {
   AdminOverview,
   AuthUser,
   Chapter,
+  CharacterCard,
+  DatasetContentResponse,
   DatasetItem,
   GpuWorker,
   ModelsResponse,
   NovelWorkspace,
+  RetrievedSnippet,
   RunDetailResponse,
+  TrainMethod,
   TrainingConfig,
   TrainingRun,
 } from '../types';
@@ -22,14 +26,19 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error || `请求失败 (HTTP ${res.status})`);
+    const err: any = new Error(data?.error || `请求失败 (HTTP ${res.status})`);
+    err.status = res.status;
+    err.code = data?.code;
+    err.data = data;
+    throw err;
   }
   return data as T;
 }
 
 export const api = {
   // Auth
-  authStatus: () => request<{ needsSetup: boolean; user: AuthUser | null }>('/api/auth/status'),
+  authStatus: () =>
+    request<{ needsSetup: boolean; defaultBaseModel?: string; user: AuthUser | null }>('/api/auth/status'),
   login: (payload: { username: string; password: string }) =>
     request<{ user: AuthUser }>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   register: (payload: { username: string; displayName: string; password: string; inviteCode?: string }) =>
@@ -39,11 +48,37 @@ export const api = {
   // Workers & Models
   workers: () => request<{ workers: GpuWorker[] }>('/api/workers'),
   models: () => request<ModelsResponse>('/api/models'),
+  switchWorkerModel: (payload: { workerId?: string; baseModel?: string; adapterKey?: string }) =>
+    request<{
+      ok: boolean;
+      switching: boolean;
+      workerId: string;
+      workerName: string;
+      gpuName: string;
+      targetBaseModel: string;
+      targetFullKey: string | null;
+    }>('/api/workers/switch-model', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Write Workspace (Novels & Chapters)
   workspace: () => request<{ novel: NovelWorkspace; chapters: Chapter[] }>('/api/workspace'),
   updateNovel: (novelId: string, payload: Partial<NovelWorkspace>) =>
     request<{ ok: boolean }>(`/api/novels/${novelId}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  retrieveContext: (
+    novelId: string,
+    payload: {
+      currentChapterNumber: number;
+      prompt: string;
+      characterCards?: CharacterCard[];
+      maxSnippets?: number;
+    }
+  ) =>
+    request<{ snippets: RetrievedSnippet[] }>(`/api/novels/${novelId}/retrieve-context`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   createChapter: (novelId: string, payload: Partial<Chapter>) =>
     request<{ chapter: Chapter }>(`/api/novels/${novelId}/chapters`, {
       method: 'POST',
@@ -54,7 +89,7 @@ export const api = {
   deleteChapter: (chapterId: string) =>
     request<{ ok: boolean }>(`/api/chapters/${chapterId}`, { method: 'DELETE' }),
 
-  // Datasets
+  // Shared Team Datasets
   datasets: () => request<{ datasets: DatasetItem[] }>('/api/datasets'),
   uploadDataset: (payload: {
     name: string;
@@ -62,39 +97,113 @@ export const api = {
     content: string;
     chunkOptions?: { splitMode?: 'chapter' | 'length'; chunkChars?: number; overlapChars?: number };
   }) => request<{ dataset: DatasetItem }>('/api/datasets', { method: 'POST', body: JSON.stringify(payload) }),
+  datasetContent: (id: string, params: { offset?: number; limit?: number; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.q) qs.set('q', params.q);
+    return request<DatasetContentResponse>(`/api/datasets/${id}/content?${qs.toString()}`);
+  },
+  datasetDownloadUrl: (id: string) => `/api/datasets/${id}/download`,
   deleteDataset: (id: string) => request<{ ok: boolean }>(`/api/datasets/${id}`, { method: 'DELETE' }),
 
-  // Training Runs
+  synthesizeSftStream: async (
+    datasetId: string,
+    payload: {
+      outputName: string;
+      bookTheme?: string;
+      styleHint?: string;
+      maxSamples?: number;
+      provider: 'worker' | 'external';
+      externalConfig?: { baseUrl: string; apiKey: string; model: string };
+    },
+    onEvent: (evt: {
+      type: 'progress' | 'done' | 'error';
+      current?: number;
+      total?: number;
+      completed?: number;
+      dataset?: DatasetItem;
+      error?: string;
+    }) => void
+  ) => {
+    const res = await fetch(`/api/datasets/${datasetId}/synthesize-sft`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson?.error || `反向提炼请求失败 (HTTP ${res.status})`);
+    }
+    if (!res.body) throw new Error('响应流为空');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        try {
+          const obj = JSON.parse(line.slice(5).trim());
+          onEvent(obj);
+          if (obj.type === 'error') throw new Error(obj.error || '反向提炼失败');
+        } catch (err) {
+          if (err instanceof SyntaxError) continue;
+          throw err;
+        }
+      }
+    }
+  },
+
+  // Team Training Runs
   runs: () => request<{ runs: TrainingRun[] }>('/api/runs'),
-  createRun: (payload: { datasetId: string; name: string; baseModel: string; config: TrainingConfig }) =>
-    request<{ run: TrainingRun }>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
+  createRun: (payload: {
+    datasetId: string;
+    name: string;
+    baseModel: string;
+    trainMethod: TrainMethod;
+    config: TrainingConfig;
+  }) => request<{ run: TrainingRun }>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   runDetail: (id: string) => request<RunDetailResponse>(`/api/runs/${id}`),
   stopRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${id}/stop`, { method: 'POST' }),
   deleteRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${id}`, { method: 'DELETE' }),
 
-  // LoRA Adapters
-  updateLora: (id: string, payload: { isShared?: boolean; name?: string; notes?: string }) =>
+  // Shared Trained Models
+  updateLora: (id: string, payload: { name?: string; notes?: string }) =>
     request<{ ok: boolean }>(`/api/loras/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   mountLora: (id: string) =>
-    request<{ ok: boolean; workerName?: string; gpuName?: string }>(`/api/loras/${id}/mount`, {
+    request<{ ok: boolean; switching?: boolean; workerName?: string; gpuName?: string }>(`/api/loras/${id}/mount`, {
       method: 'POST',
     }),
   deleteLora: (id: string) => request<{ ok: boolean }>(`/api/loras/${id}`, { method: 'DELETE' }),
 
   // Admin
   adminOverview: () => request<AdminOverview>('/api/admin/overview'),
+  updateMemberRole: (memberId: string, role: 'admin' | 'collaborator') =>
+    request<{ ok: boolean; member: { id: string; username: string; displayName: string; role: 'admin' | 'collaborator' } }>(
+      `/api/admin/members/${memberId}/role`,
+      { method: 'PATCH', body: JSON.stringify({ role }) }
+    ),
   createInvite: () => request<{ code: string }>('/api/admin/invites', { method: 'POST' }),
   updateStorage: (payload: {
-    storageMode: 'hf' | 's3' | 'local';
+    storageMode: 'hf' | 's3' | 'shared_fs' | 'local';
     hfRepoId?: string;
     hfToken?: string;
     s3Endpoint?: string;
     s3Bucket?: string;
     s3AccessKey?: string;
     s3SecretKey?: string;
-  }) => request<{ ok: boolean; storage: AdminOverview['storage'] }>('/api/admin/storage', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  }),
+    sharedFsDir?: string;
+  }) =>
+    request<{ ok: boolean; storage: AdminOverview['storage'] }>('/api/admin/storage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   rotateWorkerToken: () => request<{ workerToken: string }>('/api/admin/worker-token/rotate', { method: 'POST' }),
 };

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Edda Universal GPU Worker — Outbound reverse-WebSocket agent for Google Colab or any CUDA GPU node.
+Edda Universal GPU Worker — Outbound reverse-WebSocket agent for any CUDA GPU host.
 
 Features:
-- Connects outbound to Edda Control Plane (ws:// or wss://) so no public Colab port is needed.
-- Streams real-time GPU telemetry (VRAM, utilization, temp, power) every 2 seconds.
-- Supports single-GPU mode (--role both): automatically unloads inference model before training
-  to free 100% VRAM, trains LoRA, uploads weights, then reloads inference and hot-mounts the LoRA.
-- Supports multi-GPU scaling (--role train or --role infer) when multiple Colab sessions connect.
+- Connects outbound to Edda Control Plane (ws:// or wss://); no public inbound GPU port needed.
+- Supports dual inference backends: native transformers (default) and managed vLLM subprocess (--engine vllm).
+- Supports dynamic on-demand base model / full-FT checkpoint hot-swapping when idle.
+- Supports pluggable post-training methods (sft_lora, cpt_lora, dpo_lora, full_ft) in isolated subprocesses.
+- Respects CUDA_VISIBLE_DEVICES for accurate per-GPU telemetry on multi-GPU hosts.
 """
 
 import argparse
@@ -26,7 +26,7 @@ from typing import Any, Dict, Optional
 
 import websockets
 
-from inference_engine import EddaInferenceEngine
+from inference_engine import create_inference_engine
 from storage_client import download_adapter, download_dataset, upload_adapter
 
 SUBPROC_EVENT_PREFIX = "@@EDDA_EVENT@@"
@@ -43,24 +43,37 @@ def ws_to_http_base(ws_url: str) -> str:
     return clean.rstrip("/")
 
 
+def resolve_nvidia_smi_index() -> Optional[str]:
+    """Resolves the primary GPU index/UUID from CUDA_VISIBLE_DEVICES for accurate multi-GPU telemetry."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw:
+        return None
+    first = raw.split(",")[0].strip()
+    if not first or first in ("-1", "none", "NoDevFiles"):
+        return None
+    return first
+
+
 def query_gpu_telemetry() -> Dict[str, Any]:
-    """Reads live GPU metrics via nvidia-smi without fragile extra bindings."""
+    """Reads live GPU metrics via nvidia-smi scoped to the worker's assigned GPU."""
     try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-                "--format=csv,noheader,nounits",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        ).decode("utf-8").strip()
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ]
+        gpu_id = resolve_nvidia_smi_index()
+        if gpu_id is not None:
+            cmd.extend(["-i", gpu_id])
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=3).decode("utf-8").strip()
         first = out.splitlines()[0]
         parts = [p.strip() for p in first.split(",")]
+
         def _num(val: str) -> Optional[float]:
             if not val or val.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]"):
                 return None
             return round(float(val), 1)
+
         return {
             "gpuUtil": _num(parts[0]) or 0.0,
             "vramUsedMb": _num(parts[1]) or 0.0,
@@ -79,6 +92,7 @@ class EddaWorkerAgent:
         worker_token: str,
         name: str,
         role: str,
+        engine: str,
         base_model: str,
         max_model_len: int,
         cache_dir: str,
@@ -89,11 +103,16 @@ class EddaWorkerAgent:
         self.worker_id = f"wk_{name}_{socket.gethostname()[:12]}".replace(" ", "_")
         self.name = name
         self.role = role
+        self.engine = engine
         self.base_model = base_model
-        self.cache_root = Path(cache_dir)
+        self.cache_root = Path(cache_dir).expanduser()
         self.cache_root.mkdir(parents=True, exist_ok=True)
 
-        self.infer_engine = EddaInferenceEngine(base_model_id=base_model, max_model_len=max_model_len)
+        self.infer_engine = create_inference_engine(
+            engine_type=engine,
+            base_model_id=base_model,
+            max_model_len=max_model_len,
+        )
         self.hw = self.infer_engine.hardware_info()
 
         self.status = "loading_model" if role in ("both", "infer") else "idle"
@@ -127,12 +146,91 @@ class EddaWorkerAgent:
             {
                 "type": "telemetry",
                 "status": self.status,
-                "baseModel": self.base_model,
+                "engine": self.engine,
+                "baseModel": self.infer_engine.base_model_id,
+                "activeModelKey": self.infer_engine.active_model_key,
                 "precision": self.infer_engine.precision_mode,
                 "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
                 **stats,
             }
         )
+
+    def _handle_switch_model(self, msg: Dict[str, Any]) -> None:
+        req_id = str(msg.get("requestId") or "")
+        target_base = str(msg.get("baseModel") or self.base_model).strip()
+        full_info = msg.get("fullModelInfo")
+        pre_mount_lora = msg.get("preMountLora")
+
+        def worker_fn():
+            try:
+                if self.active_infer_stops or self.active_run_id:
+                    raise RuntimeError("节点当前正忙，无法切换模型")
+
+                self.status = "loading_model"
+                self._emit_telemetry_now()
+
+                if full_info and full_info.get("adapterKey"):
+                    full_key = str(full_info["adapterKey"])
+                    local_dir = download_adapter(
+                        adapter_key=full_key,
+                        storage_type=str(full_info.get("storageType", "local")),
+                        storage_uri=str(full_info.get("storageUri", "")),
+                        storage_config=full_info.get("storageConfig") or {},
+                        server_http_url=self.server_http_url,
+                        worker_token=self.worker_token,
+                        cache_root=self.cache_root,
+                        artifact_type="full",
+                    )
+                    self.infer_engine.switch_model(
+                        target_base_model=str(full_info.get("baseModel") or target_base),
+                        local_full_dir=local_dir,
+                        full_key=full_key,
+                    )
+                    self.base_model = self.infer_engine.base_model_id
+                else:
+                    self.infer_engine.switch_model(target_base_model=target_base)
+                    self.base_model = target_base
+                    if pre_mount_lora and pre_mount_lora.get("adapterKey"):
+                        key = str(pre_mount_lora["adapterKey"])
+                        local_dir = download_adapter(
+                            adapter_key=key,
+                            storage_type=str(pre_mount_lora.get("storageType", "local")),
+                            storage_uri=str(pre_mount_lora.get("storageUri", "")),
+                            storage_config=pre_mount_lora.get("storageConfig") or {},
+                            server_http_url=self.server_http_url,
+                            worker_token=self.worker_token,
+                            cache_root=self.cache_root,
+                            artifact_type="lora",
+                        )
+                        self.infer_engine.mount_adapter(key, local_dir)
+
+                self.status = "idle"
+                self.emit_threadsafe(
+                    {
+                        "type": "switch_model_done",
+                        "requestId": req_id,
+                        "ok": True,
+                        "baseModel": self.infer_engine.base_model_id,
+                        "activeModelKey": self.infer_engine.active_model_key,
+                        "precision": self.infer_engine.precision_mode,
+                        "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
+                    }
+                )
+                self._emit_telemetry_now()
+            except Exception as exc:
+                traceback.print_exc()
+                self.status = "idle" if self.infer_engine.is_loaded() else "error"
+                self.emit_threadsafe(
+                    {
+                        "type": "switch_model_done",
+                        "requestId": req_id,
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                self._emit_telemetry_now()
+
+        threading.Thread(target=worker_fn, daemon=True).start()
 
     def _handle_infer_start(self, msg: Dict[str, Any]) -> None:
         req_id = str(msg["requestId"])
@@ -157,17 +255,18 @@ class EddaWorkerAgent:
                             server_http_url=self.server_http_url,
                             worker_token=self.worker_token,
                             cache_root=self.cache_root,
+                            artifact_type="lora",
                         )
                         self.infer_engine.mount_adapter(key, local_dir)
 
                 self.status = "inferring"
                 self.infer_engine.stream_chat(
-                    model_id=str(msg.get("model", self.base_model)),
+                    model_id=str(msg.get("model", self.infer_engine.base_model_id)),
                     messages=msg.get("messages") or [],
                     temperature=float(msg.get("temperature", 0.8)),
                     top_p=float(msg.get("topP", 0.9)),
                     repetition_penalty=float(msg.get("repetitionPenalty", 1.05)),
-                    max_tokens=int(msg.get("maxTokens", 2048)),
+                    max_tokens=int(msg.get("maxTokens", 3200)),
                     enable_thinking=bool(msg.get("enableThinking", True)),
                     stop_event=stop_event,
                     on_chunk=lambda chunk: self.emit_threadsafe(
@@ -177,9 +276,7 @@ class EddaWorkerAgent:
                 self.emit_threadsafe({"type": "infer_done", "requestId": req_id})
             except Exception as exc:
                 traceback.print_exc()
-                self.emit_threadsafe(
-                    {"type": "infer_error", "requestId": req_id, "error": str(exc)}
-                )
+                self.emit_threadsafe({"type": "infer_error", "requestId": req_id, "error": str(exc)})
             finally:
                 self.active_infer_stops.pop(req_id, None)
                 if self.active_run_id is None and self.infer_engine.is_loaded():
@@ -202,6 +299,7 @@ class EddaWorkerAgent:
                     server_http_url=self.server_http_url,
                     worker_token=self.worker_token,
                     cache_root=self.cache_root,
+                    artifact_type="lora",
                 )
                 self.infer_engine.mount_adapter(key, local_dir)
                 self._emit_telemetry_now()
@@ -215,6 +313,7 @@ class EddaWorkerAgent:
         dataset_id = str(msg["datasetId"])
         dataset_format = str(msg.get("datasetFormat", "alpaca"))
         base_model = str(msg.get("baseModel", self.base_model))
+        train_method = str(msg.get("trainMethod") or (msg.get("config") or {}).get("trainMethod") or "sft_lora")
         adapter_key = str(msg["adapterKey"])
         config = msg.get("config") or {}
         storage_config = msg.get("storageConfig") or {}
@@ -233,13 +332,14 @@ class EddaWorkerAgent:
             self.emit_threadsafe({"type": "train_log", "runId": run_id, "line": line})
 
         def worker_fn():
-            adapter_out_dir = self.cache_root / "loras" / adapter_key
+            is_full = train_method == "full_ft"
+            out_parent = self.cache_root / ("models" if is_full else "loras")
+            adapter_out_dir = out_parent / adapter_key
             try:
-                # Abort any running inference and unload base model on shared GPU nodes
                 for ev in list(self.active_infer_stops.values()):
                     ev.set()
                 if self.role == "both" and self.infer_engine.is_loaded():
-                    log("[Worker] Unloading inference model to reclaim 100% VRAM for LoRA training...")
+                    log("[Worker] Unloading inference model to reclaim 100% VRAM for training...")
                     self.infer_engine.unload()
 
                 ds_path = run_dir / f"{dataset_id}.jsonl"
@@ -249,7 +349,6 @@ class EddaWorkerAgent:
                 if adapter_out_dir.exists():
                     shutil.rmtree(adapter_out_dir, ignore_errors=True)
 
-                # Run LoRA training in an isolated child subprocess so OS kernel guarantees 100% VRAM release on exit
                 job_spec_path = run_dir / "job.json"
                 job_spec_path.write_text(
                     json.dumps(
@@ -258,6 +357,7 @@ class EddaWorkerAgent:
                             "datasetPath": str(ds_path),
                             "datasetFormat": dataset_format,
                             "baseModel": base_model,
+                            "trainMethod": train_method,
                             "config": config,
                             "outputDir": str(adapter_out_dir),
                             "stopFlagPath": str(stop_flag),
@@ -302,6 +402,7 @@ class EddaWorkerAgent:
                 if subproc_error or rc != 0 or subproc_result is None:
                     raise RuntimeError(subproc_error or f"Training subprocess exited with code {rc}")
                 result = subproc_result
+                artifact_type = str(result.get("artifactType") or ("full" if is_full else "lora"))
 
                 def on_bg_synced(st_type: str, st_uri: str, sz_mb: float):
                     self.emit_threadsafe(
@@ -320,20 +421,27 @@ class EddaWorkerAgent:
                     storage_config=storage_config,
                     server_http_url=self.server_http_url,
                     worker_token=self.worker_token,
+                    artifact_type=artifact_type,
                     log_fn=log,
                     on_bg_synced=on_bg_synced,
                 )
-                log(f"[Storage] LoRA '{adapter_key}' ({size_mb} MB) ready -> {storage_uri}")
+                log(f"[Storage] Artifact '{adapter_key}' ({artifact_type}, {size_mb} MB) ready -> {storage_uri}")
 
-                # Reload inference engine (100% clean VRAM!) & immediately hot-mount the newly trained LoRA
                 loaded_loras = []
                 if self.role == "both":
-                    log("[Worker] Reloading inference model & hot-mounting trained LoRA...")
+                    log("[Worker] Reloading inference model...")
                     self.status = "loading_model"
                     self._emit_telemetry_now()
-                    self.infer_engine.load()
-                    if base_model == self.base_model:
-                        loaded_loras = self.infer_engine.mount_adapter(adapter_key, adapter_out_dir)
+                    if artifact_type == "full":
+                        self.infer_engine.switch_model(
+                            target_base_model=base_model,
+                            local_full_dir=adapter_out_dir,
+                            full_key=adapter_key,
+                        )
+                    else:
+                        self.infer_engine.load()
+                        if base_model == self.infer_engine.base_model_id and not self.infer_engine.active_model_key:
+                            loaded_loras = self.infer_engine.mount_adapter(adapter_key, adapter_out_dir)
                     log(f"[Worker] Inference restored. Mounted LoRAs: {loaded_loras}")
 
                 self.status = "idle"
@@ -344,6 +452,8 @@ class EddaWorkerAgent:
                         "type": "train_stopped" if result.get("stopped") else "train_complete",
                         "runId": run_id,
                         "adapterKey": adapter_key,
+                        "artifactType": artifact_type,
+                        "trainMethod": train_method,
                         "storageType": storage_type,
                         "storageUri": storage_uri,
                         "finalLoss": result.get("finalLoss"),
@@ -368,9 +478,7 @@ class EddaWorkerAgent:
                 self.status = "idle"
                 self.active_run_id = None
                 self.active_train_stop_flag = None
-                self.emit_threadsafe(
-                    {"type": "train_failed", "runId": run_id, "error": err_text}
-                )
+                self.emit_threadsafe({"type": "train_failed", "runId": run_id, "error": err_text})
                 self._emit_telemetry_now()
 
         threading.Thread(target=worker_fn, daemon=True).start()
@@ -386,7 +494,11 @@ class EddaWorkerAgent:
 
         while True:
             try:
-                print(f"[Edda Worker] Connecting to {self.server_ws_url} as '{self.name}' ({self.role})...", flush=True)
+                print(
+                    f"[Edda Worker] Connecting to {self.server_ws_url} as '{self.name}' "
+                    f"(role={self.role}, engine={self.engine}, model={self.base_model})...",
+                    flush=True,
+                )
                 async with websockets.connect(
                     connect_url,
                     ping_interval=30,
@@ -403,10 +515,12 @@ class EddaWorkerAgent:
                                 "workerId": self.worker_id,
                                 "name": self.name,
                                 "role": self.role,
+                                "engine": self.engine,
                                 "gpuName": self.hw["gpuName"],
                                 "vramTotalMb": self.hw["vramTotalMb"],
                                 "computeCap": self.hw["computeCap"],
-                                "baseModel": self.base_model,
+                                "baseModel": self.infer_engine.base_model_id,
+                                "activeModelKey": self.infer_engine.active_model_key,
                                 "precision": self.infer_engine.precision_mode,
                                 "status": self.status,
                                 "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
@@ -438,6 +552,8 @@ class EddaWorkerAgent:
                                     ev.set()
                             elif mtype == "mount_lora":
                                 self._handle_mount_lora(msg)
+                            elif mtype == "switch_model":
+                                self._handle_switch_model(msg)
                             elif mtype == "train_start":
                                 self._handle_train_start(msg)
                             elif mtype == "train_stop":
@@ -462,14 +578,15 @@ class EddaWorkerAgent:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Edda GPU Worker")
+    parser = argparse.ArgumentParser(description="Edda Universal GPU Worker")
     parser.add_argument("--server", required=True, help="Control Plane WS URL, e.g. wss://edda.example.com/ws/worker")
     parser.add_argument("--token", required=True, help="Worker authentication token from Edda Nodes & Access")
-    parser.add_argument("--name", default="colab-gpu-1", help="Friendly node name")
+    parser.add_argument("--name", default="gpu-node-1", help="Friendly node name")
     parser.add_argument("--role", choices=["both", "train", "infer"], default="both")
-    parser.add_argument("--model", default="Qwen/Qwen3-8B", help="Base HuggingFace model ID")
-    parser.add_argument("--max-model-len", type=int, default=8192)
-    parser.add_argument("--cache-dir", default="/content/edda_cache")
+    parser.add_argument("--engine", choices=["transformers", "vllm"], default="transformers")
+    parser.add_argument("--model", default="Qwen/Qwen3-14B", help="Default HuggingFace base model ID or local path")
+    parser.add_argument("--max-model-len", type=int, default=24576)
+    parser.add_argument("--cache-dir", default="./edda_cache")
     args = parser.parse_args()
 
     agent = EddaWorkerAgent(
@@ -477,6 +594,7 @@ def main():
         worker_token=args.token,
         name=args.name,
         role=args.role,
+        engine=args.engine,
         base_model=args.model,
         max_model_len=args.max_model_len,
         cache_dir=args.cache_dir,

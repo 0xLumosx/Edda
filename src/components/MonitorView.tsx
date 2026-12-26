@@ -3,8 +3,6 @@ import {
   ArrowRight,
   Check,
   Copy,
-  GlobeHemisphereWest,
-  LockSimple,
   PenNib,
   Stop,
   TerminalWindow,
@@ -13,6 +11,7 @@ import {
 } from '@phosphor-icons/react';
 import { api } from '../lib/api';
 import type {
+  AuthUser,
   GpuWorker,
   RunDetailResponse,
   TrainingLog,
@@ -23,6 +22,7 @@ import type {
 import { LineChart } from './LineChart';
 
 interface MonitorViewProps {
+  currentUser: AuthUser;
   workers: GpuWorker[];
   runs: TrainingRun[];
   selectedRunId: string | null;
@@ -47,11 +47,18 @@ const STATUS_META: Record<string, { label: string; dot: string }> = {
   failed: { label: '失败', dot: 'status-dot--error' },
 };
 
+const METHOD_LABELS: Record<string, string> = {
+  sft_lora: 'SFT LoRA',
+  cpt_lora: 'CPT LoRA',
+  dpo_lora: 'DPO LoRA',
+  full_ft: 'Full-FT 全参',
+};
+
 const WORKER_STATUS_LABEL: Record<string, string> = {
   idle: '空闲就绪',
   loading_model: '加载模型中',
   inferring: '推理生成中',
-  training: 'LoRA 训练中',
+  training: '训练中',
   error: '节点异常',
 };
 
@@ -64,6 +71,7 @@ function formatEta(sec: number | null): string {
 }
 
 export const MonitorView: React.FC<MonitorViewProps> = ({
+  currentUser,
   workers,
   runs,
   selectedRunId,
@@ -77,7 +85,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [togglingShare, setTogglingShare] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -106,7 +113,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     fetchDetail(activeRunId);
   }, [activeRunId, liveEventCounter.updateTick]);
 
-  // Apply real-time SSE metric/log/sample appends without full refetch flicker
   useEffect(() => {
     const m = liveEventCounter.metric;
     if (!m || !detail || m.runId !== detail.run.id) return;
@@ -182,21 +188,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
-  const handleToggleShare = async () => {
+  const handleDeleteAdapter = async () => {
     if (!detail?.adapter) return;
-    setTogglingShare(true);
+    if (!window.confirm(`确定删除模型权重「${detail.adapter.name}」吗？`)) return;
     try {
-      const nextShared = !detail.adapter.isShared;
-      await api.updateLora(detail.adapter.id, { isShared: nextShared });
-      setDetail((prev) =>
-        prev && prev.adapter ? { ...prev, adapter: { ...prev.adapter, isShared: nextShared } } : prev
-      );
+      await api.deleteLora(detail.adapter.id);
+      setDetail((prev) => (prev ? { ...prev, adapter: null } : prev));
       onRefreshModels();
-      showToast(nextShared ? '已公开该 LoRA 给团队共同创作者使用' : '已改为仅自己可见');
+      showToast('已删除该训练产物');
     } catch (err: any) {
-      showToast(err?.message || '切换共享状态失败');
-    } finally {
-      setTogglingShare(false);
+      showToast(err?.message || '删除失败');
     }
   };
 
@@ -238,14 +239,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         ? 100
         : 0;
 
+  const canStopRun = Boolean(runObj && (runObj.isOwner || currentUser.role === 'admin'));
+
   return (
     <div className="page-scroll">
       <div className="page-container">
         <header className="page-header">
           <div>
-            <h1 className="page-title">训练与 GPU 实时监测</h1>
+            <h1 className="page-title">团队训练与 GPU 监测</h1>
             <p className="page-desc">
-              实时追踪 Colab GPU 显存、算力利用率与当前账号的 Loss 曲线、试写演化样本；训练结束可直接载入写作台或发布共享。
+              实时追踪各算力节点的显存、算力利用率以及团队全部训练队列的 Loss 曲线与试写演化；训练完成后产物自动对全员开放试写。
             </p>
           </div>
         </header>
@@ -259,7 +262,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
           {workers.length === 0 ? (
             <div className="empty-inline">
-              暂无在线 GPU 节点。管理员可在「节点与权限」复制接入命令并在 Colab 中启动 Worker。
+              暂无在线 GPU 节点。管理员可在「节点与权限」复制接入命令并启动推理或训练节点。
             </div>
           ) : (
             <div className="worker-telemetry-list">
@@ -267,9 +270,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 const latest = w.latestTelemetry;
                 const vramUsedGb = latest ? (latest.vramUsedMb / 1024).toFixed(1) : '0.0';
                 const vramTotalGb = ((latest?.vramTotalMb || w.vramTotalMb || 1) / 1024).toFixed(1);
-                const statusLabel = w.busyByOther
-                  ? '协作者训练占用'
-                  : WORKER_STATUS_LABEL[w.status] || w.status;
+                const statusLabel =
+                  w.status === 'training' && w.activeRunOwnerName
+                    ? `${w.activeRunOwnerName} 训练中`
+                    : WORKER_STATUS_LABEL[w.status] || w.status;
                 const dotClass =
                   w.status === 'training' || w.status === 'inferring'
                     ? 'status-dot--streaming'
@@ -309,11 +313,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         <strong className="worker-name">{w.name}</strong>
                         <span className="model-tag">{w.gpuName}</span>
                         <span className="model-tag mono">{w.role}</span>
+                        {w.engine && <span className="model-tag mono">{w.engine}</span>}
                       </div>
                       <div className="worker-metrics-strip">
                         <div className="metric-kv">
                           <span>状态</span>
                           <strong>{statusLabel}</strong>
+                        </div>
+                        <div className="metric-kv">
+                          <span>当前模型</span>
+                          <strong className="mono">{w.activeModelKey || w.baseModel}</strong>
                         </div>
                         <div className="metric-kv">
                           <span>显存</span>
@@ -326,16 +335,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           <strong className="mono">{latest ? `${latest.gpuUtil.toFixed(0)}%` : '—'}</strong>
                         </div>
                         <div className="metric-kv">
-                          <span>温度 / 功耗</span>
-                          <strong className="mono">
-                            {latest?.tempC != null ? `${latest.tempC}°C` : '—'}
-                            {latest?.powerW != null ? ` · ${latest.powerW}W` : ''}
-                          </strong>
-                        </div>
-                        <div className="metric-kv">
                           <span>已挂 LoRA</span>
                           <strong className="mono">
-                            {w.loadedLoras.length > 0 ? w.loadedLoras.join(', ') : '仅基座'}
+                            {w.loadedLoras.length > 0 ? w.loadedLoras.join(', ') : '仅底座'}
                           </strong>
                         </div>
                       </div>
@@ -361,16 +363,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
         {/* Runs Split Layout */}
         <div className="monitor-grid">
-          {/* Left: Run History List */}
-          <section className="panel" aria-label="我的训练记录">
+          {/* Left: Team Run History List */}
+          <section className="panel" aria-label="团队训练记录">
             <div className="panel-head">
-              <h2 className="panel-title">训练任务</h2>
+              <h2 className="panel-title">团队训练队列</h2>
               <span className="panel-meta tabular">{runs.length} 条</span>
             </div>
 
             {runs.length === 0 ? (
               <div className="empty-inline">
-                尚无训练记录。前往「训练」发起一次 LoRA 微调后，所有曲线与日志会在此实时展示。
+                尚无训练记录。前往「训练」发起一次微调后，所有曲线、日志与试写演化会在此实时展示。
               </div>
             ) : (
               <div className="run-list">
@@ -396,23 +398,24 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           <span className={`status-dot ${st.dot}`} />
                           <span>{r.name}</span>
                         </span>
-                        {r.status !== 'running' && (
+                        {r.isOwner && r.status !== 'running' && (
                           <button
                             type="button"
                             className="chapter-delete"
                             onClick={(e) => handleDeleteRun(r, e)}
                             aria-label={`删除 ${r.name}`}
+                            title="仅发起人可删除"
                           >
                             <Trash size={13} />
                           </button>
                         )}
                       </div>
                       <div className="run-item-sub">
-                        <span>{st.label}</span>
+                        <span>{r.ownerName || '协作者'}</span>
                         <span>·</span>
-                        <span className="mono">
-                          {r.totalSteps > 0 ? `${r.currentStep}/${r.totalSteps}` : '等待调度'}
-                        </span>
+                        <span>{METHOD_LABELS[r.trainMethod] || r.trainMethod}</span>
+                        <span>·</span>
+                        <span>{st.label}</span>
                         {r.latestLoss != null && (
                           <>
                             <span>·</span>
@@ -449,8 +452,13 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           />
                           {(STATUS_META[runObj.status] || { label: runObj.status }).label}
                         </span>
+                        <span className="model-tag">
+                          {METHOD_LABELS[runObj.trainMethod] || runObj.trainMethod}
+                        </span>
                       </div>
                       <div className="run-detail-meta">
+                        <span>发起人：{runObj.ownerName}{runObj.isOwner ? '（我）' : ''}</span>
+                        <span>·</span>
                         <span>语料：{runObj.datasetName}</span>
                         <span>·</span>
                         <span className="mono">{runObj.baseModel}</span>
@@ -464,7 +472,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     </div>
 
                     <div className="run-detail-actions">
-                      {(runObj.status === 'running' || runObj.status === 'queued') && (
+                      {(runObj.status === 'running' || runObj.status === 'queued') && canStopRun && (
                         <button
                           type="button"
                           className="btn"
@@ -478,19 +486,17 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
                       {detail?.adapter && (
                         <>
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={handleToggleShare}
-                            disabled={togglingShare}
-                          >
-                            {detail.adapter.isShared ? (
-                              <GlobeHemisphereWest size={14} />
-                            ) : (
-                              <LockSimple size={14} />
-                            )}
-                            <span>{detail.adapter.isShared ? '已对团队共享' : '发布给团队共享'}</span>
-                          </button>
+                          {detail.adapter.isOwner && (
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={handleDeleteAdapter}
+                              title="仅训练者本人可删除权重"
+                            >
+                              <Trash size={14} />
+                              <span>删除权重</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn--primary"
@@ -534,8 +540,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   {detail?.adapter && (
                     <div className="adapter-banner">
                       <span className="mono">
-                        LoRA Key: {detail.adapter.adapterKey} · {detail.adapter.sizeMb ?? '—'} MB ·{' '}
-                        {detail.adapter.storageUri}
+                        {detail.adapter.artifactType === 'full' ? '全参模型' : 'LoRA'} Key:{' '}
+                        {detail.adapter.adapterKey} · 训练者：{detail.adapter.ownerName} ·{' '}
+                        {detail.adapter.sizeMb ?? '—'} MB · {detail.adapter.storageUri}
                       </span>
                     </div>
                   )}

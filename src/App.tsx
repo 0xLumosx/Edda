@@ -15,6 +15,7 @@ import { MonitorView } from './components/MonitorView';
 import { NodesView } from './components/NodesView';
 import { TrainView } from './components/TrainView';
 import { WriteView } from './components/WriteView';
+import { DEFAULT_BASE_MODEL } from './data/presets';
 import { api } from './lib/api';
 import type {
   AuthUser,
@@ -46,7 +47,8 @@ export default function App() {
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [runs, setRuns] = useState<TrainingRun[]>([]);
 
-  const [selectedModelId, setSelectedModelId] = useState<string>('Qwen/Qwen3-8B');
+  const [selectedModelId, setSelectedModelId] = useState<string>(DEFAULT_BASE_MODEL);
+  const hasManualModelPickRef = useRef(false);
   const [preselectedDatasetId, setPreselectedDatasetId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
@@ -63,7 +65,12 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  const handleSelectModel = useCallback((id: string) => {
+    hasManualModelPickRef.current = true;
+    setSelectedModelId(id);
   }, []);
 
   useEffect(() => {
@@ -77,6 +84,9 @@ export default function App() {
       .then((res) => {
         setNeedsSetup(res.needsSetup);
         setUser(res.user);
+        if (res.defaultBaseModel && !hasManualModelPickRef.current) {
+          setSelectedModelId(res.defaultBaseModel);
+        }
       })
       .catch(() => {})
       .finally(() => setAuthLoading(false));
@@ -85,7 +95,12 @@ export default function App() {
   const refreshModels = useCallback(() => {
     api
       .models()
-      .then((res) => setModelsData(res))
+      .then((res) => {
+        setModelsData(res);
+        if (!hasManualModelPickRef.current && res.baseModel) {
+          setSelectedModelId(res.activeWorker?.activeModelKey || res.baseModel);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -123,12 +138,28 @@ export default function App() {
             return {
               ...w,
               status: msg.status || w.status,
+              baseModel: msg.baseModel || w.baseModel,
+              activeModelKey: msg.activeModelKey !== undefined ? msg.activeModelKey : w.activeModelKey,
               loadedLoras: Array.isArray(msg.loadedLoras) ? msg.loadedLoras : w.loadedLoras,
               latestTelemetry: msg.point,
               telemetryHistory: history,
             };
           })
         );
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('model_switched', (e) => {
+      try {
+        const msg = JSON.parse((e as MessageEvent).data);
+        refreshModels();
+        if (msg.ok) {
+          showToast(`节点 ${msg.workerName} 已切换至 ${msg.activeModelKey || msg.baseModel}`);
+        } else {
+          showToast(`模型切换失败：${msg.error || '请检查节点日志'}`);
+        }
       } catch {
         // ignore
       }
@@ -141,7 +172,7 @@ export default function App() {
         refreshModels();
         setLiveEvents((prev) => ({ ...prev, updateTick: prev.updateTick + 1 }));
         if (msg.status === 'completed') {
-          showToast('LoRA 训练完成，已自动保存并可供写作试写');
+          showToast('模型训练完成，已自动入库并可供全员试写');
         } else if (msg.status === 'failed') {
           showToast(`训练任务失败：${msg.errorMsg || '请查看日志'}`);
         }
@@ -262,10 +293,10 @@ export default function App() {
         : 'status-dot--warn';
   const gpuPillLabel = !primaryWorker
     ? '未连接 GPU'
-    : primaryWorker.status === 'training'
-      ? 'GPU 训练中'
-      : primaryWorker.status === 'loading_model'
-        ? '模型加载中'
+    : workers.some((w) => w.status === 'loading_model')
+      ? '模型加载中'
+      : workers.some((w) => w.status === 'training')
+        ? `${workers.length} GPU · 训练中`
         : `${workers.length} GPU · ${primaryWorker.gpuName.replace(/^Tesla\s+|^NVIDIA\s+/i, '')}`;
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badgeDot?: boolean }> = [
@@ -343,7 +374,7 @@ export default function App() {
             modelsData={modelsData}
             onRefreshModels={refreshModels}
             selectedModelId={selectedModelId}
-            onSelectModelId={setSelectedModelId}
+            onSelectModelId={handleSelectModel}
             showToast={showToast}
           />
         )}
@@ -374,6 +405,7 @@ export default function App() {
 
         {activeTab === 'monitor' && (
           <MonitorView
+            currentUser={user}
             workers={workers}
             runs={runs}
             selectedRunId={selectedRunId}
@@ -381,9 +413,9 @@ export default function App() {
             onRefreshRuns={refreshRuns}
             onRefreshModels={refreshModels}
             onLoadAdapterInWrite={(adapterKey) => {
-              setSelectedModelId(adapterKey);
+              handleSelectModel(adapterKey);
               setActiveTab('write');
-              showToast('已切换至新训练的 LoRA，可以直接在下方试写');
+              showToast('已切换至该训练模型，可以直接在下方试写');
             }}
             liveEventCounter={liveEvents}
             showToast={showToast}
@@ -391,7 +423,7 @@ export default function App() {
         )}
 
         {activeTab === 'nodes' && user.role === 'admin' && (
-          <NodesView workers={workers} showToast={showToast} />
+          <NodesView currentUser={user} workers={workers} showToast={showToast} />
         )}
       </div>
 

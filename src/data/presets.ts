@@ -1,4 +1,49 @@
-import type { SamplePrompt, StylePreset, TrainingConfig } from '../types';
+import type { SamplePrompt, StylePreset, TrainMethod, TrainingConfig } from '../types';
+
+export const DEFAULT_BASE_MODEL = 'Qwen/Qwen3-14B';
+
+export const RECOMMENDED_BASE_MODELS: Array<{ id: string; note: string }> = [
+  { id: 'Qwen/Qwen3-14B', note: '方案 A 默认 · 24GB 4090 甜点' },
+  { id: 'Qwen/Qwen3-32B', note: '中文高阶 · 需 32GB+ 推理 / 80GB 训练' },
+  { id: 'Qwen/Qwen3-8B', note: '轻量兼容 · 16GB 显存可跑' },
+  { id: 'Qwen/Qwen3-8B-Base', note: '纯预训练裸底座 · 适合重度 CPT' },
+  { id: 'Qwen/Qwen3.5-27B', note: '原生 256K 长文 · 推荐 80GB BF16' },
+  { id: 'zai-org/GLM-4-9B-0414', note: '智谱 9B · 中文对白自然无思考链' },
+  { id: 'zai-org/GLM-4-32B-0414', note: '智谱 32B · 中文语感强' },
+  { id: 'google/gemma-3-12b-it', note: 'Gemma 3 12B · 散文感松弛' },
+];
+
+export const TRAIN_METHOD_OPTIONS: Array<{
+  id: TrainMethod;
+  label: string;
+  shortLabel: string;
+  desc: string;
+}> = [
+  {
+    id: 'sft_lora',
+    label: 'SFT LoRA（默认）',
+    shortLabel: 'SFT LoRA',
+    desc: '指令与文风微调，配合记忆对齐语料同步学文风与人设遵循。',
+  },
+  {
+    id: 'cpt_lora',
+    label: 'CPT LoRA 续训',
+    shortLabel: 'CPT LoRA',
+    desc: '针对纯文本长篇小说切块做继续预训练，吸收作者句法与用词分布。',
+  },
+  {
+    id: 'dpo_lora',
+    label: 'DPO 偏好对齐 LoRA',
+    shortLabel: 'DPO LoRA',
+    desc: '用「好文风 chosen vs AI 味 rejected」对比对压制套话，零额外参考模型显存。',
+  },
+  {
+    id: 'full_ft',
+    label: '全参数微调（Full-FT）',
+    shortLabel: 'Full-FT',
+    desc: '放开全部参数做 BF16/FP16 微调并导出完整模型，需大显存与云端/共享目录存储。',
+  },
+];
 
 export const STYLE_PRESETS: StylePreset[] = [
   {
@@ -44,17 +89,37 @@ export const STYLE_PRESETS: StylePreset[] = [
   },
 ];
 
-export const TARGET_WORD_OPTIONS = [500, 1000, 1500, 2500];
+// Scene-sized targets (1800-2500 recommended per scene) + full long-chapter targets (6000-8000)
+export const TARGET_WORD_OPTIONS = [1000, 1800, 2500, 4000, 6000, 8000];
 
 export const SAMPLE_PROMPTS: SamplePrompt[] = [
   {
     id: 'fog-harbor',
     genre: '海港悬疑',
     chapterTitle: '雾港旧灯',
+    theme: '被掩埋的工业事故与代际沉默：真相从未沉没，只是借着旧物反复回到当事人的后代手里。底线：绝不靠直白说教破案，所有揭露都经由物证与人物克制的失态完成。',
     worldSetting:
       '1994年冬，北方衰落的工业雾港“北石埠”。老灯塔已停用七年，城里流传着一艘沉船仍会在大雾夜鸣笛的旧闻。',
     characters:
       '林屿：三十岁，前水文站绘图员，寡言细心，右掌留有旧烫伤。\n周伯：老修船棚守棚人，知晓八七年沉船隐情。',
+    characterCards: [
+      {
+        id: 'char_linyu',
+        name: '林屿',
+        coreTraits: '三十岁前水文站绘图员，克制执拗，观察细节远多于开口',
+        speechStyle: '短句直问，极少使用感叹号或情绪化措辞',
+        currentState: '刚整理完亡父遗物，带着写有自己名字的旧船票存根追查真相',
+        relationships: '周伯是父亲旧识，对他既警觉又有所求',
+      },
+      {
+        id: 'char_zhoubo',
+        name: '周伯',
+        coreTraits: '老修船棚守棚人，久经世故，习惯用手中活计遮掩心绪',
+        speechStyle: '北方港口老匠人口吻，回答常绕半拍、话留三分',
+        currentState: '一眼认出船票来历，竭力压住当年开闸沉船的秘密',
+        relationships: '欠林屿父亲一份旧情，不想林屿卷入旧案',
+      },
+    ],
     recap:
       '林屿受托整理亡父遗物，在泛黄的航海日志夹层里，摸出一张写有自己姓名、却签发于他出生前两年的船票存根。',
     prompt:
@@ -65,10 +130,29 @@ export const SAMPLE_PROMPTS: SamplePrompt[] = [
     id: 'nordic-saga',
     genre: '冷峻奇幻',
     chapterTitle: '灰烬颂诗',
+    theme: '铭记与遗忘的代价：维持秩序的誓言往往建立在被刻意抹去的先人罪责之上。底线：保持冷冽寓言感，禁止现代口语和热血套话。',
     worldSetting:
       '永冬临近的北境峡湾“霜骨城”，古老的吟游诗人们用刻在桦木板上的诗句维系王国边界的誓约。',
     characters:
       '埃里克：年轻的抄诗学徒，能听见木板裂纹中的旧声。\n希尔德：失明的女长老，掌管王室最后三块无字碑。',
+    characterCards: [
+      {
+        id: 'char_erik',
+        name: '埃里克',
+        coreTraits: '敏感警觉的抄诗学徒，对先王律令心存敬畏又忍不住怀疑',
+        speechStyle: '措辞恭谨但常在关键处脱口问出忌讳问题',
+        currentState: '目睹冰湖开裂与火盆自熄，提铜灯赴碑廊报信',
+        relationships: '视希尔德为师长，同时察觉她隐瞒了百年旧誓的缺行',
+      },
+      {
+        id: 'char_hilde',
+        name: '希尔德',
+        coreTraits: '失明的碑廊女长老，沉静威严，靠触觉与余温辨识古老铭文',
+        speechStyle: '简短、带比喻与停顿，从不急于解释',
+        currentState: '预感永冬誓约即将失效，准备把断碑秘密交托给埃里克',
+        relationships: '将埃里克视为唯一能听见裂纹旧声的继承人',
+      },
+    ],
     recap:
       '昨夜城外冰湖裂开一道黑缝，守城火盆无风自熄，王廷传令要求在黎明前续完百年前中断的《霜誓诗》。',
     prompt:
@@ -79,10 +163,29 @@ export const SAMPLE_PROMPTS: SamplePrompt[] = [
     id: 'rainy-bookshop',
     genre: '都市志怪',
     chapterTitle: '旧书借阅卡',
+    theme: '时间借贷与身份错位：每一笔看似偶然的旧物归还，都在向当事人的记忆索要利息。底线：通过器物、纸张与雨夜静谧营造异样，不直接跳脸惊吓。',
     worldSetting:
       '南方连绵梅雨季的老城区巷尾，一家只在午夜亮灯的旧书店“拾遗斋”，书页间常夹着无法查证来历的借阅记录。',
     characters:
       '沈砚：古籍修复师，对纸张年份极其敏感。\n店主阿迟：总穿着浅灰长衫，说话慢半拍。',
+    characterCards: [
+      {
+        id: 'char_shenyan',
+        name: '沈砚',
+        coreTraits: '专业严谨的古籍修复师，遇异事习惯先用职业眼光验真伪再表态',
+        speechStyle: '条理清晰，冷静追问细节，绝不歇斯底里',
+        currentState: '手中捏着签发于自己出生前三十年的亲笔签名借书卡',
+        relationships: '初次深夜闯入拾遗斋，对阿迟充满疑虑',
+      },
+      {
+        id: 'char_achi',
+        name: '阿迟',
+        coreTraits: '旧书店店主，神情淡泊，似乎早就见过无数次类似访客',
+        speechStyle: '语速缓慢，措辞礼貌疏离，常在平静陈述里抛下钩子',
+        currentState: '正要翻开黑布面总账本，展示上一位归还者的名字',
+        relationships: '知道沈砚与借书卡的旧渊源，但按规矩只透一半',
+      },
+    ],
     recap:
       '沈砚避雨闯入拾遗斋，从顶层书架抽出一本民国排印的冷门志怪集，翻开扉页却掉出一张印着自己亲笔签名的借书卡。',
     prompt:
@@ -92,6 +195,7 @@ export const SAMPLE_PROMPTS: SamplePrompt[] = [
 ];
 
 export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
+  trainMethod: 'sft_lora',
   trainMode: 'auto',
   precision: '4bit',
   loraR: 16,
@@ -100,12 +204,14 @@ export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
   targetModules: 'all-linear',
   useRslora: false,
   useDora: false,
+  dpoBeta: 0.1,
+  allowLocalFullModelCache: false,
   epochs: 3,
   maxSteps: -1,
   batchSize: 1,
   gradAccum: 8,
-  cutoffLen: 1536,
-  learningRate: 2e-4,
+  cutoffLen: 4096,
+  learningRate: 1e-4,
   lrScheduler: 'cosine',
   warmupRatio: 0.05,
   weightDecay: 0.01,
@@ -131,9 +237,9 @@ export interface GpuTrainingPreset {
 
 export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
   {
-    id: 't4-qlora',
-    label: 'T4 15GB · QLoRA',
-    meta: '4-bit NF4 · len 1024 · bs 1×8',
+    id: '4090-14b-qlora',
+    label: '4090 24GB · 14B QLoRA',
+    meta: '4-bit NF4 · len 4096 · r=16（方案 A 推荐）',
     patch: {
       precision: '4bit',
       loraR: 16,
@@ -141,7 +247,8 @@ export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
       targetModules: 'all-linear',
       batchSize: 1,
       gradAccum: 8,
-      cutoffLen: 1024,
+      cutoffLen: 4096,
+      learningRate: 1e-4,
       optim: 'paged_adamw_8bit',
       gradientCheckpoint: true,
       maxSteps: -1,
@@ -149,17 +256,18 @@ export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
     },
   },
   {
-    id: 'l4-qlora',
-    label: 'L4 24GB · 标准微调',
-    meta: '4-bit NF4 · len 2048 · bs 2×8',
+    id: '5090-14b-long',
+    label: '5090 32GB · 14B 长文',
+    meta: '4-bit NF4 · len 6144 · r=32',
     patch: {
       precision: '4bit',
       loraR: 32,
       loraAlpha: 64,
       targetModules: 'all-linear',
-      batchSize: 2,
+      batchSize: 1,
       gradAccum: 8,
-      cutoffLen: 2048,
+      cutoffLen: 6144,
+      learningRate: 8e-5,
       optim: 'paged_adamw_8bit',
       gradientCheckpoint: true,
       maxSteps: -1,
@@ -167,9 +275,9 @@ export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
     },
   },
   {
-    id: 'a100-bf16',
-    label: 'A100 40GB+ · BF16 LoRA',
-    meta: '全精度 BF16 · len 4096 · r=32',
+    id: 'a800-bf16',
+    label: 'A800/A100 80GB · BF16',
+    meta: '全精度 BF16 · len 6144 · 适配 14B/32B 或全参',
     patch: {
       precision: 'bf16',
       loraR: 32,
@@ -177,8 +285,28 @@ export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
       targetModules: 'all-linear',
       batchSize: 2,
       gradAccum: 8,
-      cutoffLen: 4096,
+      cutoffLen: 6144,
+      learningRate: 5e-5,
       optim: 'adamw_torch',
+      gradientCheckpoint: true,
+      maxSteps: -1,
+      epochs: 3,
+    },
+  },
+  {
+    id: 't4-8b-qlora',
+    label: 'T4 15GB · 8B 轻量',
+    meta: '4-bit NF4 · len 1536 · bs 1×8',
+    patch: {
+      precision: '4bit',
+      loraR: 16,
+      loraAlpha: 32,
+      targetModules: 'all-linear',
+      batchSize: 1,
+      gradAccum: 8,
+      cutoffLen: 1536,
+      learningRate: 1.5e-4,
+      optim: 'paged_adamw_8bit',
       gradientCheckpoint: true,
       maxSteps: -1,
       epochs: 3,
@@ -207,7 +335,7 @@ export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
   },
 ];
 
-// Built-in clean Chinese literary SFT sample dataset (12 records) for instant end-to-end testing
+// Built-in clean Chinese literary SFT sample dataset (12 records)
 export const SAMPLE_NOVEL_JSONL = [
   {
     instruction: '以白描冷峻的文风，描写冬夜雾港旧修船棚外潮水上涨的场景。',
@@ -280,6 +408,40 @@ export const SAMPLE_NOVEL_JSONL = [
     input: '保持克制余韵，不要做直白总结。',
     output:
       '修船棚的灯在身后熄灭了。海风裹着细雪斜斜地打在脸颊上，林屿竖起衣领，沿着被潮水浸湿的铁轨往城里走。雾气深处，不知哪个方向传来一声极轻的汽笛，短得像是错觉，却让掌心那道旧烫伤隐隐发紧。',
+  },
+]
+  .map((item) => JSON.stringify(item))
+  .join('\n');
+
+// Built-in DPO preference sample dataset (good literary prose vs AI-slop clichés)
+export const SAMPLE_DPO_JSONL = [
+  {
+    prompt: '以白描冷峻的文风，写林屿在寒夜码头看见旧船票后的反应。人物性格：寡言克制，从不大惊小怪。',
+    chosen:
+      '林屿把那半张发脆的纸对着门灯照了一会儿，指节在票角压出一道浅印，随即折成两半塞进大衣内袋。潮水沿着生锈的铁轨往上漫，他没再说话，只把领口竖高了些。',
+    rejected:
+      '林屿的瞳孔骤然收缩，内心掀起了惊涛骇浪！他万万没有想到，这张看似普通的船票背后，竟然隐藏着如此令人震惊的惊天秘密。一股寒意从脚底直冲头顶，他暗暗发誓，一定要揭开这一切的真相！',
+  },
+  {
+    prompt: '写沈砚质问旧书店店主阿迟关于三十年前借书卡的场景。要求避免说教与浮夸心理描写。',
+    chosen:
+      '沈砚把借书卡平推到台灯底下：“一九六四年五月十四日，这枚滚章的紫墨是七十年代前国营印厂配的，造假不该连纸边毛刺都做旧到这个份上。”阿迟慢条斯理地合上镇纸，抬眼看他：“所以沈先生觉得，是谁替你签的名？”',
+    rejected:
+      '“这到底是怎么回事！”沈砚愤怒地拍案而起，眼神中闪过一丝复杂难明的光芒。空气仿佛在这一瞬间凝固了。阿迟嘴角勾起一抹神秘莫测的微笑，意味深长地说：“有些命运的齿轮一旦转动，就再也无法停下了。”',
+  },
+  {
+    prompt: '写守棚人周伯拒绝透露沉船隐情的对话。性格：老港口匠人，话留三分。',
+    chosen:
+      '周伯把钝刮刀在围裙上蹭了两下，没抬头：“三号浮标外头水深，打捞队当年下去两回都没捞全。你这岁数，记着岸上的活计比打听水底下的旧账稳当。”',
+    rejected:
+      '周伯深深地叹了一口气，眼中流露出无尽的沧桑与悲痛。他语重心长地说道：“孩子，过去的就让它过去吧，知道得太多对你没有任何好处，这不仅仅是一场事故，更是人性的考验啊。”',
+  },
+  {
+    prompt: '描写梅雨夜旧书店收束段落，留出悬念，禁止结尾总结升华。',
+    chosen:
+      '街灯隔着水痕把窗台照得发青。阿迟吹熄了柜台边的小酒精灯，转身去锁后门，账本摊在桌上没合，风从门缝钻进来，刚好把那一页翻回了前半本。',
+    rejected:
+      '窗外的雨依然在下，仿佛在诉说着一段不为人知的过往。沈砚走出书店，深知这只是漫长探秘之旅的开始，未来的路注定充满未知与挑战，而真相就在前方等待着他。',
   },
 ]
   .map((item) => JSON.stringify(item))

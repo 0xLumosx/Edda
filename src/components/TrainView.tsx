@@ -8,9 +8,15 @@ import {
   Sparkle,
   WarningCircle,
 } from '@phosphor-icons/react';
-import { DEFAULT_TRAINING_CONFIG, GPU_TRAINING_PRESETS } from '../data/presets';
+import {
+  DEFAULT_BASE_MODEL,
+  DEFAULT_TRAINING_CONFIG,
+  GPU_TRAINING_PRESETS,
+  RECOMMENDED_BASE_MODELS,
+  TRAIN_METHOD_OPTIONS,
+} from '../data/presets';
 import { api } from '../lib/api';
-import type { DatasetItem, GpuWorker, TrainingConfig } from '../types';
+import type { DatasetItem, GpuWorker, TrainMethod, TrainingConfig } from '../types';
 
 interface TrainViewProps {
   preselectedDatasetId: string | null;
@@ -30,8 +36,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>(preselectedDatasetId || '');
   const [runName, setRunName] = useState('');
-  const [baseModel, setBaseModel] = useState('Qwen/Qwen3-8B');
-  const [activePreset, setActivePreset] = useState<string>('t4-qlora');
+  const [baseModel, setBaseModel] = useState(DEFAULT_BASE_MODEL);
+  const [activePreset, setActivePreset] = useState<string>('4090-14b-qlora');
   const [cfg, setCfg] = useState<TrainingConfig>({ ...DEFAULT_TRAINING_CONFIG });
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -81,7 +87,47 @@ export const TrainView: React.FC<TrainViewProps> = ({
     const found = GPU_TRAINING_PRESETS.find((p) => p.id === presetId);
     if (!found) return;
     setActivePreset(presetId);
-    setCfg((prev) => ({ ...prev, ...found.patch }));
+    setCfg((prev) => ({
+      ...prev,
+      ...found.patch,
+      precision: prev.trainMethod === 'full_ft' ? 'bf16' : found.patch.precision || prev.precision,
+    }));
+  };
+
+  const handleSelectMethod = (method: TrainMethod) => {
+    setError(null);
+    setCfg((prev) => {
+      if (method === 'full_ft') {
+        return {
+          ...prev,
+          trainMethod: method,
+          precision: prev.precision === '4bit' ? 'bf16' : prev.precision,
+          learningRate: 2e-5,
+          optim: 'paged_adamw_8bit',
+        };
+      }
+      if (method === 'dpo_lora') {
+        return {
+          ...prev,
+          trainMethod: method,
+          learningRate: 5e-5,
+          dpoBeta: prev.dpoBeta || 0.1,
+        };
+      }
+      if (method === 'cpt_lora') {
+        return {
+          ...prev,
+          trainMethod: method,
+          trainMode: 'cpt',
+          packing: true,
+        };
+      }
+      return {
+        ...prev,
+        trainMethod: 'sft_lora',
+        trainMode: 'sft',
+      };
+    });
   };
 
   const patchCfg = <K extends keyof TrainingConfig>(key: K, val: TrainingConfig[K]) => {
@@ -94,19 +140,25 @@ export const TrainView: React.FC<TrainViewProps> = ({
       setError('请先在「数据集」中上传或载入一份语料。');
       return;
     }
+    if (cfg.trainMethod === 'dpo_lora' && selectedDataset.format !== 'dpo_preference') {
+      setError('当前选中的数据集不是 DPO 偏好对格式（需包含 prompt / chosen / rejected）。');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
+      const cleanBase = baseModel.trim() || DEFAULT_BASE_MODEL;
       const finalName =
         runName.trim() ||
-        `${selectedDataset.name}-r${cfg.loraR}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`;
+        `${selectedDataset.name}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`;
       const res = await api.createRun({
         datasetId: selectedDataset.id,
         name: finalName,
-        baseModel: baseModel.trim() || 'Qwen/Qwen3-8B',
+        baseModel: cleanBase,
+        trainMethod: cfg.trainMethod,
         config: cfg,
       });
-      showToast(`训练任务「${res.run.name}」已进入调度队列`);
+      showToast(`训练任务「${res.run.name}」已进入团队调度队列`);
       onRunCreated(res.run.id);
     } catch (err: any) {
       setError(err?.message || '创建训练任务失败');
@@ -117,15 +169,18 @@ export const TrainView: React.FC<TrainViewProps> = ({
 
   const onlineTrainWorkers = workers.filter((w) => w.role === 'both' || w.role === 'train');
   const effectiveBatch = cfg.batchSize * cfg.gradAccum;
+  const isFullFt = cfg.trainMethod === 'full_ft';
+  const isDpo = cfg.trainMethod === 'dpo_lora';
+  const currentMethodMeta = TRAIN_METHOD_OPTIONS.find((m) => m.id === cfg.trainMethod);
 
   return (
     <div className="page-scroll">
       <div className="page-container page-container--narrow">
         <header className="page-header">
           <div>
-            <h1 className="page-title">LoRA 训练配置</h1>
+            <h1 className="page-title">模型后训练配置</h1>
             <p className="page-desc">
-              基于 PEFT + Transformers + bitsandbytes。单张 GPU 在训练开始时会自动卸载推理显存，训练完成后自动上传权重并热挂载回写作工作台。
+              默认底座为 {DEFAULT_BASE_MODEL}、默认方法为 SFT LoRA，均不锁定。可任选全员数据集与开源底座，训完后自动入库供全员推理对比。
             </p>
           </div>
           <div className="worker-pill-static">
@@ -137,7 +192,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
             <span>
               {onlineTrainWorkers.length > 0
                 ? `${onlineTrainWorkers.length} 台训练节点在线 (${onlineTrainWorkers[0].gpuName})`
-                : '当前无训练节点在线（任务将先排队）'}
+                : '当前无训练节点在线（任务将先排队，开卡即自动拉起）'}
             </span>
           </div>
         </header>
@@ -152,11 +207,47 @@ export const TrainView: React.FC<TrainViewProps> = ({
         )}
 
         <form className="train-form" onSubmit={handleSubmit}>
+          {/* Post-training method selector */}
+          <section className="panel">
+            <div className="panel-head">
+              <h2 className="panel-title">后训练方法（插件化策略）</h2>
+              <span className="panel-meta">{currentMethodMeta?.desc}</span>
+            </div>
+            <div className="segmented">
+              {TRAIN_METHOD_OPTIONS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`segmented-item ${cfg.trainMethod === m.id ? 'is-active' : ''}`}
+                  onClick={() => handleSelectMethod(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {isFullFt && (
+              <div className="subpanel" style={{ marginTop: 12 }}>
+                <p className="field-hint" style={{ marginBottom: 8 }}>
+                  全参数微调产物约 16–56 GB，推荐在「节点与权限」提前配置 S3/阿里云 OSS、HF 私有库或共享目录（shared_fs），以支持双卡跨节点直读。
+                </p>
+                <label className="check-pill" style={{ display: 'inline-flex' }}>
+                  <input
+                    type="checkbox"
+                    checked={cfg.allowLocalFullModelCache}
+                    onChange={(e) => patchCfg('allowLocalFullModelCache', e.target.checked)}
+                  />
+                  <span>仅保存在训练卡本地缓存（单卡 both 模式可用，不走云端同步）</span>
+                </label>
+              </div>
+            )}
+          </section>
+
           {/* GPU Preset Bar */}
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">GPU 显存快捷预设</h2>
-              <span className="panel-meta">一键匹配显存安全档位，后续仍可微调任意参数</span>
+              <span className="panel-meta">按国内常见租卡档位匹配，后续仍可微调任意参数</span>
             </div>
             <div className="preset-strip">
               {GPU_TRAINING_PRESETS.map((p) => (
@@ -176,12 +267,12 @@ export const TrainView: React.FC<TrainViewProps> = ({
           {/* Basic Setup */}
           <section className="panel">
             <div className="panel-head">
-              <h2 className="panel-title">任务与语料</h2>
+              <h2 className="panel-title">语料与底座模型</h2>
             </div>
 
             <div className="form-row-2">
               <div className="field-group">
-                <label className="field-label">选择训练集</label>
+                <label className="field-label">选择团队训练集（支持复用协作者语料）</label>
                 {datasets.length === 0 ? (
                   <button type="button" className="btn" onClick={onGoDatasets}>
                     前往「数据集」导入语料
@@ -196,7 +287,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                     >
                       <span className="select-btn-text">
                         {selectedDataset
-                          ? `${selectedDataset.name}（${selectedDataset.sampleCount} 条 · ${selectedDataset.format}）`
+                          ? `${selectedDataset.name}（${selectedDataset.ownerName} · ${selectedDataset.sampleCount} 条 · ${selectedDataset.format}）`
                           : '请选择数据集'}
                       </span>
                       <CaretDown size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
@@ -221,7 +312,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                                 {ds.id === selectedDatasetId && <Check size={13} />}
                               </div>
                               <span className="option-meta">
-                                {ds.format} · {ds.sampleCount} 条 · 均长 {ds.avgChars} 字
+                                上传者：{ds.ownerName} · {ds.format} · {ds.sampleCount} 条 · 均长 {ds.avgChars} 字
                               </span>
                             </button>
                           ))}
@@ -234,14 +325,14 @@ export const TrainView: React.FC<TrainViewProps> = ({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="run-name">
-                  训练任务 / LoRA 命名
+                  训练任务 / 产出模型命名
                 </label>
                 <input
                   id="run-name"
                   className="minimal-input"
                   value={runName}
                   onChange={(e) => setRunName(e.target.value)}
-                  placeholder="留空自动按数据集名称生成"
+                  placeholder="留空自动按数据集与方法生成"
                 />
               </div>
             </div>
@@ -249,37 +340,74 @@ export const TrainView: React.FC<TrainViewProps> = ({
             <div className="form-row-2" style={{ marginTop: 12 }}>
               <div className="field-group">
                 <label className="field-label" htmlFor="base-model">
-                  基座模型 ID
+                  底座模型 ID（任意 HF 仓库或本地路径）
                 </label>
                 <input
                   id="base-model"
                   className="minimal-input mono"
                   value={baseModel}
                   onChange={(e) => setBaseModel(e.target.value)}
+                  placeholder="Qwen/Qwen3-14B"
                 />
               </div>
 
-              <div className="field-group">
-                <label className="field-label">训练目标模式</label>
-                <div className="segmented">
-                  {(
-                    [
-                      ['auto', '自动识别'],
-                      ['sft', 'SFT 指令微调'],
-                      ['cpt', 'CPT 纯文本续训'],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`segmented-item ${cfg.trainMode === val ? 'is-active' : ''}`}
-                      onClick={() => patchCfg('trainMode', val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+              {isFullFt ? (
+                <div className="field-group">
+                  <label className="field-label">全参微调数据目标</label>
+                  <div className="segmented">
+                    {(
+                      [
+                        ['auto', '自动识别'],
+                        ['sft', 'SFT 指令'],
+                        ['cpt', 'CPT 纯文本'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`segmented-item ${cfg.trainMode === val ? 'is-active' : ''}`}
+                        onClick={() => patchCfg('trainMode', val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="field-group">
+                  <label className="field-label">对话模板思考开关</label>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={`segmented-item ${!cfg.qwen3Thinking ? 'is-active' : ''}`}
+                      onClick={() => patchCfg('qwen3Thinking', false)}
+                    >
+                      直出正文（推荐小说）
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-item ${cfg.qwen3Thinking ? 'is-active' : ''}`}
+                      onClick={() => patchCfg('qwen3Thinking', true)}
+                    >
+                      保留思考链模板
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="quick-chip-row" style={{ marginTop: 10 }}>
+              {RECOMMENDED_BASE_MODELS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`chip ${baseModel === m.id ? 'is-on' : ''}`}
+                  onClick={() => setBaseModel(m.id)}
+                  title={m.note}
+                >
+                  <span className="mono">{m.id.split('/').pop()}</span>
+                </button>
+              ))}
             </div>
           </section>
 
@@ -291,35 +419,57 @@ export const TrainView: React.FC<TrainViewProps> = ({
             </div>
 
             <div className="form-grid-4">
-              <div className="field-group">
-                <label className="field-label" htmlFor="p-r">
-                  LoRA Rank (r)
-                </label>
-                <input
-                  id="p-r"
-                  type="number"
-                  min={4}
-                  max={256}
-                  className="minimal-input mono"
-                  value={cfg.loraR}
-                  onChange={(e) => patchCfg('loraR', Number(e.target.value) || 16)}
-                />
-              </div>
+              {!isFullFt && (
+                <>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="p-r">
+                      LoRA Rank (r)
+                    </label>
+                    <input
+                      id="p-r"
+                      type="number"
+                      min={4}
+                      max={256}
+                      className="minimal-input mono"
+                      value={cfg.loraR}
+                      onChange={(e) => patchCfg('loraR', Number(e.target.value) || 16)}
+                    />
+                  </div>
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="p-alpha">
-                  LoRA Alpha
-                </label>
-                <input
-                  id="p-alpha"
-                  type="number"
-                  min={4}
-                  max={512}
-                  className="minimal-input mono"
-                  value={cfg.loraAlpha}
-                  onChange={(e) => patchCfg('loraAlpha', Number(e.target.value) || 32)}
-                />
-              </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="p-alpha">
+                      LoRA Alpha
+                    </label>
+                    <input
+                      id="p-alpha"
+                      type="number"
+                      min={4}
+                      max={512}
+                      className="minimal-input mono"
+                      value={cfg.loraAlpha}
+                      onChange={(e) => patchCfg('loraAlpha', Number(e.target.value) || 32)}
+                    />
+                  </div>
+                </>
+              )}
+
+              {isDpo && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="p-beta">
+                    DPO Beta
+                  </label>
+                  <input
+                    id="p-beta"
+                    type="number"
+                    min={0.01}
+                    max={1.0}
+                    step={0.05}
+                    className="minimal-input mono"
+                    value={cfg.dpoBeta}
+                    onChange={(e) => patchCfg('dpoBeta', Number(e.target.value) || 0.1)}
+                  />
+                </div>
+              )}
 
               <div className="field-group">
                 <label className="field-label" htmlFor="p-lr">
@@ -331,23 +481,23 @@ export const TrainView: React.FC<TrainViewProps> = ({
                   step="0.00001"
                   className="minimal-input mono"
                   value={cfg.learningRate}
-                  onChange={(e) => patchCfg('learningRate', Number(e.target.value) || 2e-4)}
+                  onChange={(e) => patchCfg('learningRate', Number(e.target.value) || 1e-4)}
                 />
               </div>
 
               <div className="field-group">
                 <label className="field-label" htmlFor="p-len">
-                  Cutoff Length
+                  Cutoff Length (最高 16384)
                 </label>
                 <input
                   id="p-len"
                   type="number"
                   min={256}
-                  max={8192}
-                  step={128}
+                  max={16384}
+                  step={256}
                   className="minimal-input mono"
                   value={cfg.cutoffLen}
-                  onChange={(e) => patchCfg('cutoffLen', Number(e.target.value) || 1536)}
+                  onChange={(e) => patchCfg('cutoffLen', Number(e.target.value) || 4096)}
                 />
               </div>
 
@@ -427,32 +577,13 @@ export const TrainView: React.FC<TrainViewProps> = ({
                     <button
                       key={val}
                       type="button"
+                      disabled={isFullFt && val === '4bit'}
                       className={`segmented-item ${cfg.precision === val ? 'is-active' : ''}`}
                       onClick={() => patchCfg('precision', val)}
                     >
                       {label}
                     </button>
                   ))}
-                </div>
-              </div>
-
-              <div className="field-group">
-                <label className="field-label">Qwen3 对话模板模式</label>
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={`segmented-item ${!cfg.qwen3Thinking ? 'is-active' : ''}`}
-                    onClick={() => patchCfg('qwen3Thinking', false)}
-                  >
-                    直出正文（推荐小说 SFT）
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-item ${cfg.qwen3Thinking ? 'is-active' : ''}`}
-                    onClick={() => patchCfg('qwen3Thinking', true)}
-                  >
-                    保留思考链模板
-                  </button>
                 </div>
               </div>
             </div>
@@ -469,31 +600,34 @@ export const TrainView: React.FC<TrainViewProps> = ({
               <span className="collapse-head-left">
                 {advancedOpen ? <CaretDown size={15} /> : <CaretRight size={15} />}
                 <SlidersHorizontal size={15} />
-                <span>高级 LoRA、优化器与验证参数</span>
+                <span>高级优化器、验证集与模块参数</span>
               </span>
               <span className="panel-meta mono">
-                {cfg.optim} · {cfg.lrScheduler} · {cfg.targetModules}
+                {cfg.optim} · {cfg.lrScheduler}
+                {!isFullFt ? ` · ${cfg.targetModules}` : ''}
               </span>
             </button>
 
             {advancedOpen && (
               <div className="collapse-body">
                 <div className="form-grid-4">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="p-drop">
-                      LoRA Dropout
-                    </label>
-                    <input
-                      id="p-drop"
-                      type="number"
-                      min={0}
-                      max={0.5}
-                      step={0.01}
-                      className="minimal-input mono"
-                      value={cfg.loraDropout}
-                      onChange={(e) => patchCfg('loraDropout', Number(e.target.value) || 0)}
-                    />
-                  </div>
+                  {!isFullFt && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="p-drop">
+                        LoRA Dropout
+                      </label>
+                      <input
+                        id="p-drop"
+                        type="number"
+                        min={0}
+                        max={0.5}
+                        step={0.01}
+                        className="minimal-input mono"
+                        value={cfg.loraDropout}
+                        onChange={(e) => patchCfg('loraDropout', Number(e.target.value) || 0)}
+                      />
+                    </div>
+                  )}
 
                   <div className="field-group">
                     <label className="field-label" htmlFor="p-warm">
@@ -584,18 +718,20 @@ export const TrainView: React.FC<TrainViewProps> = ({
                     />
                   </div>
 
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="p-tm">
-                      Target Modules
-                    </label>
-                    <input
-                      id="p-tm"
-                      className="minimal-input mono"
-                      value={cfg.targetModules}
-                      onChange={(e) => patchCfg('targetModules', e.target.value)}
-                      placeholder="all-linear 或 q_proj,v_proj"
-                    />
-                  </div>
+                  {!isFullFt && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="p-tm">
+                        Target Modules
+                      </label>
+                      <input
+                        id="p-tm"
+                        className="minimal-input mono"
+                        value={cfg.targetModules}
+                        onChange={(e) => patchCfg('targetModules', e.target.value)}
+                        placeholder="all-linear 或 q_proj,v_proj"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-row-2" style={{ marginTop: 12 }}>
@@ -681,30 +817,36 @@ export const TrainView: React.FC<TrainViewProps> = ({
                     />
                     <span>Gradient Checkpointing（省显存）</span>
                   </label>
-                  <label className="check-pill">
-                    <input
-                      type="checkbox"
-                      checked={cfg.useRslora}
-                      onChange={(e) => patchCfg('useRslora', e.target.checked)}
-                    />
-                    <span>启用 rsLoRA</span>
-                  </label>
-                  <label className="check-pill">
-                    <input
-                      type="checkbox"
-                      checked={cfg.useDora}
-                      onChange={(e) => patchCfg('useDora', e.target.checked)}
-                    />
-                    <span>启用 DoRA</span>
-                  </label>
-                  <label className="check-pill">
-                    <input
-                      type="checkbox"
-                      checked={cfg.packing}
-                      onChange={(e) => patchCfg('packing', e.target.checked)}
-                    />
-                    <span>Sequence Packing（CPT 长文拼接）</span>
-                  </label>
+                  {!isFullFt && (
+                    <>
+                      <label className="check-pill">
+                        <input
+                          type="checkbox"
+                          checked={cfg.useRslora}
+                          onChange={(e) => patchCfg('useRslora', e.target.checked)}
+                        />
+                        <span>启用 rsLoRA</span>
+                      </label>
+                      <label className="check-pill">
+                        <input
+                          type="checkbox"
+                          checked={cfg.useDora}
+                          onChange={(e) => patchCfg('useDora', e.target.checked)}
+                        />
+                        <span>启用 DoRA</span>
+                      </label>
+                    </>
+                  )}
+                  {!isDpo && (
+                    <label className="check-pill">
+                      <input
+                        type="checkbox"
+                        checked={cfg.packing}
+                        onChange={(e) => patchCfg('packing', e.target.checked)}
+                      />
+                      <span>Sequence Packing（CPT 长文拼接）</span>
+                    </label>
+                  )}
                 </div>
               </div>
             )}
@@ -752,7 +894,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
               <Sparkle size={15} style={{ color: 'var(--text-muted)' }} />
               <span>
                 {selectedDataset
-                  ? `语料：${selectedDataset.name} · LoRA r=${cfg.loraR} · ${cfg.precision.toUpperCase()} · ${
+                  ? `${currentMethodMeta?.shortLabel} · ${baseModel.trim() || DEFAULT_BASE_MODEL} · ${selectedDataset.name} · ${cfg.precision.toUpperCase()} · ${
                       cfg.maxSteps > 0 ? `Max ${cfg.maxSteps} 步` : `${cfg.epochs} Epochs`
                     }`
                   : '请先选择训练数据集'}

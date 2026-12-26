@@ -40,14 +40,20 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
 
   if (!response.ok) {
     let message = `请求失败 (HTTP ${response.status})`;
+    let errData: any = null;
     try {
       const errJson = await response.json();
+      errData = errJson;
       if (errJson?.error) message = errJson.error;
     } catch {
       const txt = await response.text().catch(() => '');
       if (txt) message = txt.slice(0, 240);
     }
-    throw new Error(message);
+    const err: any = new Error(message);
+    err.status = response.status;
+    err.code = errData?.code;
+    err.data = errData;
+    throw err;
   }
 
   if (!response.body) {

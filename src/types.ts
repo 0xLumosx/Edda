@@ -1,5 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type NavTab = 'write' | 'datasets' | 'train' | 'monitor' | 'nodes';
+export type TrainMethod = 'sft_lora' | 'cpt_lora' | 'dpo_lora' | 'full_ft';
 
 export interface AuthUser {
   id: string;
@@ -21,15 +22,18 @@ export interface GpuWorker {
   id: string;
   name: string;
   role: 'both' | 'train' | 'infer';
+  engine?: 'transformers' | 'vllm' | string;
   gpuName: string;
   vramTotalMb: number;
   computeCap: string;
   baseModel: string;
+  activeModelKey?: string | null;
   precision: string;
   status: string; // idle | loading_model | inferring | training | error
   loadedLoras: string[];
   busyByOther: boolean;
   activeRunId: string | null;
+  activeRunOwnerName?: string | null;
   connectedAt: number;
   lastSeenAt: number;
   latestTelemetry: TelemetryPoint | null;
@@ -42,6 +46,8 @@ export interface LoraAdapter {
   name: string;
   adapterKey: string;
   baseModel: string;
+  artifactType: 'lora' | 'full';
+  trainMethod: TrainMethod | string;
   storageType: string;
   storageUri: string;
   isShared: boolean;
@@ -51,29 +57,57 @@ export interface LoraAdapter {
   finalLoss: number | null;
   sizeMb: number | null;
   mounted: boolean;
+  compatibleOnline: boolean;
   createdAt: number;
+}
+
+export interface InferenceWorkerSummary {
+  id: string;
+  name: string;
+  gpuName: string;
+  status: string;
+  baseModel: string;
+  activeModelKey?: string | null;
+  precision: string;
+  engine?: string;
+  loadedLoras?: string[];
 }
 
 export interface ModelsResponse {
   connected: boolean;
   anyWorkerConnected: boolean;
-  activeWorker: {
-    id: string;
-    name: string;
-    gpuName: string;
-    status: string;
-    baseModel: string;
-    precision: string;
-  } | null;
+  defaultBaseModel: string;
+  activeWorker: InferenceWorkerSummary | null;
+  inferenceWorkers: InferenceWorkerSummary[];
+  onlineBases: string[];
   baseModel: string;
   adapters: LoraAdapter[];
+}
+
+export interface CharacterCard {
+  id: string;
+  name: string;
+  coreTraits: string;
+  speechStyle: string;
+  currentState: string;
+  relationships: string;
+}
+
+export interface RetrievedSnippet {
+  chapterNumber: number;
+  chapterTitle: string;
+  text: string;
+  matchedTerms: string[];
+  score: number;
 }
 
 export interface NovelWorkspace {
   id: string;
   title: string;
+  theme: string;
   worldSetting: string;
   characters: string;
+  characterCards: CharacterCard[];
   recap: string;
   injectIntoPrompt: boolean;
   updatedAt: number;
@@ -101,6 +135,8 @@ export interface Chapter {
   title: string;
   prompt: string;
   content: string;
+  summary: string;
+  foreshadowing: string;
   thinking: string;
   modelId: string;
   modelLabel: string;
@@ -123,6 +159,7 @@ export interface WritingParams {
   topP: number;
   repetitionPenalty: number;
   includePrevEnding: boolean;
+  enableMemoryRetrieval: boolean;
 }
 
 export interface StylePreset {
@@ -136,8 +173,10 @@ export interface SamplePrompt {
   id: string;
   genre: string;
   chapterTitle: string;
+  theme: string;
   worldSetting: string;
   characters: string;
+  characterCards: CharacterCard[];
   recap: string;
   prompt: string;
   styleId: string;
@@ -145,9 +184,12 @@ export interface SamplePrompt {
 
 export interface DatasetItem {
   id: string;
+  ownerId: string;
+  ownerName: string;
+  isOwner: boolean;
   name: string;
   filename: string;
-  format: 'alpaca' | 'sharegpt' | 'messages' | 'text_cpt' | string;
+  format: 'alpaca' | 'sharegpt' | 'messages' | 'text_cpt' | 'dpo_preference' | string;
   sampleCount: number;
   totalChars: number;
   avgChars: number;
@@ -155,7 +197,18 @@ export interface DatasetItem {
   createdAt: number;
 }
 
+export interface DatasetContentResponse {
+  dataset: DatasetItem;
+  total: number;
+  matched: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  items: Array<{ index: number; record: Record<string, unknown> }>;
+}
+
 export interface TrainingConfig {
+  trainMethod: TrainMethod;
   trainMode: 'auto' | 'sft' | 'cpt';
   precision: '4bit' | 'bf16' | 'fp16';
   loraR: number;
@@ -164,6 +217,8 @@ export interface TrainingConfig {
   targetModules: string;
   useRslora: boolean;
   useDora: boolean;
+  dpoBeta: number;
+  allowLocalFullModelCache: boolean;
   epochs: number;
   maxSteps: number;
   batchSize: number;
@@ -188,10 +243,14 @@ export interface TrainingConfig {
 
 export interface TrainingRun {
   id: string;
+  userId: string;
+  ownerName: string;
+  isOwner: boolean;
   datasetId: string | null;
   datasetName: string;
   name: string;
   baseModel: string;
+  trainMethod: TrainMethod | string;
   workerId: string | null;
   workerGpu: string | null;
   status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed';
@@ -240,6 +299,11 @@ export interface RunDetailResponse {
     id: string;
     name: string;
     adapterKey: string;
+    baseModel: string;
+    artifactType: 'lora' | 'full';
+    trainMethod: TrainMethod | string;
+    ownerName: string;
+    isOwner: boolean;
     storageType: string;
     storageUri: string;
     isShared: boolean;
@@ -250,13 +314,15 @@ export interface RunDetailResponse {
 
 export interface AdminOverview {
   workerToken: string;
+  defaultBaseModel: string;
   storage: {
-    storageMode: 'hf' | 's3' | 'local';
+    storageMode: 'hf' | 's3' | 'shared_fs' | 'local';
     hfRepoId: string;
     hasHfToken: boolean;
     s3Endpoint: string;
     s3Bucket: string;
     hasS3Keys: boolean;
+    sharedFsDir: string;
   };
   invites: Array<{
     code: string;
@@ -268,7 +334,7 @@ export interface AdminOverview {
     id: string;
     username: string;
     displayName: string;
-    role: string;
+    role: 'admin' | 'collaborator';
     createdAt: number;
   }>;
 }

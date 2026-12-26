@@ -1,10 +1,10 @@
 """
-Edda Storage Client — Handles dataset download and LoRA adapter persistence.
-Supports Hugging Face Private Repo (default), S3-compatible storage (Cloudflare R2 / Aliyun OSS),
-and automatic fallback to the Edda Control Plane local storage.
+Edda Storage Client — Handles dataset download and trained artifact persistence (LoRA or Full-FT).
+Supports Hugging Face Private Repo, S3-compatible storage (Aliyun OSS / Cloudflare R2),
+shared filesystem (shared_fs:// for multi-GPU hosts or mounted network disks),
+and automatic Control Plane archive fallback for lightweight LoRA adapters.
 """
 
-import io
 import json
 import os
 import shutil
@@ -70,12 +70,6 @@ def _upload_local_chunked(
     sync_budget_sec: Optional[float] = None,
     on_complete_bg: Optional[Callable[[str, str, float], None]] = None,
 ) -> Tuple[str, str, float]:
-    """
-    Uploads LoRA tarball to Control Plane in idempotent 128 KB chunks.
-    If sync_budget_sec is set and the tunnel is too slow to finish within the budget
-    (e.g. a 15 KB/s Colab reverse SSH proxy), switches seamlessly to background sync so
-    the worker can immediately reload inference and hot-mount the LoRA from its local cache.
-    """
     import math
     import threading
     import time
@@ -111,7 +105,7 @@ def _upload_local_chunked(
                 )
                 with urllib.request.urlopen(req, timeout=45) as resp:
                     return json.loads(resp.read().decode("utf-8"))
-            except Exception as exc:
+            except Exception:
                 if attempt == 3:
                     raise
                 time.sleep(1.5 * (attempt + 1))
@@ -129,8 +123,7 @@ def _upload_local_chunked(
             est_sec = int(round((elapsed / max(1, idx + 1)) * (total_chunks - idx - 1)))
             log(
                 f"[Storage] Slow link detected (~{int(round((idx + 1) * 128 / max(0.1, elapsed)))} KB/s, "
-                f"est {est_sec}s remaining). Continuing archive sync in background so Write is ready immediately "
-                "(configure Hugging Face private repo or S3 in Nodes for instant datacenter upload)."
+                f"est {est_sec}s remaining). Continuing archive sync in background..."
             )
             start_next = idx + 1
 
@@ -164,16 +157,31 @@ def upload_adapter(
     storage_config: Dict[str, Any],
     server_http_url: str,
     worker_token: str,
+    artifact_type: str = "lora",
     log_fn: Optional[Callable[[str], None]] = None,
     on_bg_synced: Optional[Callable[[str, str, float], None]] = None,
 ) -> Tuple[str, str, float]:
     """
-    Uploads LoRA weights according to storage_config ('hf' | 's3' | 'local').
-    Automatically falls back to Control Plane archive (with background sync on slow tunnels)
-    so trained weights are immediately usable and never lost.
+    Uploads LoRA or Full-FT weights according to storage_config ('hf' | 's3' | 'shared_fs' | 'local').
+    For Full-FT checkpoints, never streams tens of GB through the Control Plane HTTP archive.
     """
     mode = str((storage_config or {}).get("mode", "local"))
     log = log_fn or (lambda msg: print(msg, flush=True))
+    is_full = artifact_type == "full"
+    size_mb = _dir_size_mb(adapter_dir)
+
+    if mode == "shared_fs":
+        shared_root = str(storage_config.get("sharedFsDir") or "").strip()
+        if shared_root:
+            dest = Path(shared_root).expanduser() / ("models" if is_full else "adapters") / adapter_key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.resolve() != adapter_dir.resolve():
+                if dest.exists():
+                    shutil.rmtree(dest, ignore_errors=True)
+                shutil.copytree(adapter_dir, dest)
+            rel = f"{'models' if is_full else 'adapters'}/{adapter_key}"
+            log(f"[Storage] Saved artifact to shared directory: {dest} ({size_mb} MB)")
+            return ("shared_fs", f"shared_fs://{rel}", size_mb)
 
     if mode == "hf":
         hf_token = str(storage_config.get("hfToken") or "").strip()
@@ -182,19 +190,21 @@ def upload_adapter(
             try:
                 from huggingface_hub import HfApi
 
-                log(f"[Storage] Uploading LoRA '{adapter_key}' to Hugging Face repo '{hf_repo}'...")
+                subpath = f"{'models' if is_full else 'adapters'}/{adapter_key}"
+                log(f"[Storage] Uploading {'full model' if is_full else 'LoRA'} '{adapter_key}' ({size_mb} MB) to HF '{hf_repo}/{subpath}'...")
                 api = HfApi(token=hf_token)
                 api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
-                subpath = f"adapters/{adapter_key}"
                 api.upload_folder(
                     folder_path=str(adapter_dir),
                     path_in_repo=subpath,
                     repo_id=hf_repo,
                     repo_type="model",
-                    commit_message=f"Edda LoRA adapter: {adapter_key}",
+                    commit_message=f"Edda {'full model' if is_full else 'LoRA'}: {adapter_key}",
                 )
-                return ("hf", f"hf://{hf_repo}/{subpath}", _dir_size_mb(adapter_dir))
+                return ("hf", f"hf://{hf_repo}/{subpath}", size_mb)
             except Exception as exc:
+                if is_full:
+                    raise RuntimeError(f"全参模型上传 Hugging Face 失败（为保护控制面磁盘不回落本地归档）：{exc}") from exc
                 log(f"[Storage] HF upload failed ({exc}); falling back to Control Plane storage...")
 
     if mode == "s3":
@@ -206,21 +216,40 @@ def upload_adapter(
             try:
                 import boto3
 
+                client = boto3.client(
+                    "s3",
+                    endpoint_url=endpoint,
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                )
+                if is_full:
+                    prefix = f"edda/models/{adapter_key}"
+                    log(f"[Storage] Uploading full checkpoint directory ({size_mb} MB) to s3://{bucket}/{prefix}/...")
+                    for root, _, files in os.walk(adapter_dir):
+                        for fname in files:
+                            full_path = Path(root) / fname
+                            rel_path = full_path.relative_to(adapter_dir).as_posix()
+                            client.upload_file(str(full_path), bucket, f"{prefix}/{rel_path}")
+                    return ("s3", f"s3://{bucket}/{prefix}/", size_mb)
+
                 log(f"[Storage] Uploading LoRA '{adapter_key}' to S3 bucket '{bucket}'...")
                 with tempfile.TemporaryDirectory() as tmpdir:
                     tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
-                    size_mb = _pack_dir_tar_gz(adapter_dir, tar_path)
-                    client = boto3.client(
-                        "s3",
-                        endpoint_url=endpoint,
-                        aws_access_key_id=access_key,
-                        aws_secret_access_key=secret_key,
-                    )
+                    tar_mb = _pack_dir_tar_gz(adapter_dir, tar_path)
                     object_key = f"edda/adapters/{adapter_key}.tar.gz"
                     client.upload_file(str(tar_path), bucket, object_key)
-                return ("s3", f"s3://{bucket}/{object_key}", size_mb)
+                return ("s3", f"s3://{bucket}/{object_key}", tar_mb)
             except Exception as exc:
+                if is_full:
+                    raise RuntimeError(f"全参模型上传 S3/OSS 失败（不回落控制面归档）：{exc}") from exc
                 log(f"[Storage] S3 upload failed ({exc}); falling back to Control Plane storage...")
+
+    if is_full:
+        log(
+            f"[Storage] Full checkpoint ({size_mb} MB) kept in local worker cache '{adapter_dir}' "
+            "(configure S3/OSS, Hugging Face, or shared_fs for cross-node inference)."
+        )
+        return ("worker_cache", f"worker-cache://{adapter_key}", size_mb)
 
     log(f"[Storage] Archiving LoRA '{adapter_key}' to Edda Control Plane...")
     return _upload_local_chunked(
@@ -242,14 +271,33 @@ def download_adapter(
     server_http_url: str,
     worker_token: str,
     cache_root: Path,
+    artifact_type: str = "lora",
 ) -> Path:
     """
-    Ensures LoRA adapter files exist locally under cache_root/loras/<adapter_key>
-    and returns the directory containing adapter_config.json.
+    Ensures LoRA adapter or Full-FT checkpoint files exist locally and returns the model directory.
     """
-    dest_dir = cache_root / "loras" / adapter_key
-    if (dest_dir / "adapter_config.json").is_file():
+    is_full = artifact_type == "full"
+    marker_file = "config.json" if is_full else "adapter_config.json"
+
+    if storage_type == "shared_fs" and storage_uri.startswith("shared_fs://"):
+        shared_root = str((storage_config or {}).get("sharedFsDir") or "").strip()
+        if not shared_root:
+            raise RuntimeError("未配置 sharedFsDir，无法读取 shared_fs:// 权重")
+        rel = storage_uri[len("shared_fs://") :].lstrip("/")
+        direct_dir = Path(shared_root).expanduser() / rel
+        if (direct_dir / marker_file).is_file():
+            return direct_dir
+        raise FileNotFoundError(f"共享目录中未找到权重目录：{direct_dir}")
+
+    sub_folder = "models" if is_full else "loras"
+    dest_dir = cache_root / sub_folder / adapter_key
+    if (dest_dir / marker_file).is_file():
         return dest_dir
+
+    if storage_type == "worker_cache":
+        raise FileNotFoundError(
+            f"权重 '{adapter_key}' 仅缓存在原训练卡本地（worker_cache），当前节点无法跨机读取；请配置 S3/OSS、HF 或共享目录后重新同步。"
+        )
 
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -285,13 +333,31 @@ def download_adapter(
             aws_access_key_id=str(cfg.get("s3AccessKey") or ""),
             aws_secret_access_key=str(cfg.get("s3SecretKey") or ""),
         )
+        if object_key.endswith("/") or is_full:
+            prefix = object_key.rstrip("/") + "/"
+            paginator = client.get_paginator("list_objects_v2")
+            found_any = False
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                for item in page.get("Contents", []):
+                    key = item["Key"]
+                    rel = key[len(prefix) :]
+                    if not rel or rel.endswith("/"):
+                        continue
+                    target = dest_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    client.download_file(bucket, key, str(target))
+                    found_any = True
+            if not found_any:
+                raise FileNotFoundError(f"S3 目录为空：{storage_uri}")
+            return dest_dir
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
             client.download_file(bucket, object_key, str(tar_path))
             _safe_extract_tar_gz(tar_path, dest_dir)
         return dest_dir
 
-    # Control Plane local archive
+    # Control Plane local archive (LoRA only)
     url = (
         f"{server_http_url.rstrip('/')}/api/worker/loras/"
         f"{urllib.parse.quote(adapter_key)}/download?token={urllib.parse.quote(worker_token)}"

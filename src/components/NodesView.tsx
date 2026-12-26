@@ -6,30 +6,38 @@ import {
   HardDrives,
   Key,
   Plus,
+  ShieldCheck,
   Users,
 } from '@phosphor-icons/react';
+import { DEFAULT_BASE_MODEL } from '../data/presets';
 import { api } from '../lib/api';
-import type { AdminOverview, GpuWorker } from '../types';
+import type { AdminOverview, AuthUser, GpuWorker } from '../types';
 
 interface NodesViewProps {
+  currentUser: AuthUser;
   workers: GpuWorker[];
   showToast: (msg: string) => void;
 }
 
-export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
+export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, showToast }) => {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
-  const [joinTab, setJoinTab] = useState<'public' | 'local'>('public');
+  const [joinTab, setJoinTab] = useState<'linux' | 'direct'>('linux');
+  const [joinRole, setJoinRole] = useState<'infer' | 'train' | 'both'>('infer');
+  const [joinEngine, setJoinEngine] = useState<'transformers' | 'vllm'>('transformers');
+  const [joinModel, setJoinModel] = useState(DEFAULT_BASE_MODEL);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
 
   // Storage form state
-  const [storageMode, setStorageMode] = useState<'hf' | 's3' | 'local'>('hf');
+  const [storageMode, setStorageMode] = useState<'hf' | 's3' | 'shared_fs' | 'local'>('s3');
   const [hfRepoId, setHfRepoId] = useState('');
   const [hfToken, setHfToken] = useState('');
   const [s3Endpoint, setS3Endpoint] = useState('');
   const [s3Bucket, setS3Bucket] = useState('');
   const [s3AccessKey, setS3AccessKey] = useState('');
   const [s3SecretKey, setS3SecretKey] = useState('');
+  const [sharedFsDir, setSharedFsDir] = useState('');
   const [savingStorage, setSavingStorage] = useState(false);
 
   const loadOverview = async () => {
@@ -40,6 +48,10 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
       setHfRepoId(res.storage.hfRepoId);
       setS3Endpoint(res.storage.s3Endpoint);
       setS3Bucket(res.storage.s3Bucket);
+      setSharedFsDir(res.storage.sharedFsDir || '');
+      if (res.defaultBaseModel) {
+        setJoinModel((prev) => prev || res.defaultBaseModel);
+      }
     } catch (err: any) {
       showToast(err?.message || '读取管理信息失败');
     } finally {
@@ -69,6 +81,37 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
     }
   };
 
+  const handleToggleMemberRole = async (member: AdminOverview['members'][number]) => {
+    const nextRole = member.role === 'admin' ? 'collaborator' : 'admin';
+    const actionLabel = nextRole === 'admin' ? '设为管理员' : '取消管理员权限';
+    if (
+      !window.confirm(
+        nextRole === 'admin'
+          ? `确定将「${member.displayName}」设为管理员吗？设后对方可以接入 GPU 节点、签发邀请码并管理存储配置。`
+          : `确定取消「${member.displayName}」的管理员权限吗？`
+      )
+    ) {
+      return;
+    }
+    setUpdatingRoleId(member.id);
+    try {
+      await api.updateMemberRole(member.id, nextRole);
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              members: prev.members.map((m) => (m.id === member.id ? { ...m, role: nextRole } : m)),
+            }
+          : prev
+      );
+      showToast(`已对「${member.displayName}」执行${actionLabel}`);
+    } catch (err: any) {
+      showToast(err?.message || '修改权限失败');
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
   const handleRotateToken = async () => {
     if (!window.confirm('轮换 Worker Token 后，已断开重连的节点需使用新 Token 启动。确认轮换吗？')) {
       return;
@@ -94,12 +137,13 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
         s3Bucket,
         s3AccessKey: s3AccessKey.trim() || undefined,
         s3SecretKey: s3SecretKey.trim() || undefined,
+        sharedFsDir,
       });
       setOverview((prev) => (prev ? { ...prev, storage: res.storage } : prev));
       setHfToken('');
       setS3AccessKey('');
       setS3SecretKey('');
-      showToast('已保存 LoRA 权重存储配置');
+      showToast('已保存模型权重存储配置');
     } catch (err: any) {
       showToast(err?.message || '保存失败');
     } finally {
@@ -118,13 +162,23 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const publicWsUrl = `${wsProtocol}//${window.location.host}/ws/worker`;
   const token = overview.workerToken;
+  const cleanModel = joinModel.trim() || overview.defaultBaseModel || DEFAULT_BASE_MODEL;
+  const nodeAlias = `gpu-${joinRole}-1`;
 
-  const publicJoinCmd = `./scripts/bootstrap_worker.sh edda ${publicWsUrl} ${token} both colab-gpu-1`;
-  const localJoinCmd = `# 1. 本地先建立反向 SSH 桥接（暴露 3880 -> Colab 13880）
-./scripts/start_local_bridge.sh edda 3880 13880
+  const linuxScriptCmd = `./scripts/start_linux_worker.sh ${publicWsUrl} ${token} ${joinRole} ${nodeAlias} ${cleanModel} ${joinEngine} 0`;
+  const directPythonCmd = `export HF_ENDPOINT=https://hf-mirror.com
+export HF_HOME=/root/autodl-tmp/hf_cache
+python3 -u worker/edda_worker.py \\
+  --server ${publicWsUrl} \\
+  --token ${token} \\
+  --role ${joinRole} \\
+  --engine ${joinEngine} \\
+  --name ${nodeAlias} \\
+  --model ${cleanModel} \\
+  --max-model-len 24576 \\
+  --cache-dir /root/autodl-tmp/edda_cache`;
 
-# 2. 另一终端把 Colab GPU 注册为 Edda Worker
-./scripts/bootstrap_worker.sh edda ws://127.0.0.1:13880/ws/worker ${token} both colab-gpu-1`;
+  const adminCount = overview.members.filter((m) => m.role === 'admin').length;
 
   return (
     <div className="page-scroll">
@@ -133,7 +187,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
           <div>
             <h1 className="page-title">节点、协作者与存储</h1>
             <p className="page-desc">
-              管理员专属面板。通过反向 WebSocket 接入任意一张或多张 Colab GPU，签发一次性邀请码，并配置 LoRA 权重持久化仓库。
+              管理员共享面板。接入任意 CUDA GPU 算力节点（支持训推双卡分离与 vLLM 引擎）、授权协作者为管理员，并配置 LoRA 与全参模型的持久化存储。
             </p>
           </div>
         </header>
@@ -143,7 +197,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
           <div className="panel-head">
             <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <HardDrives size={16} />
-              <span>接入 Colab GPU 算力节点</span>
+              <span>接入 GPU 算力节点</span>
             </h2>
             <span className="panel-meta tabular">{workers.length} 台在线</span>
           </div>
@@ -165,32 +219,89 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
             </div>
           </div>
 
+          <div className="form-row-3" style={{ marginBottom: 12 }}>
+            <div className="field-group">
+              <label className="field-label">节点角色</label>
+              <div className="segmented">
+                {(
+                  [
+                    ['infer', '仅推理'],
+                    ['train', '仅训练'],
+                    ['both', '训推一体'],
+                  ] as const
+                ).map(([r, label]) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`segmented-item ${joinRole === r ? 'is-active' : ''}`}
+                    onClick={() => setJoinRole(r)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">推理引擎后端</label>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`segmented-item ${joinEngine === 'transformers' ? 'is-active' : ''}`}
+                  onClick={() => setJoinEngine('transformers')}
+                >
+                  transformers（默认）
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${joinEngine === 'vllm' ? 'is-active' : ''}`}
+                  onClick={() => setJoinEngine('vllm')}
+                >
+                  vLLM（Prefix Caching）
+                </button>
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="join-model">
+                初始底座模型（不锁定）
+              </label>
+              <input
+                id="join-model"
+                className="minimal-input mono"
+                value={joinModel}
+                onChange={(e) => setJoinModel(e.target.value)}
+                placeholder="Qwen/Qwen3-14B"
+              />
+            </div>
+          </div>
+
           <div className="segmented" style={{ maxWidth: 420, marginBottom: 10 }}>
             <button
               type="button"
-              className={`segmented-item ${joinTab === 'public' ? 'is-active' : ''}`}
-              onClick={() => setJoinTab('public')}
+              className={`segmented-item ${joinTab === 'linux' ? 'is-active' : ''}`}
+              onClick={() => setJoinTab('linux')}
             >
-              公网域名 / Mac Mini 反代接入
+              国内 GPU 一键脚本（AutoDL / 优云智算）
             </button>
             <button
               type="button"
-              className={`segmented-item ${joinTab === 'local' ? 'is-active' : ''}`}
-              onClick={() => setJoinTab('local')}
+              className={`segmented-item ${joinTab === 'direct' ? 'is-active' : ''}`}
+              onClick={() => setJoinTab('direct')}
             >
-              本地调试 SSH 桥接
+              通用 Python 直连命令
             </button>
           </div>
 
           <div className="cmd-box">
             <pre className="code-block" style={{ margin: 0, flex: 1 }}>
-              {joinTab === 'public' ? publicJoinCmd : localJoinCmd}
+              {joinTab === 'linux' ? linuxScriptCmd : directPythonCmd}
             </pre>
             <button
               type="button"
               className="btn"
               onClick={() =>
-                copyText('join-cmd', joinTab === 'public' ? publicJoinCmd : localJoinCmd)
+                copyText('join-cmd', joinTab === 'linux' ? linuxScriptCmd : directPythonCmd)
               }
             >
               {copiedId === 'join-cmd' ? <Check size={13} /> : <Copy size={13} />}
@@ -198,13 +309,13 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
             </button>
           </div>
           <p className="field-hint" style={{ marginTop: 8 }}>
-            单卡模式传 <code>both</code>（训练时自动卸载推理显存、训完自动回挂）；多张 Colab GPU 并行时可分别传{' '}
-            <code>train</code> 与 <code>infer</code>，实现边训练边写作互不阻塞。
+            双卡分离推荐租两台独立单卡：推理卡跑 <code>infer</code>（如 4090 24GB + <code>vllm</code>），训练卡平时关机、提交任务后再开机跑{' '}
+            <code>train</code>。脚本会自动设置 <code>HF_ENDPOINT=https://hf-mirror.com</code> 并把缓存落到数据盘。
           </p>
         </section>
 
         <div className="split-grid">
-          {/* Left: Invites & Members */}
+          {/* Left: Invites & Members with Admin Role Management */}
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -246,42 +357,76 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
               </div>
             )}
 
-            <div className="panel-head" style={{ marginTop: 20 }}>
+            <div className="panel-head" style={{ marginTop: 22 }}>
               <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Users size={15} />
-                <span>团队成员（{overview.members.length}）</span>
+                <span>团队成员与管理员权限（{overview.members.length}）</span>
               </h2>
             </div>
 
             <div className="row-list">
-              {overview.members.map((m) => (
-                <div key={m.id} className="invite-row">
-                  <div className="invite-left">
-                    <strong>{m.displayName}</strong>
-                    <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-                      @{m.username}
-                    </span>
+              {overview.members.map((m) => {
+                const isSelf = m.id === currentUser.id;
+                const isOnlyAdmin = m.role === 'admin' && adminCount <= 1;
+                const disableToggle = isSelf || isOnlyAdmin || updatingRoleId === m.id;
+                const disabledReason = isSelf
+                  ? '不能在界面中取消自己的管理员权限'
+                  : isOnlyAdmin
+                    ? '至少保留一位管理员'
+                    : '';
+                return (
+                  <div key={m.id} className="invite-row">
+                    <div className="invite-left">
+                      <strong>{m.displayName}</strong>
+                      <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+                        @{m.username}
+                      </span>
+                      {isSelf && <span className="model-tag">当前账号</span>}
+                    </div>
+                    <div className="toolbar-group">
+                      <span className={`model-tag ${m.role === 'admin' ? 'model-tag--lora' : ''}`}>
+                        {m.role === 'admin' && <ShieldCheck size={11} style={{ marginRight: 3 }} />}
+                        {m.role === 'admin' ? '管理员' : '协作者'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost"
+                        style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                        disabled={disableToggle}
+                        title={disabledReason || undefined}
+                        onClick={() => handleToggleMemberRole(m)}
+                      >
+                        {updatingRoleId === m.id
+                          ? '保存中…'
+                          : m.role === 'admin'
+                            ? '取消管理员'
+                            : '设为管理员'}
+                      </button>
+                    </div>
                   </div>
-                  <span className="model-tag">{m.role === 'admin' ? '管理员' : '协作者'}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
+            <p className="field-hint" style={{ marginTop: 10 }}>
+              设为管理员的协作者可自行查看 Worker Token、接入 GPU 节点、签发邀请码及配置存储。系统禁止自降权限或降级最后一位管理员。
+            </p>
           </section>
 
           {/* Right: Weight Storage */}
           <section className="panel">
             <div className="panel-head">
-              <h2 className="panel-title">LoRA 权重持久化存储</h2>
-              <span className="panel-meta">Colab 释放后不丢权重</span>
+              <h2 className="panel-title">模型权重持久化存储</h2>
+              <span className="panel-meta">LoRA 与全参模型跨节点同步</span>
             </div>
 
             <form className="form-stack" onSubmit={handleSaveStorage}>
               <div className="segmented">
                 {(
                   [
-                    ['hf', 'Hugging Face 私有库'],
-                    ['s3', 'S3 (R2 / OSS)'],
-                    ['local', '控制台本机归档'],
+                    ['s3', 'S3 / 阿里云 OSS'],
+                    ['hf', 'HF 私有库'],
+                    ['shared_fs', '共享目录'],
+                    ['local', '控制面归档'],
                   ] as const
                 ).map(([mode, label]) => (
                   <button
@@ -295,52 +440,18 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
                 ))}
               </div>
 
-              {storageMode === 'hf' && (
-                <>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="st-hf-repo">
-                      私有仓库 ID（如 0xLumosx/edda-loras）
-                    </label>
-                    <input
-                      id="st-hf-repo"
-                      className="minimal-input mono"
-                      value={hfRepoId}
-                      onChange={(e) => setHfRepoId(e.target.value)}
-                      placeholder="username/edda-loras"
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="st-hf-token">
-                      HF Write Token{' '}
-                      {overview.storage.hasHfToken ? '（已保存，留空则保持不变）' : ''}
-                    </label>
-                    <input
-                      id="st-hf-token"
-                      type="password"
-                      className="minimal-input mono"
-                      value={hfToken}
-                      onChange={(e) => setHfToken(e.target.value)}
-                      placeholder="hf_xxxxxxxxxxxxxxxx"
-                    />
-                  </div>
-                  <p className="field-hint">
-                    未填写 HF Token 时，Worker 会自动降级回传至控制台本机归档（<code>data/loras/</code>），避免训练结果丢失。
-                  </p>
-                </>
-              )}
-
               {storageMode === 's3' && (
                 <>
                   <div className="field-group">
                     <label className="field-label" htmlFor="st-s3-ep">
-                      S3 Endpoint URL
+                      S3 / OSS Endpoint URL
                     </label>
                     <input
                       id="st-s3-ep"
                       className="minimal-input mono"
                       value={s3Endpoint}
                       onChange={(e) => setS3Endpoint(e.target.value)}
-                      placeholder="https://<account>.r2.cloudflarestorage.com"
+                      placeholder="https://oss-cn-beijing.aliyuncs.com"
                     />
                   </div>
                   <div className="field-group">
@@ -381,12 +492,66 @@ export const NodesView: React.FC<NodesViewProps> = ({ workers, showToast }) => {
                       />
                     </div>
                   </div>
+                  <p className="field-hint">
+                    国内双卡分离首选阿里云 OSS，LoRA 几秒同步，全参模型按文件分片直传不经过控制面。
+                  </p>
+                </>
+              )}
+
+              {storageMode === 'hf' && (
+                <>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="st-hf-repo">
+                      私有仓库 ID（如 username/edda-models）
+                    </label>
+                    <input
+                      id="st-hf-repo"
+                      className="minimal-input mono"
+                      value={hfRepoId}
+                      onChange={(e) => setHfRepoId(e.target.value)}
+                      placeholder="username/edda-models"
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="st-hf-token">
+                      HF Write Token{' '}
+                      {overview.storage.hasHfToken ? '（已保存，留空则保持不变）' : ''}
+                    </label>
+                    <input
+                      id="st-hf-token"
+                      type="password"
+                      className="minimal-input mono"
+                      value={hfToken}
+                      onChange={(e) => setHfToken(e.target.value)}
+                      placeholder="hf_xxxxxxxxxxxxxxxx"
+                    />
+                  </div>
+                </>
+              )}
+
+              {storageMode === 'shared_fs' && (
+                <>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="st-shared-dir">
+                      共享挂载目录路径（双卡同机或共享盘）
+                    </label>
+                    <input
+                      id="st-shared-dir"
+                      className="minimal-input mono"
+                      value={sharedFsDir}
+                      onChange={(e) => setSharedFsDir(e.target.value)}
+                      placeholder="/root/autodl-fs/edda_artifacts"
+                    />
+                  </div>
+                  <p className="field-hint">
+                    训练卡和推理卡挂载同一目录时（如平台文件存储或双卡同机），LoRA 与几十 GB 的全参模型可直接读写，零网络传输开销。
+                  </p>
                 </>
               )}
 
               {storageMode === 'local' && (
                 <p className="field-hint">
-                  训练结束的 LoRA 会压缩打包上传至 Mac Mini / 控制台服务器的 <code>data/loras/</code> 目录，无需任何第三方云存储账号。
+                  LoRA 权重会打包存至控制面服务器的 <code>data/loras/</code> 目录。注意：为保护控制面磁盘与带宽，全参数微调（Full-FT）不支持上传至控制面本机归档。
                 </p>
               )}
 

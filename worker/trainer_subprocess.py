@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Edda Trainer Subprocess Runner — Executes run_lora_training() inside an isolated child process.
+Edda Trainer Subprocess Runner — Executes run_training() inside an isolated child process.
 When this process exits (success, graceful stop, or failure), the OS kernel reclaims 100% of
-CUDA VRAM, preventing PyTorch/bitsandbytes allocator fragmentation on tight 15GB T4 GPUs.
+CUDA VRAM, preventing PyTorch/bitsandbytes allocator fragmentation on tight GPUs.
 """
 
 import json
@@ -12,7 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
-from trainer_engine import run_lora_training
+from trainer_engine import run_training
 
 EVENT_PREFIX = "@@EDDA_EVENT@@"
 
@@ -40,11 +40,12 @@ def main() -> None:
     threading.Thread(target=watch_stop, daemon=True).start()
 
     try:
-        result = run_lora_training(
+        result = run_training(
             run_id=str(job["runId"]),
             dataset_path=Path(job["datasetPath"]),
             dataset_format=str(job["datasetFormat"]),
             base_model=str(job["baseModel"]),
+            train_method=str(job.get("trainMethod") or (job.get("config") or {}).get("trainMethod") or "sft_lora"),
             config=job.get("config") or {},
             output_dir=Path(job["outputDir"]),
             emit=emit_event,

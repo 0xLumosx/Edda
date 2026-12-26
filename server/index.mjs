@@ -4,11 +4,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_BASE_MODEL,
   db,
   LORAS_DIR,
   getSetting,
   setSetting,
   getPublicStorageSettings,
+  getStorageConfigForWorker,
   ensureDefaultNovelForUser,
 } from './db.mjs';
 import {
@@ -22,7 +24,8 @@ import {
   registerUser,
   loginUser,
 } from './auth.mjs';
-import { ingestDataset } from './datasets.mjs';
+import { ingestDataset, readDatasetRecords } from './datasets.mjs';
+import { retrieveHistoricalContext, synthesizeMemoryAlignedSft } from './memory.mjs';
 import { workerHub } from './workerHub.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -32,6 +35,7 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const PORT = Number(process.env.EDDA_PORT || process.env.PORT || 3880);
 const HOST = process.env.EDDA_HOST || '0.0.0.0';
+const ALLOWED_TRAIN_METHODS = new Set(['sft_lora', 'cpt_lora', 'dpo_lora', 'full_ft']);
 
 bootstrapEnvAdminIfNeeded();
 
@@ -107,6 +111,14 @@ function serveStatic(res, pathname) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+function safeParseJson(str, fallback) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
 function mapChapterRow(row) {
   return {
     id: row.id,
@@ -115,6 +127,8 @@ function mapChapterRow(row) {
     title: row.title,
     prompt: row.prompt,
     content: row.content,
+    summary: row.summary || '',
+    foreshadowing: row.foreshadowing || '',
     thinking: row.thinking,
     modelId: row.model_id,
     modelLabel: row.model_label,
@@ -124,22 +138,26 @@ function mapChapterRow(row) {
     thinkingEnabled: Boolean(row.thinking_enabled),
     tokensPerSec: row.tokens_per_sec,
     durationSec: row.duration_sec,
-    snapshots: JSON.parse(row.snapshots_json || '[]'),
+    snapshots: safeParseJson(row.snapshots_json || '[]', []),
     updatedAt: row.updated_at,
   };
 }
 
-function mapRunRow(row) {
+function mapRunRow(row, currentUserId) {
   return {
     id: row.id,
+    userId: row.user_id,
+    ownerName: row.owner_name || '',
+    isOwner: row.user_id === currentUserId,
     datasetId: row.dataset_id,
     datasetName: row.dataset_name,
     name: row.name,
     baseModel: row.base_model,
+    trainMethod: row.train_method || 'sft_lora',
     workerId: row.worker_id,
     workerGpu: row.worker_gpu,
     status: row.status,
-    config: JSON.parse(row.config_json || '{}'),
+    config: safeParseJson(row.config_json || '{}', {}),
     currentStep: row.current_step,
     totalSteps: row.total_steps,
     currentEpoch: row.current_epoch,
@@ -154,6 +172,23 @@ function mapRunRow(row) {
   };
 }
 
+function mapDatasetRow(r, currentUserId) {
+  return {
+    id: r.id,
+    ownerId: r.user_id,
+    ownerName: r.owner_name || '',
+    isOwner: r.user_id === currentUserId,
+    name: r.name,
+    filename: r.filename,
+    format: r.format,
+    sampleCount: r.sample_count,
+    totalChars: r.total_chars,
+    avgChars: r.avg_chars,
+    preview: safeParseJson(r.preview_json || '[]', []),
+    createdAt: r.created_at,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   const pathname = urlObj.pathname;
@@ -162,7 +197,7 @@ const server = http.createServer(async (req, res) => {
   try {
     // ───────── Public Health ─────────
     if (pathname === '/api/ping' && method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'Edda' });
+      return sendJson(res, 200, { ok: true, service: 'Edda', defaultBaseModel: DEFAULT_BASE_MODEL });
     }
 
     // ───────── Worker File Transfer Endpoints (Worker-token auth) ─────────
@@ -255,6 +290,7 @@ const server = http.createServer(async (req, res) => {
       const user = getAuthUser(req);
       return sendJson(res, 200, {
         needsSetup: countUsers() === 0,
+        defaultBaseModel: DEFAULT_BASE_MODEL,
         user: user
           ? { id: user.id, username: user.username, displayName: user.displayName, role: user.role }
           : null,
@@ -265,24 +301,14 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const user = registerUser(body);
       const session = createSession(user.id);
-      return sendJson(
-        res,
-        200,
-        { user },
-        { 'Set-Cookie': makeSessionCookie(session.token) }
-      );
+      return sendJson(res, 200, { user }, { 'Set-Cookie': makeSessionCookie(session.token) });
     }
 
     if (pathname === '/api/auth/login' && method === 'POST') {
       const body = await readJsonBody(req);
       const user = loginUser(body);
       const session = createSession(user.id);
-      return sendJson(
-        res,
-        200,
-        { user },
-        { 'Set-Cookie': makeSessionCookie(session.token) }
-      );
+      return sendJson(res, 200, { user }, { 'Set-Cookie': makeSessionCookie(session.token) });
     }
 
     if (pathname === '/api/auth/logout' && method === 'POST') {
@@ -298,7 +324,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: '请先登录 Edda' });
       }
 
-      // Live SSE stream (workers + current user's training metrics/logs/samples)
+      // Live SSE stream (workers + team training metrics/logs/samples + model switches)
       if (pathname === '/api/events' && method === 'GET') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -320,65 +346,139 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { workers: workerHub.getPublicWorkers(user.id) });
       }
 
-      // Available Models (Base + own private LoRAs + team shared LoRAs)
+      // On-demand idle inference worker model switch (base model or full-FT checkpoint)
+      if (pathname === '/api/workers/switch-model' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const workerId = body.workerId ? String(body.workerId) : null;
+        const adapterKey = body.adapterKey ? String(body.adapterKey).trim() : '';
+        let targetBaseModel = String(body.baseModel || '').trim();
+        let fullAdapter = null;
+        let preMountLora = null;
+
+        if (adapterKey) {
+          const adapter = db
+            .prepare('SELECT * FROM lora_adapters WHERE adapter_key = ?')
+            .get(adapterKey);
+          if (!adapter) {
+            return sendJson(res, 404, { error: '指定的训练产物不存在' });
+          }
+          targetBaseModel = adapter.base_model;
+          if ((adapter.artifact_type || 'lora') === 'full') {
+            fullAdapter = adapter;
+          } else {
+            preMountLora = adapter;
+          }
+        }
+
+        if (!targetBaseModel) {
+          return sendJson(res, 400, { error: '请提供目标底座模型 ID 或训练产物标识' });
+        }
+
+        const result = workerHub.requestSwitchModel({
+          workerId,
+          targetBaseModel,
+          fullAdapter,
+          preMountLora,
+        });
+        return sendJson(res, result.status || (result.ok ? 202 : 400), result);
+      }
+
+      // Available Models (All team trained models + all online inference workers & bases)
       if (pathname === '/api/models' && method === 'GET') {
         const workers = workerHub.getPublicWorkers(user.id);
-        const inferWorker = workerHub.pickInferenceWorker();
-        const mountedSet = new Set(inferWorker?.loadedLoras || []);
+        const inferWorkers = workers.filter((w) => w.role === 'infer' || w.role === 'both');
+        const primaryInfer = workerHub.pickInferenceWorker();
 
         const adapters = db
           .prepare(
             `SELECT a.*, u.display_name AS owner_name
              FROM lora_adapters a
              JOIN users u ON u.id = a.user_id
-             WHERE a.user_id = ? OR a.is_shared = 1
              ORDER BY a.created_at DESC`
           )
-          .all(user.id);
+          .all();
+
+        const onlineBases = [...new Set(inferWorkers.filter((w) => !w.activeModelKey).map((w) => w.baseModel))];
 
         return sendJson(res, 200, {
-          connected: Boolean(inferWorker),
+          connected: Boolean(primaryInfer),
           anyWorkerConnected: workers.length > 0,
-          activeWorker: inferWorker
+          defaultBaseModel: DEFAULT_BASE_MODEL,
+          activeWorker: primaryInfer
             ? {
-                id: inferWorker.id,
-                name: inferWorker.name,
-                gpuName: inferWorker.gpuName,
-                status: inferWorker.status,
-                baseModel: inferWorker.baseModel,
-                precision: inferWorker.precision,
+                id: primaryInfer.id,
+                name: primaryInfer.name,
+                gpuName: primaryInfer.gpuName,
+                status: primaryInfer.status,
+                baseModel: primaryInfer.baseModel,
+                activeModelKey: primaryInfer.activeModelKey,
+                precision: primaryInfer.precision,
+                engine: primaryInfer.engine,
               }
             : null,
-          baseModel: inferWorker?.baseModel || 'Qwen/Qwen3-8B',
-          adapters: adapters.map((a) => ({
-            id: a.id,
-            runId: a.run_id,
-            name: a.name,
-            adapterKey: a.adapter_key,
-            baseModel: a.base_model,
-            storageType: a.storage_type,
-            storageUri: a.storage_uri,
-            isShared: Boolean(a.is_shared),
-            isOwner: a.user_id === user.id,
-            ownerName: a.owner_name,
-            notes: a.notes,
-            finalLoss: a.final_loss,
-            sizeMb: a.size_mb,
-            mounted: mountedSet.has(a.adapter_key),
-            createdAt: a.created_at,
+          inferenceWorkers: inferWorkers.map((w) => ({
+            id: w.id,
+            name: w.name,
+            gpuName: w.gpuName,
+            status: w.status,
+            baseModel: w.baseModel,
+            activeModelKey: w.activeModelKey,
+            precision: w.precision,
+            engine: w.engine,
+            loadedLoras: w.loadedLoras,
           })),
+          onlineBases,
+          baseModel: primaryInfer?.baseModel || onlineBases[0] || DEFAULT_BASE_MODEL,
+          adapters: adapters.map((a) => {
+            const artifactType = a.artifact_type || 'lora';
+            const mounted = inferWorkers.some((w) =>
+              artifactType === 'full'
+                ? w.activeModelKey === a.adapter_key
+                : (w.loadedLoras || []).includes(a.adapter_key) && w.baseModel === a.base_model && !w.activeModelKey
+            );
+            const compatibleOnline = inferWorkers.some(
+              (w) =>
+                w.status !== 'training' &&
+                w.status !== 'loading_model' &&
+                (artifactType === 'full'
+                  ? w.activeModelKey === a.adapter_key
+                  : w.baseModel === a.base_model && !w.activeModelKey)
+            );
+            return {
+              id: a.id,
+              runId: a.run_id,
+              name: a.name,
+              adapterKey: a.adapter_key,
+              baseModel: a.base_model,
+              artifactType,
+              trainMethod: a.train_method || 'sft_lora',
+              storageType: a.storage_type,
+              storageUri: a.storage_uri,
+              isShared: true,
+              isOwner: a.user_id === user.id,
+              ownerName: a.owner_name,
+              notes: a.notes,
+              finalLoss: a.final_loss,
+              sizeMb: a.size_mb,
+              mounted,
+              compatibleOnline,
+              createdAt: a.created_at,
+            };
+          }),
         });
       }
 
-      // ───────── Multi-Tenant Novels & Chapters (Write workspace) ─────────
+      // ───────── Private Per-User Novels & Chapters (Write workspace) ─────────
       if (pathname === '/api/workspace' && method === 'GET') {
         const { novel, chapters } = ensureDefaultNovelForUser(user.id);
         return sendJson(res, 200, {
           novel: {
             id: novel.id,
             title: novel.title,
+            theme: novel.theme || '',
             worldSetting: novel.world_setting,
             characters: novel.characters,
+            characterCards: safeParseJson(novel.character_cards_json || '[]', []),
             recap: novel.recap,
             injectIntoPrompt: Boolean(novel.inject_into_prompt),
             updatedAt: novel.updated_at,
@@ -391,25 +491,59 @@ const server = http.createServer(async (req, res) => {
       if (novelMatch && method === 'PUT') {
         const body = await readJsonBody(req);
         const existing = db
-          .prepare('SELECT id FROM novels WHERE id = ? AND user_id = ?')
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
           .get(novelMatch[1], user.id);
         if (!existing) return sendJson(res, 404, { error: '作品不存在' });
 
+        const cardsJson = Array.isArray(body.characterCards)
+          ? JSON.stringify(body.characterCards)
+          : existing.character_cards_json || '[]';
+
         db.prepare(
           `UPDATE novels
-           SET title = ?, world_setting = ?, characters = ?, recap = ?, inject_into_prompt = ?, updated_at = ?
+           SET title = ?, theme = ?, world_setting = ?, characters = ?, character_cards_json = ?, recap = ?, inject_into_prompt = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
-          String(body.title ?? '未命名长篇'),
-          String(body.worldSetting ?? ''),
-          String(body.characters ?? ''),
-          String(body.recap ?? ''),
-          body.injectIntoPrompt ? 1 : 0,
+          String(body.title ?? existing.title ?? '未命名长篇'),
+          String(body.theme ?? existing.theme ?? ''),
+          String(body.worldSetting ?? existing.world_setting ?? ''),
+          String(body.characters ?? existing.characters ?? ''),
+          cardsJson,
+          String(body.recap ?? existing.recap ?? ''),
+          body.injectIntoPrompt === undefined
+            ? existing.inject_into_prompt
+            : body.injectIntoPrompt
+              ? 1
+              : 0,
           Date.now(),
           existing.id,
           user.id
         );
         return sendJson(res, 200, { ok: true });
+      }
+
+      const retrieveMatch = pathname.match(/^\/api\/novels\/([^/]+)\/retrieve-context$/);
+      if (retrieveMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const novel = db
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+          .get(retrieveMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+
+        const chapters = db
+          .prepare('SELECT id, number, title, content FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+          .all(novel.id, user.id);
+
+        const snippets = retrieveHistoricalContext({
+          chapters,
+          currentChapterNumber: Number(body.currentChapterNumber || chapters.length + 1),
+          prompt: String(body.prompt || ''),
+          characterCards: Array.isArray(body.characterCards)
+            ? body.characterCards
+            : safeParseJson(novel.character_cards_json || '[]', []),
+          maxSnippets: Math.max(1, Math.min(8, Number(body.maxSnippets || 4))),
+        });
+        return sendJson(res, 200, { snippets });
       }
 
       const addChapMatch = pathname.match(/^\/api\/novels\/([^/]+)\/chapters$/);
@@ -436,11 +570,11 @@ const server = http.createServer(async (req, res) => {
           user.id,
           nextNum,
           String(body.title || `第${nextNum}章`),
-          String(body.modelId || 'Qwen/Qwen3-8B'),
+          String(body.modelId || DEFAULT_BASE_MODEL),
           String(body.modelLabel || 'Edda Base'),
           String(body.styleId || 'minimal-cold'),
           String(body.styleLabel || '白描冷峻'),
-          Number(body.targetWords || 1000),
+          Number(body.targetWords || 2000),
           body.thinkingEnabled === false ? 0 : 1,
           now
         );
@@ -458,14 +592,16 @@ const server = http.createServer(async (req, res) => {
 
         db.prepare(
           `UPDATE chapters
-           SET title = ?, prompt = ?, content = ?, thinking = ?, model_id = ?, model_label = ?,
-               style_id = ?, style_label = ?, target_words = ?, thinking_enabled = ?,
-               tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, updated_at = ?
+           SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, thinking = ?,
+               model_id = ?, model_label = ?, style_id = ?, style_label = ?, target_words = ?,
+               thinking_enabled = ?, tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
           String(body.title ?? existing.title),
           String(body.prompt ?? existing.prompt),
           String(body.content ?? existing.content),
+          String(body.summary ?? existing.summary ?? ''),
+          String(body.foreshadowing ?? existing.foreshadowing ?? ''),
           String(body.thinking ?? existing.thinking),
           String(body.modelId ?? existing.model_id),
           String(body.modelLabel ?? existing.model_label),
@@ -499,7 +635,6 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: '至少保留一个章节' });
         }
         db.prepare('DELETE FROM chapters WHERE id = ? AND user_id = ?').run(existing.id, user.id);
-        // Re-number sequentially
         const rem = db
           .prepare('SELECT id FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
           .all(existing.novel_id, user.id);
@@ -509,54 +644,44 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
-      // ───────── Streaming Inference ─────────
+      // ───────── Streaming Inference (Base-model agnostic + Team trained models) ─────────
       if (pathname === '/api/chat/stream' && method === 'POST') {
         const body = await readJsonBody(req);
-        const requestedModel = String(body.model || 'Qwen/Qwen3-8B');
-        let adapterInfo = null;
-        if (requestedModel !== 'Qwen/Qwen3-8B') {
-          adapterInfo = db
-            .prepare(
-              'SELECT * FROM lora_adapters WHERE adapter_key = ? AND (user_id = ? OR is_shared = 1)'
-            )
-            .get(requestedModel, user.id);
-          if (!adapterInfo) {
-            return sendJson(res, 403, { error: '该 LoRA 权重不存在或尚未对你共享' });
-          }
-        }
+        const primaryInfer = workerHub.pickInferenceWorker();
+        const requestedModel = String(body.model || primaryInfer?.baseModel || DEFAULT_BASE_MODEL).trim();
+
+        // Look up trained model across all team members by adapter_key (if not found, treat as base model ID)
+        const adapterInfo = db
+          .prepare('SELECT * FROM lora_adapters WHERE adapter_key = ?')
+          .get(requestedModel);
 
         workerHub.startInference({
           req,
           res,
           modelId: requestedModel,
-          adapterInfo,
+          adapterInfo: adapterInfo || null,
           messages: Array.isArray(body.messages) ? body.messages : [],
           temperature: typeof body.temperature === 'number' ? body.temperature : 0.8,
           topP: typeof body.top_p === 'number' ? body.top_p : 0.9,
           repetitionPenalty: typeof body.repetition_penalty === 'number' ? body.repetition_penalty : 1.05,
-          maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : 2048,
+          maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : 3200,
           enableThinking: typeof body.enable_thinking === 'boolean' ? body.enable_thinking : true,
         });
         return;
       }
 
-      // ───────── Multi-Tenant Datasets ─────────
+      // ───────── Shared Team Datasets (Public Read/Train, Owner-Only Delete) ─────────
       if (pathname === '/api/datasets' && method === 'GET') {
         const rows = db
-          .prepare('SELECT * FROM datasets WHERE user_id = ? ORDER BY created_at DESC')
-          .all(user.id);
+          .prepare(
+            `SELECT d.*, u.display_name AS owner_name
+             FROM datasets d
+             JOIN users u ON u.id = d.user_id
+             ORDER BY d.created_at DESC`
+          )
+          .all();
         return sendJson(res, 200, {
-          datasets: rows.map((r) => ({
-            id: r.id,
-            name: r.name,
-            filename: r.filename,
-            format: r.format,
-            sampleCount: r.sample_count,
-            totalChars: r.total_chars,
-            avgChars: r.avg_chars,
-            preview: JSON.parse(r.preview_json || '[]'),
-            createdAt: r.created_at,
-          })),
+          datasets: rows.map((r) => mapDatasetRow(r, user.id)),
         });
       }
 
@@ -590,6 +715,9 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           dataset: {
             id: result.id,
+            ownerId: user.id,
+            ownerName: user.displayName,
+            isOwner: true,
             name: result.name,
             filename: result.filename,
             format: result.format,
@@ -602,60 +730,225 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      const dsContentMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/content$/);
+      if (dsContentMatch && method === 'GET') {
+        const row = db
+          .prepare(
+            `SELECT d.*, u.display_name AS owner_name
+             FROM datasets d JOIN users u ON u.id = d.user_id
+             WHERE d.id = ?`
+          )
+          .get(dsContentMatch[1]);
+        if (!row || !fs.existsSync(row.file_path)) {
+          return sendJson(res, 404, { error: '数据集不存在' });
+        }
+        if (urlObj.searchParams.get('raw') === '1') {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          fs.createReadStream(row.file_path).pipe(res);
+          return;
+        }
+        const page = readDatasetRecords(row.file_path, {
+          offset: Number(urlObj.searchParams.get('offset') || 0),
+          limit: Number(urlObj.searchParams.get('limit') || 50),
+          query: urlObj.searchParams.get('q') || '',
+        });
+        return sendJson(res, 200, {
+          dataset: mapDatasetRow(row, user.id),
+          ...page,
+        });
+      }
+
+      const dsDownloadMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/download$/);
+      if (dsDownloadMatch && method === 'GET') {
+        const row = db.prepare('SELECT id, name, filename, file_path FROM datasets WHERE id = ?').get(dsDownloadMatch[1]);
+        if (!row || !fs.existsSync(row.file_path)) {
+          return sendJson(res, 404, { error: '数据集文件不存在' });
+        }
+        const baseName = String(row.filename || `${row.name || row.id}.jsonl`).replace(/\.[^.]+$/, '');
+        const downloadName = `${baseName}.jsonl`;
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Content-Disposition': `attachment; filename="dataset.jsonl"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+          'Cache-Control': 'no-store',
+        });
+        fs.createReadStream(row.file_path).pipe(res);
+        return;
+      }
+
+      const dsSynthMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-sft$/);
+      if (dsSynthMatch && method === 'POST') {
+        const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(dsSynthMatch[1]);
+        if (!row) return sendJson(res, 404, { error: '源数据集不存在' });
+        const body = await readJsonBody(req);
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+
+        const sendEvt = (payload) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          }
+        };
+
+        try {
+          const saved = await synthesizeMemoryAlignedSft({
+            datasetRow: row,
+            userId: user.id,
+            outputName: body.outputName,
+            bookTheme: body.bookTheme,
+            styleHint: body.styleHint,
+            maxSamples: body.maxSamples,
+            provider: body.provider === 'external' ? 'external' : 'worker',
+            externalConfig: body.externalConfig || null,
+            runWorkerCompletion: (messages) =>
+              workerHub.runCompletionOnce({
+                messages,
+                temperature: 0.3,
+                maxTokens: 900,
+                enableThinking: false,
+              }),
+            onProgress: (p) => sendEvt({ type: 'progress', ...p }),
+          });
+
+          const now = Date.now();
+          db.prepare(
+            `INSERT INTO datasets
+             (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            saved.id,
+            user.id,
+            saved.name,
+            saved.filename,
+            saved.format,
+            saved.filePath,
+            saved.sampleCount,
+            saved.totalChars,
+            saved.avgChars,
+            JSON.stringify(saved.preview),
+            now
+          );
+
+          sendEvt({
+            type: 'done',
+            dataset: {
+              id: saved.id,
+              ownerId: user.id,
+              ownerName: user.displayName,
+              isOwner: true,
+              name: saved.name,
+              filename: saved.filename,
+              format: saved.format,
+              sampleCount: saved.sampleCount,
+              totalChars: saved.totalChars,
+              avgChars: saved.avgChars,
+              preview: saved.preview,
+              createdAt: now,
+            },
+          });
+        } catch (err) {
+          sendEvt({ type: 'error', error: err?.message || '反向提炼失败' });
+        } finally {
+          if (!res.writableEnded) res.end();
+        }
+        return;
+      }
+
       const dsMatch = pathname.match(/^\/api\/datasets\/([^/]+)$/);
       if (dsMatch && method === 'DELETE') {
-        const row = db
-          .prepare('SELECT id, file_path FROM datasets WHERE id = ? AND user_id = ?')
-          .get(dsMatch[1], user.id);
-        if (!row) return sendJson(res, 404, { error: '数据集不存在' });
-        db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(row.id, user.id);
-        if (row.file_path && fs.existsSync(row.file_path)) {
-          fs.unlinkSync(row.file_path);
+        const existing = db.prepare('SELECT id, user_id, file_path FROM datasets WHERE id = ?').get(dsMatch[1]);
+        if (!existing) return sendJson(res, 404, { error: '数据集不存在' });
+        if (existing.user_id !== user.id) {
+          return sendJson(res, 403, { error: '仅上传者本人可删除该数据集' });
+        }
+        db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+        if (existing.file_path && fs.existsSync(existing.file_path)) {
+          fs.unlinkSync(existing.file_path);
         }
         return sendJson(res, 200, { ok: true });
       }
 
-      // ───────── Multi-Tenant Training Runs ─────────
+      // ───────── Team-Visible Training Runs (Owner/Admin Stop, Owner-Only Delete) ─────────
       if (pathname === '/api/runs' && method === 'GET') {
         const rows = db
-          .prepare('SELECT * FROM training_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
-          .all(user.id);
-        return sendJson(res, 200, { runs: rows.map(mapRunRow) });
+          .prepare(
+            `SELECT r.*, u.display_name AS owner_name
+             FROM training_runs r
+             JOIN users u ON u.id = r.user_id
+             ORDER BY r.created_at DESC LIMIT 80`
+          )
+          .all();
+        return sendJson(res, 200, { runs: rows.map((r) => mapRunRow(r, user.id)) });
       }
 
       if (pathname === '/api/runs' && method === 'POST') {
         const body = await readJsonBody(req);
-        const ds = db
-          .prepare('SELECT * FROM datasets WHERE id = ? AND user_id = ?')
-          .get(body.datasetId, user.id);
-        if (!ds) return sendJson(res, 400, { error: '请选择一个属于你的有效数据集' });
+        const ds = db.prepare('SELECT * FROM datasets WHERE id = ?').get(body.datasetId);
+        if (!ds) return sendJson(res, 400, { error: '请选择一个有效的数据集' });
+
+        const cfg = body.config && typeof body.config === 'object' ? { ...body.config } : {};
+        const rawMethod = String(body.trainMethod || cfg.trainMethod || 'sft_lora').trim();
+        const trainMethod = ALLOWED_TRAIN_METHODS.has(rawMethod) ? rawMethod : 'sft_lora';
+        cfg.trainMethod = trainMethod;
+
+        if (trainMethod === 'dpo_lora' && ds.format !== 'dpo_preference') {
+          return sendJson(res, 400, {
+            error: 'DPO 偏好对齐训练要求数据集包含 prompt / chosen / rejected 字段（dpo_preference 格式）',
+          });
+        }
+
+        if (trainMethod === 'full_ft') {
+          const storageCfg = getStorageConfigForWorker();
+          const allowLocalCache = Boolean(cfg.allowLocalFullModelCache);
+          if (storageCfg.mode === 'local' && !allowLocalCache) {
+            return sendJson(res, 400, {
+              error:
+                '全参数微调产物高达数十 GB，不能上传至控制面本地磁盘。请先在「节点与权限」配置 S3/OSS、Hugging Face 私有库或共享目录（shared_fs），或在训练页勾选“仅保存在训练卡本地缓存（单卡模式）”。',
+            });
+          }
+        }
 
         const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-        const runName = String(body.name || `${ds.name}-lora`).trim().slice(0, 80);
-        const baseModel = String(body.baseModel || 'Qwen/Qwen3-8B').trim();
-        const cfg = body.config && typeof body.config === 'object' ? body.config : {};
+        const runName = String(body.name || `${ds.name}-${trainMethod}`).trim().slice(0, 80);
+        const baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
         const now = Date.now();
 
         db.prepare(
           `INSERT INTO training_runs
-           (id, user_id, dataset_id, dataset_name, name, base_model, status, config_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
-        ).run(runId, user.id, ds.id, ds.name, runName, baseModel, JSON.stringify(cfg), now);
+           (id, user_id, dataset_id, dataset_name, name, base_model, train_method, status, config_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
+        ).run(runId, user.id, ds.id, ds.name, runName, baseModel, trainMethod, JSON.stringify(cfg), now);
 
         workerHub.dispatchQueue();
-        const row = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(runId);
-        return sendJson(res, 200, { run: mapRunRow(row) });
+        const row = db
+          .prepare(
+            `SELECT r.*, u.display_name AS owner_name
+             FROM training_runs r JOIN users u ON u.id = r.user_id
+             WHERE r.id = ?`
+          )
+          .get(runId);
+        return sendJson(res, 200, { run: mapRunRow(row, user.id) });
       }
 
       const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
       if (runDetailMatch && method === 'GET') {
         const row = db
-          .prepare('SELECT * FROM training_runs WHERE id = ? AND user_id = ?')
-          .get(runDetailMatch[1], user.id);
+          .prepare(
+            `SELECT r.*, u.display_name AS owner_name
+             FROM training_runs r JOIN users u ON u.id = r.user_id
+             WHERE r.id = ?`
+          )
+          .get(runDetailMatch[1]);
         if (!row) return sendJson(res, 404, { error: '训练任务不存在' });
 
         const metrics = db
-          .prepare('SELECT step, epoch, train_loss, eval_loss, lr, grad_norm, created_at FROM training_metrics WHERE run_id = ? ORDER BY step ASC')
+          .prepare(
+            'SELECT step, epoch, train_loss, eval_loss, lr, grad_norm, created_at FROM training_metrics WHERE run_id = ? ORDER BY step ASC'
+          )
           .all(row.id);
         const samples = db
           .prepare('SELECT step, prompt, output, created_at FROM training_samples WHERE run_id = ? ORDER BY step ASC')
@@ -665,11 +958,15 @@ const server = http.createServer(async (req, res) => {
           .all(row.id)
           .reverse();
         const adapter = db
-          .prepare('SELECT * FROM lora_adapters WHERE run_id = ? AND user_id = ? LIMIT 1')
-          .get(row.id, user.id);
+          .prepare(
+            `SELECT a.*, u.display_name AS owner_name
+             FROM lora_adapters a JOIN users u ON u.id = a.user_id
+             WHERE a.run_id = ? LIMIT 1`
+          )
+          .get(row.id);
 
         return sendJson(res, 200, {
-          run: mapRunRow(row),
+          run: mapRunRow(row, user.id),
           metrics: metrics.map((m) => ({
             step: m.step,
             epoch: m.epoch,
@@ -691,9 +988,14 @@ const server = http.createServer(async (req, res) => {
                 id: adapter.id,
                 name: adapter.name,
                 adapterKey: adapter.adapter_key,
+                baseModel: adapter.base_model,
+                artifactType: adapter.artifact_type || 'lora',
+                trainMethod: adapter.train_method || 'sft_lora',
+                ownerName: adapter.owner_name,
+                isOwner: adapter.user_id === user.id,
                 storageType: adapter.storage_type,
                 storageUri: adapter.storage_uri,
-                isShared: Boolean(adapter.is_shared),
+                isShared: true,
                 finalLoss: adapter.final_loss,
                 sizeMb: adapter.size_mb,
               }
@@ -702,10 +1004,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (runDetailMatch && method === 'DELETE') {
-        const row = db
-          .prepare('SELECT id, status FROM training_runs WHERE id = ? AND user_id = ?')
-          .get(runDetailMatch[1], user.id);
+        const row = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(runDetailMatch[1]);
         if (!row) return sendJson(res, 404, { error: '训练任务不存在' });
+        if (row.user_id !== user.id) {
+          return sendJson(res, 403, { error: '仅任务发起人本人可删除训练记录' });
+        }
         if (row.status === 'running') {
           return sendJson(res, 400, { error: '请先停止正在运行的训练任务后再删除' });
         }
@@ -715,32 +1018,34 @@ const server = http.createServer(async (req, res) => {
 
       const runStopMatch = pathname.match(/^\/api\/runs\/([^/]+)\/stop$/);
       if (runStopMatch && method === 'POST') {
-        const row = db
-          .prepare('SELECT id, status FROM training_runs WHERE id = ? AND user_id = ?')
-          .get(runStopMatch[1], user.id);
+        const row = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(runStopMatch[1]);
         if (!row) return sendJson(res, 404, { error: '训练任务不存在' });
+        if (row.user_id !== user.id && user.role !== 'admin') {
+          return sendJson(res, 403, { error: '仅任务发起人或管理员可停止该训练任务' });
+        }
         if (row.status === 'queued') {
           db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ? WHERE id = ?").run(
             Date.now(),
             row.id
           );
+          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: Date.now() });
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
         workerHub.stopTrainingRun(row.id);
         return sendJson(res, 200, { ok: true, stopping: true });
       }
 
-      // ───────── LoRA Adapters (Publish Shared / Hot Mount / Delete) ─────────
+      // ───────── Trained Models (Team Shared Read/Mount, Owner-Only Rename/Delete) ─────────
       const loraPatchMatch = pathname.match(/^\/api\/loras\/([^/]+)$/);
       if (loraPatchMatch && method === 'PATCH') {
         const body = await readJsonBody(req);
-        const existing = db
-          .prepare('SELECT * FROM lora_adapters WHERE id = ? AND user_id = ?')
-          .get(loraPatchMatch[1], user.id);
-        if (!existing) return sendJson(res, 404, { error: '仅权重所有者可修改共享状态' });
+        const existing = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(loraPatchMatch[1]);
+        if (!existing) return sendJson(res, 404, { error: '模型权重不存在' });
+        if (existing.user_id !== user.id) {
+          return sendJson(res, 403, { error: '仅训练者本人可修改权重信息' });
+        }
 
-        db.prepare('UPDATE lora_adapters SET is_shared = ?, name = ?, notes = ? WHERE id = ?').run(
-          body.isShared !== undefined ? (body.isShared ? 1 : 0) : existing.is_shared,
+        db.prepare('UPDATE lora_adapters SET name = ?, notes = ? WHERE id = ?').run(
           body.name !== undefined ? String(body.name).trim() || existing.name : existing.name,
           body.notes !== undefined ? String(body.notes) : existing.notes,
           existing.id
@@ -749,10 +1054,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (loraPatchMatch && method === 'DELETE') {
-        const existing = db
-          .prepare('SELECT * FROM lora_adapters WHERE id = ? AND user_id = ?')
-          .get(loraPatchMatch[1], user.id);
-        if (!existing) return sendJson(res, 404, { error: '仅权重所有者可删除' });
+        const existing = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(loraPatchMatch[1]);
+        if (!existing) return sendJson(res, 404, { error: '模型权重不存在' });
+        if (existing.user_id !== user.id) {
+          return sendJson(res, 403, { error: '仅训练者本人可删除该模型权重' });
+        }
         db.prepare('DELETE FROM lora_adapters WHERE id = ?').run(existing.id);
         if (existing.storage_type === 'local') {
           const p = path.join(LORAS_DIR, `${existing.adapter_key}.tar.gz`);
@@ -763,15 +1069,13 @@ const server = http.createServer(async (req, res) => {
 
       const loraMountMatch = pathname.match(/^\/api\/loras\/([^/]+)\/mount$/);
       if (loraMountMatch && method === 'POST') {
-        const adapter = db
-          .prepare('SELECT * FROM lora_adapters WHERE id = ? AND (user_id = ? OR is_shared = 1)')
-          .get(loraMountMatch[1], user.id);
-        if (!adapter) return sendJson(res, 404, { error: '权重不存在或无权限访问' });
+        const adapter = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(loraMountMatch[1]);
+        if (!adapter) return sendJson(res, 404, { error: '权重不存在' });
         const result = workerHub.mountLoraOnInferenceWorker(adapter);
-        return sendJson(res, result.ok ? 200 : 503, result);
+        return sendJson(res, result.status || (result.ok ? 200 : 503), result);
       }
 
-      // ───────── Admin Routes (Nodes, Invites, Storage Config) ─────────
+      // ───────── Admin Routes (Equal-Privilege Admins + Self/Last-Admin Guard) ─────────
       if (pathname.startsWith('/api/admin/')) {
         if (user.role !== 'admin') {
           return sendJson(res, 403, { error: '需要管理员权限' });
@@ -790,6 +1094,7 @@ const server = http.createServer(async (req, res) => {
             .all();
           return sendJson(res, 200, {
             workerToken: getSetting('worker_token'),
+            defaultBaseModel: DEFAULT_BASE_MODEL,
             storage: getPublicStorageSettings(),
             invites,
             members: members.map((m) => ({
@@ -802,6 +1107,41 @@ const server = http.createServer(async (req, res) => {
           });
         }
 
+        const memberRoleMatch = pathname.match(/^\/api\/admin\/members\/([^/]+)\/role$/);
+        if (memberRoleMatch && method === 'PATCH') {
+          const targetId = memberRoleMatch[1];
+          const body = await readJsonBody(req);
+          const nextRole = String(body.role || '').trim();
+          if (!['admin', 'collaborator'].includes(nextRole)) {
+            return sendJson(res, 400, { error: '角色只能是 admin 或 collaborator' });
+          }
+
+          const target = db.prepare('SELECT id, username, display_name, role FROM users WHERE id = ?').get(targetId);
+          if (!target) {
+            return sendJson(res, 404, { error: '目标成员不存在' });
+          }
+          if (target.id === user.id && nextRole !== 'admin') {
+            return sendJson(res, 400, { error: '不能取消自己的管理员权限，请由其他管理员操作' });
+          }
+          if (target.role === 'admin' && nextRole === 'collaborator') {
+            const adminCountRow = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get();
+            if (Number(adminCountRow?.cnt || 0) <= 1) {
+              return sendJson(res, 400, { error: '系统至少需要保留一位管理员，不能降级最后一位管理员' });
+            }
+          }
+
+          db.prepare('UPDATE users SET role = ? WHERE id = ?').run(nextRole, target.id);
+          return sendJson(res, 200, {
+            ok: true,
+            member: {
+              id: target.id,
+              username: target.username,
+              displayName: target.display_name,
+              role: nextRole,
+            },
+          });
+        }
+
         if (pathname === '/api/admin/invites' && method === 'POST') {
           const code = createInviteCode(user.id);
           return sendJson(res, 200, { code });
@@ -809,7 +1149,7 @@ const server = http.createServer(async (req, res) => {
 
         if (pathname === '/api/admin/storage' && method === 'POST') {
           const body = await readJsonBody(req);
-          if (['hf', 's3', 'local'].includes(body.storageMode)) {
+          if (['hf', 's3', 'shared_fs', 'local'].includes(body.storageMode)) {
             setSetting('storage_mode', body.storageMode);
           }
           if (typeof body.hfRepoId === 'string') setSetting('hf_repo_id', body.hfRepoId.trim());
@@ -823,6 +1163,9 @@ const server = http.createServer(async (req, res) => {
           }
           if (typeof body.s3SecretKey === 'string' && body.s3SecretKey.trim()) {
             setSetting('s3_secret_key', body.s3SecretKey.trim());
+          }
+          if (typeof body.sharedFsDir === 'string') {
+            setSetting('shared_fs_dir', body.sharedFsDir.trim());
           }
           return sendJson(res, 200, { ok: true, storage: getPublicStorageSettings() });
         }
@@ -848,5 +1191,6 @@ workerHub.attach(server);
 
 server.listen(PORT, HOST, () => {
   console.log(`[Edda] Control Plane listening at http://${HOST}:${PORT}`);
+  console.log(`[Edda] Default base model: ${DEFAULT_BASE_MODEL}`);
   console.log(`[Edda] Worker WebSocket endpoint: ws://${HOST}:${PORT}/ws/worker`);
 });

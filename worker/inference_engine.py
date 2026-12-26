@@ -1,35 +1,39 @@
 """
-Edda Inference Engine — Runs Qwen/Qwen3-8B (auto BF16 on >=22GB Ampere+ GPUs, 4-bit NF4 on T4/16GB)
-with dynamic PEFT LoRA hot-switching, Qwen3 <think> trace preservation, and clean VRAM unload/reload
-so single-GPU Colab nodes can seamlessly alternate between inference and LoRA training.
+Edda Inference Engines — Base-model agnostic inference with dual backends:
+1. TransformersInferenceEngine (default): Native transformers + PEFT + bitsandbytes, zero extra deps,
+   supports arbitrary HF base models (CausalLM + ImageTextToText fallback), dynamic LoRA hot-switching,
+   and clean on-demand base/full model hot-reload.
+2. VllmInferenceEngine (--engine vllm): Managed vLLM OpenAI API subprocess with Prefix Caching
+   and runtime dynamic LoRA loading for fast 16K-32K multi-scene novel generation.
 """
 
 import gc
+import json
+import os
 import re
+import socket
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    BitsAndBytesConfig,
-    StoppingCriteria,
-    StoppingCriteriaList,
-    TextIteratorStreamer,
+
+EOS_MARKERS = (
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<end_of_turn>",
+    "<start_of_turn>",
+    "<|eot_id|>",
 )
-
-
-class EventStoppingCriteria(StoppingCriteria):
-    def __init__(self, stop_event: threading.Event):
-        self.stop_event = stop_event
-
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
-        return self.stop_event.is_set()
-
-
-EOS_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|im_start|>")
 
 
 def _clean_chunk(txt: str) -> str:
@@ -39,9 +43,55 @@ def _clean_chunk(txt: str) -> str:
     return txt
 
 
+def estimate_param_billions(model_id: str) -> float:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", str(model_id or ""))
+    return float(m.group(1)) if m else 14.0
+
+
+def load_pretrained_text_model(model_source: str, load_kwargs: Dict[str, Any]):
+    """
+    Loads a HuggingFace text/multimodal checkpoint cleanly via AutoModelForCausalLM,
+    falling back to AutoModelForImageTextToText for natively multimodal backbones
+    (e.g. Qwen3.5, Gemma 3/4).
+    """
+    from transformers import AutoModelForCausalLM
+
+    kwargs = dict(load_kwargs)
+    kwargs.setdefault("trust_remote_code", True)
+
+    def _attempt(cls, kw):
+        try:
+            return cls.from_pretrained(model_source, **kw)
+        except TypeError as exc:
+            kw2 = dict(kw)
+            if "dtype" in kw2 and "dtype" in str(exc):
+                kw2["torch_dtype"] = kw2.pop("dtype")
+                return cls.from_pretrained(model_source, **kw2)
+            if "attn_implementation" in kw2:
+                kw2.pop("attn_implementation", None)
+                return cls.from_pretrained(model_source, **kw2)
+            raise
+
+    try:
+        return _attempt(AutoModelForCausalLM, kwargs)
+    except ValueError:
+        try:
+            from transformers import AutoModelForImageTextToText
+
+            return _attempt(AutoModelForImageTextToText, kwargs)
+        except Exception:
+            raise
+
+
 class EddaInferenceEngine:
-    def __init__(self, base_model_id: str = "Qwen/Qwen3-8B", max_model_len: int = 8192):
+    """Native Transformers + PEFT + bitsandbytes engine (default)."""
+
+    engine_name = "transformers"
+
+    def __init__(self, base_model_id: str = "Qwen/Qwen3-14B", max_model_len: int = 24576):
         self.base_model_id = base_model_id
+        self.active_model_path = base_model_id
+        self.active_model_key: Optional[str] = None
         self.max_model_len = max_model_len
         self.tokenizer = None
         self.model = None
@@ -65,71 +115,92 @@ class EddaInferenceEngine:
     def is_loaded(self) -> bool:
         return self.model is not None and self.tokenizer is not None
 
+    def _load_unlocked(self) -> None:
+        from transformers import AutoTokenizer, BitsAndBytesConfig
+
+        info = self.hardware_info()
+        vram_gb = info["vramTotalMb"] / 1024.0
+        cc_major = int(str(info["computeCap"]).split(".")[0]) if info["computeCap"] else 0
+
+        print(
+            f"[Edda Infer:transformers] Loading {self.active_model_path} (base={self.base_model_id}) "
+            f"on {info['gpuName']} ({vram_gb:.1f}GB, CC {info['computeCap']})...",
+            flush=True,
+        )
+
+        self.tokenizer = AutoTokenizer.from_pretrained(self.active_model_path, trust_remote_code=True)
+        if self.tokenizer.pad_token is None and self.tokenizer.eos_token is not None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        param_b = estimate_param_billions(self.base_model_id)
+        min_full_vram_gb = max(22.0, param_b * 2.4)
+        use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
+        compute_dtype = torch.bfloat16 if cc_major >= 8 else torch.float16
+
+        load_kwargs: Dict[str, Any] = {
+            "device_map": {"": 0} if (torch.cuda.is_available() and (use_4bit or param_b <= 16.0)) else "auto",
+            "low_cpu_mem_usage": True,
+            "dtype": compute_dtype,
+        }
+        if torch.cuda.is_available():
+            load_kwargs["attn_implementation"] = "sdpa"
+
+        if use_4bit:
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+            )
+
+        self.model = load_pretrained_text_model(self.active_model_path, load_kwargs)
+        self.model.eval()
+        self.has_peft_wrapper = False
+        self.loaded_loras = {}
+        dtype_name = str(compute_dtype).replace("torch.", "")
+        self.precision_mode = f"4bit-nf4-{dtype_name}" if use_4bit else dtype_name
+        print(f"[Edda Infer:transformers] Ready ({self.precision_mode}).", flush=True)
+
+    def _unload_unlocked(self) -> None:
+        if self.model is not None:
+            print("[Edda Infer:transformers] Unloading model to free GPU VRAM...", flush=True)
+            del self.model
+            self.model = None
+        self.tokenizer = None
+        self.has_peft_wrapper = False
+        self.loaded_loras = {}
+        self.precision_mode = "unloaded"
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+
     def load(self) -> None:
         with self.gpu_lock:
             if self.model is not None:
                 return
-            info = self.hardware_info()
-            vram_gb = info["vramTotalMb"] / 1024.0
-            cc_major = int(str(info["computeCap"]).split(".")[0]) if info["computeCap"] else 0
-
-            print(
-                f"[Edda Infer] Loading {self.base_model_id} on {info['gpuName']} "
-                f"({vram_gb:.1f}GB, CC {info['computeCap']})...",
-                flush=True,
-            )
-
-            if self.tokenizer is None:
-                self.tokenizer = AutoTokenizer.from_pretrained(self.base_model_id)
-
-            size_match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", self.base_model_id)
-            param_b = float(size_match.group(1)) if size_match else 8.0
-            min_full_vram_gb = max(22.0, param_b * 2.4)
-            use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
-            compute_dtype = torch.bfloat16 if cc_major >= 8 else torch.float16
-
-            load_kwargs: Dict[str, Any] = {
-                "device_map": {"": 0} if (torch.cuda.is_available() and (use_4bit or param_b <= 14.0)) else "auto",
-                "low_cpu_mem_usage": True,
-            }
-            if use_4bit:
-                load_kwargs["quantization_config"] = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=compute_dtype,
-                )
-                load_kwargs["dtype"] = compute_dtype
-            else:
-                load_kwargs["dtype"] = compute_dtype
-
-            try:
-                self.model = AutoModelForCausalLM.from_pretrained(self.base_model_id, **load_kwargs)
-            except TypeError:
-                dt = load_kwargs.pop("dtype", compute_dtype)
-                load_kwargs["torch_dtype"] = dt
-                self.model = AutoModelForCausalLM.from_pretrained(self.base_model_id, **load_kwargs)
-
-            self.model.eval()
-            self.has_peft_wrapper = False
-            self.loaded_loras = {}
-            dtype_name = str(compute_dtype).replace("torch.", "")
-            self.precision_mode = f"4bit-nf4-{dtype_name}" if use_4bit else dtype_name
-            print(f"[Edda Infer] Ready ({self.precision_mode}).", flush=True)
+            self._load_unlocked()
 
     def unload(self) -> None:
         with self.gpu_lock:
-            if self.model is not None:
-                print("[Edda Infer] Unloading inference model to free GPU VRAM...", flush=True)
-                del self.model
-                self.model = None
-            self.has_peft_wrapper = False
-            self.loaded_loras = {}
-            self.precision_mode = "unloaded"
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
+            self._unload_unlocked()
+
+    def switch_model(
+        self,
+        target_base_model: str,
+        local_full_dir: Optional[Path] = None,
+        full_key: Optional[str] = None,
+    ) -> None:
+        with self.gpu_lock:
+            self._unload_unlocked()
+            self.base_model_id = target_base_model
+            if local_full_dir is not None:
+                self.active_model_path = str(local_full_dir)
+                self.active_model_key = full_key
+            else:
+                self.active_model_path = target_base_model
+                self.active_model_key = None
+            self._load_unlocked()
 
     def mount_adapter(self, adapter_key: str, local_dir: Path) -> List[str]:
         with self.gpu_lock:
@@ -141,7 +212,7 @@ class EddaInferenceEngine:
             if adapter_key in self.loaded_loras and self.loaded_loras[adapter_key] == path_str:
                 return list(self.loaded_loras.keys())
 
-            print(f"[Edda Infer] Hot-mounting LoRA '{adapter_key}' from {path_str}...", flush=True)
+            print(f"[Edda Infer:transformers] Hot-mounting LoRA '{adapter_key}' from {path_str}...", flush=True)
             if not self.has_peft_wrapper:
                 self.model = PeftModel.from_pretrained(self.model, path_str, adapter_name=adapter_key)
                 self.has_peft_wrapper = True
@@ -168,6 +239,12 @@ class EddaInferenceEngine:
         stop_event: threading.Event,
         on_chunk: Callable[[str], None],
     ) -> None:
+        from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
+
+        class _EventStop(StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs) -> bool:
+                return stop_event.is_set()
+
         with self.gpu_lock:
             if self.model is None or self.tokenizer is None:
                 raise RuntimeError("Inference model is not loaded")
@@ -204,10 +281,10 @@ class EddaInferenceEngine:
             do_sample = temperature > 0.01
             gen_kwargs: Dict[str, Any] = {
                 **inputs,
-                "max_new_tokens": max(16, min(int(max_tokens), 6144)),
+                "max_new_tokens": max(16, min(int(max_tokens), 8192)),
                 "do_sample": do_sample,
                 "streamer": streamer,
-                "stopping_criteria": StoppingCriteriaList([EventStoppingCriteria(stop_event)]),
+                "stopping_criteria": StoppingCriteriaList([_EventStop()]),
                 "pad_token_id": self.tokenizer.eos_token_id,
             }
             if do_sample:
@@ -251,3 +328,247 @@ class EddaInferenceEngine:
             thread.join(timeout=10)
             if gen_error:
                 raise gen_error[0]
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class VllmInferenceEngine:
+    """Managed vLLM OpenAI API subprocess engine with Prefix Caching and runtime LoRA hot-loading."""
+
+    engine_name = "vllm"
+
+    def __init__(self, base_model_id: str = "Qwen/Qwen3-14B", max_model_len: int = 24576):
+        self.base_model_id = base_model_id
+        self.active_model_path = base_model_id
+        self.active_model_key: Optional[str] = None
+        self.max_model_len = max_model_len
+        self.proc: Optional[subprocess.Popen] = None
+        self.port: Optional[int] = None
+        self.loaded_loras: Dict[str, str] = {}
+        self.precision_mode = "unloaded"
+        self.gpu_lock = threading.Lock()
+
+    @staticmethod
+    def hardware_info() -> Dict[str, Any]:
+        return EddaInferenceEngine.hardware_info()
+
+    def is_loaded(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None and self.port is not None
+
+    def _start_vllm_unlocked(self) -> None:
+        info = self.hardware_info()
+        vram_gb = info["vramTotalMb"] / 1024.0
+        cc_major = int(str(info["computeCap"]).split(".")[0]) if info["computeCap"] else 0
+        param_b = estimate_param_billions(self.base_model_id)
+        min_full_vram_gb = max(22.0, param_b * 2.4)
+        use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
+
+        self.port = _find_free_port()
+        cmd = [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            self.active_model_path,
+            "--served-model-name",
+            self.active_model_key or self.base_model_id,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--max-model-len",
+            str(self.max_model_len),
+            "--enable-prefix-caching",
+            "--trust-remote-code",
+            "--gpu-memory-utilization",
+            os.environ.get("EDDA_VLLM_GPU_UTIL", "0.88"),
+        ]
+
+        if not self.active_model_key:
+            cmd.extend(["--enable-lora", "--max-lora-rank", "64", "--max-loras", "4"])
+
+        dtype_str = "bfloat16" if cc_major >= 8 else "float16"
+        cmd.extend(["--dtype", dtype_str])
+
+        if use_4bit:
+            cmd.extend(["--quantization", "bitsandbytes", "--load-format", "bitsandbytes"])
+            self.precision_mode = f"vllm-4bit-{dtype_str}"
+        else:
+            self.precision_mode = f"vllm-{dtype_str}"
+
+        env = os.environ.copy()
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+
+        print(f"[Edda Infer:vllm] Launching vLLM server on 127.0.0.1:{self.port} ({self.active_model_path})...", flush=True)
+        self.proc = subprocess.Popen(cmd, env=env)
+        self.loaded_loras = {}
+
+        # Wait up to 300s for vLLM /health
+        deadline = time.time() + 300
+        health_url = f"http://127.0.0.1:{self.port}/health"
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"vLLM 子进程启动失败（退出码 {self.proc.returncode}），请检查显存或改用 --engine transformers")
+            try:
+                with urllib.request.urlopen(health_url, timeout=3) as resp:
+                    if resp.status == 200:
+                        print(f"[Edda Infer:vllm] Ready ({self.precision_mode}, Prefix Caching ON).", flush=True)
+                        return
+            except Exception:
+                time.sleep(2.0)
+        self._stop_vllm_unlocked()
+        raise TimeoutError("vLLM 服务启动超时（300s）")
+
+    def _stop_vllm_unlocked(self) -> None:
+        if self.proc is not None:
+            print("[Edda Infer:vllm] Stopping vLLM subprocess to reclaim 100% GPU VRAM...", flush=True)
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=15)
+            except Exception:
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    pass
+            self.proc = None
+        self.port = None
+        self.loaded_loras = {}
+        self.precision_mode = "unloaded"
+
+    def load(self) -> None:
+        with self.gpu_lock:
+            if self.is_loaded():
+                return
+            self._start_vllm_unlocked()
+
+    def unload(self) -> None:
+        with self.gpu_lock:
+            self._stop_vllm_unlocked()
+
+    def switch_model(
+        self,
+        target_base_model: str,
+        local_full_dir: Optional[Path] = None,
+        full_key: Optional[str] = None,
+    ) -> None:
+        with self.gpu_lock:
+            self._stop_vllm_unlocked()
+            self.base_model_id = target_base_model
+            if local_full_dir is not None:
+                self.active_model_path = str(local_full_dir)
+                self.active_model_key = full_key
+            else:
+                self.active_model_path = target_base_model
+                self.active_model_key = None
+            self._start_vllm_unlocked()
+
+    def mount_adapter(self, adapter_key: str, local_dir: Path) -> List[str]:
+        with self.gpu_lock:
+            if not self.is_loaded():
+                raise RuntimeError("vLLM server is not running")
+            path_str = str(local_dir)
+            if adapter_key in self.loaded_loras and self.loaded_loras[adapter_key] == path_str:
+                return list(self.loaded_loras.keys())
+
+            url = f"http://127.0.0.1:{self.port}/v1/load_lora_adapter"
+            payload = json.dumps({"lora_name": adapter_key, "lora_path": path_str}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    resp.read()
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore")
+                raise RuntimeError(f"vLLM 动态挂载 LoRA 失败 ({exc.code}): {err_body}") from exc
+
+            self.loaded_loras[adapter_key] = path_str
+            return list(self.loaded_loras.keys())
+
+    def stream_chat(
+        self,
+        model_id: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        top_p: float,
+        repetition_penalty: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        stop_event: threading.Event,
+        on_chunk: Callable[[str], None],
+    ) -> None:
+        if not self.is_loaded():
+            raise RuntimeError("vLLM server is not running")
+
+        served_model = model_id if model_id in self.loaded_loras else (self.active_model_key or self.base_model_id)
+        body: Dict[str, Any] = {
+            "model": served_model,
+            "messages": messages,
+            "stream": True,
+            "temperature": max(0.0, min(float(temperature), 2.0)),
+            "top_p": max(0.1, min(float(top_p), 1.0)),
+            "max_tokens": max(16, min(int(max_tokens), 8192)),
+            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+        }
+        if repetition_penalty and repetition_penalty > 1.0:
+            body["repetition_penalty"] = float(repetition_penalty)
+
+        url = f"http://127.0.0.1:{self.port}/v1/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+
+        in_think = False
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            for raw_line in resp:
+                if stop_event.is_set():
+                    break
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    parsed = json.loads(data_str)
+                except Exception:
+                    continue
+                delta = (parsed.get("choices") or [{}])[0].get("delta") or {}
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                content = delta.get("content") or ""
+                if reasoning:
+                    if not in_think:
+                        in_think = True
+                        on_chunk("<think>\n")
+                    on_chunk(str(reasoning))
+                if content:
+                    if in_think:
+                        in_think = False
+                        on_chunk("\n</think>\n")
+                    cleaned = _clean_chunk(str(content))
+                    if cleaned:
+                        on_chunk(cleaned)
+        if in_think:
+            on_chunk("\n</think>\n")
+
+
+def create_inference_engine(
+    engine_type: str = "transformers",
+    base_model_id: str = "Qwen/Qwen3-14B",
+    max_model_len: int = 24576,
+):
+    clean = str(engine_type or "transformers").strip().lower()
+    if clean == "vllm":
+        return VllmInferenceEngine(base_model_id=base_model_id, max_model_len=max_model_len)
+    return EddaInferenceEngine(base_model_id=base_model_id, max_model_len=max_model_len)

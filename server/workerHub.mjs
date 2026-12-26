@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
-import { db, getSetting, getStorageConfigForWorker } from './db.mjs';
+import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker } from './db.mjs';
 
 const MAX_TELEMETRY_POINTS = 120;
 
@@ -59,14 +59,17 @@ class WorkerHub {
           ws,
           name: String(msg.name || workerId),
           role: ['both', 'train', 'infer'].includes(msg.role) ? msg.role : 'both',
+          engine: String(msg.engine || 'transformers'),
           gpuName: String(msg.gpuName || 'Unknown GPU'),
           vramTotalMb: Number(msg.vramTotalMb || 0),
           computeCap: String(msg.computeCap || ''),
-          baseModel: String(msg.baseModel || 'Qwen/Qwen3-8B'),
+          baseModel: String(msg.baseModel || DEFAULT_BASE_MODEL),
+          activeModelKey: msg.activeModelKey ? String(msg.activeModelKey) : null,
           precision: String(msg.precision || ''),
           status: String(msg.status || 'idle'),
           activeRunId: null,
           activeRunUserId: null,
+          activeRunOwnerName: null,
           loadedLoras: Array.isArray(msg.loadedLoras) ? msg.loadedLoras : [],
           connectedAt: Date.now(),
           lastSeenAt: Date.now(),
@@ -74,7 +77,9 @@ class WorkerHub {
           latestTelemetry: prev?.latestTelemetry || null,
         };
         this.workers.set(workerId, worker);
-        console.log(`[Edda Hub] Worker connected: ${worker.name} (${worker.gpuName}, role=${worker.role})`);
+        console.log(
+          `[Edda Hub] Worker connected: ${worker.name} (${worker.gpuName}, role=${worker.role}, engine=${worker.engine}, model=${worker.baseModel})`
+        );
         this.broadcastWorkersToAll();
         this.dispatchQueue();
         return;
@@ -90,6 +95,10 @@ class WorkerHub {
         if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
         if (msg.precision) worker.precision = String(msg.precision);
         if (msg.baseModel) worker.baseModel = String(msg.baseModel);
+        if (msg.engine) worker.engine = String(msg.engine);
+        if (msg.activeModelKey !== undefined) {
+          worker.activeModelKey = msg.activeModelKey ? String(msg.activeModelKey) : null;
+        }
         const point = {
           ts: Date.now(),
           gpuUtil: Number(msg.gpuUtil ?? 0),
@@ -106,6 +115,8 @@ class WorkerHub {
         this.broadcastToAll('worker_telemetry', {
           workerId,
           status: worker.status,
+          baseModel: worker.baseModel,
+          activeModelKey: worker.activeModelKey,
           loadedLoras: worker.loadedLoras,
           point,
         });
@@ -115,15 +126,44 @@ class WorkerHub {
         return;
       }
 
+      if (type === 'switch_model_done') {
+        if (msg.ok) {
+          if (msg.baseModel) worker.baseModel = String(msg.baseModel);
+          worker.activeModelKey = msg.activeModelKey ? String(msg.activeModelKey) : null;
+          if (msg.precision) worker.precision = String(msg.precision);
+          if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
+          worker.status = 'idle';
+        } else {
+          worker.status = 'idle';
+        }
+        this.broadcastWorkersToAll();
+        this.broadcastToAll('model_switched', {
+          workerId: worker.id,
+          workerName: worker.name,
+          ok: Boolean(msg.ok),
+          baseModel: worker.baseModel,
+          activeModelKey: worker.activeModelKey,
+          loadedLoras: worker.loadedLoras,
+          error: msg.error ? String(msg.error) : null,
+        });
+        return;
+      }
+
       if (type === 'infer_chunk') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (reqState && !reqState.res.writableEnded) {
+        if (!reqState) return;
+        const text = String(msg.content || '');
+        if (reqState.internal) {
+          reqState.chunks.push(text);
+          return;
+        }
+        if (reqState.res && !reqState.res.writableEnded) {
           const payload = {
             id: msg.requestId,
             object: 'chat.completion.chunk',
             created: Math.floor(Date.now() / 1000),
             model: reqState.modelId,
-            choices: [{ index: 0, delta: { content: String(msg.content || '') }, finish_reason: null }],
+            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           };
           reqState.res.write(`data: ${JSON.stringify(payload)}\n\n`);
         }
@@ -132,32 +172,39 @@ class WorkerHub {
 
       if (type === 'infer_done') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (reqState) {
-          this.activeInferences.delete(msg.requestId);
-          if (!reqState.res.writableEnded) {
-            const endPayload = {
-              id: msg.requestId,
-              object: 'chat.completion.chunk',
-              created: Math.floor(Date.now() / 1000),
-              model: reqState.modelId,
-              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-            };
-            reqState.res.write(`data: ${JSON.stringify(endPayload)}\n\n`);
-            reqState.res.write('data: [DONE]\n\n');
-            reqState.res.end();
-          }
+        if (!reqState) return;
+        this.activeInferences.delete(msg.requestId);
+        if (reqState.internal) {
+          reqState.resolve(reqState.chunks.join(''));
+          return;
+        }
+        if (reqState.res && !reqState.res.writableEnded) {
+          const endPayload = {
+            id: msg.requestId,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: reqState.modelId,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          };
+          reqState.res.write(`data: ${JSON.stringify(endPayload)}\n\n`);
+          reqState.res.write('data: [DONE]\n\n');
+          reqState.res.end();
         }
         return;
       }
 
       if (type === 'infer_error') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (reqState) {
-          this.activeInferences.delete(msg.requestId);
-          if (!reqState.res.writableEnded) {
-            reqState.res.write(`data: ${JSON.stringify({ error: String(msg.error || '推理出错') })}\n\n`);
-            reqState.res.end();
-          }
+        if (!reqState) return;
+        this.activeInferences.delete(msg.requestId);
+        const errText = String(msg.error || '推理出错');
+        if (reqState.internal) {
+          reqState.reject(new Error(errText));
+          return;
+        }
+        if (reqState.res && !reqState.res.writableEnded) {
+          reqState.res.write(`data: ${JSON.stringify({ error: errText })}\n\n`);
+          reqState.res.end();
         }
         return;
       }
@@ -168,7 +215,7 @@ class WorkerHub {
         db.prepare(
           "UPDATE training_runs SET status = 'running', total_steps = ?, started_at = ?, worker_id = ?, worker_gpu = ? WHERE id = ?"
         ).run(Number(msg.totalSteps || 0), Date.now(), worker.id, worker.gpuName, run.id);
-        this.sendToUser(run.user_id, 'run_update', {
+        this.broadcastToAll('run_update', {
           runId: run.id,
           status: 'running',
           totalSteps: Number(msg.totalSteps || 0),
@@ -207,7 +254,7 @@ class WorkerHub {
            WHERE id = ?`
         ).run(step, totalSteps, totalSteps, epoch, trainLoss, evalLoss, lr, etaSec, run.id);
 
-        this.sendToUser(run.user_id, 'run_metric', {
+        this.broadcastToAll('run_metric', {
           runId: run.id,
           step,
           totalSteps,
@@ -233,7 +280,7 @@ class WorkerHub {
           line,
           now
         );
-        this.sendToUser(run.user_id, 'run_log', { runId: run.id, line, ts: now });
+        this.broadcastToAll('run_log', { runId: run.id, line, ts: now });
         return;
       }
 
@@ -247,7 +294,7 @@ class WorkerHub {
         db.prepare(
           'INSERT INTO training_samples (run_id, step, prompt, output, created_at) VALUES (?, ?, ?, ?, ?)'
         ).run(run.id, step, prompt, output, now);
-        this.sendToUser(run.user_id, 'run_sample', { runId: run.id, step, prompt, output, ts: now });
+        this.broadcastToAll('run_sample', { runId: run.id, step, prompt, output, ts: now });
         return;
       }
 
@@ -267,10 +314,12 @@ class WorkerHub {
           const adapterId = `lora_${crypto.randomBytes(6).toString('hex')}`;
           const finalLoss = msg.finalLoss != null ? Number(msg.finalLoss) : run.latest_loss;
           const sizeMb = msg.sizeMb != null ? Number(msg.sizeMb) : null;
+          const artifactType = String(msg.artifactType || (run.train_method === 'full_ft' ? 'full' : 'lora'));
+          const trainMethod = String(msg.trainMethod || run.train_method || 'sft_lora');
           db.prepare(
             `INSERT INTO lora_adapters
-             (id, user_id, run_id, name, adapter_key, base_model, storage_type, storage_uri, is_shared, notes, final_loss, size_mb, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+             (id, user_id, run_id, name, adapter_key, base_model, artifact_type, train_method, storage_type, storage_uri, is_shared, notes, final_loss, size_mb, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`
           ).run(
             adapterId,
             run.user_id,
@@ -278,6 +327,8 @@ class WorkerHub {
             run.name,
             String(msg.adapterKey),
             run.base_model,
+            artifactType,
+            trainMethod,
             String(msg.storageType || 'local'),
             String(msg.storageUri),
             `Trained on ${run.dataset_name}`,
@@ -290,10 +341,11 @@ class WorkerHub {
 
         worker.activeRunId = null;
         worker.activeRunUserId = null;
+        worker.activeRunOwnerName = null;
         worker.status = 'idle';
         if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
 
-        this.sendToUser(run.user_id, 'run_update', {
+        this.broadcastToAll('run_update', {
           runId: run.id,
           status: finalStatus,
           finishedAt: now,
@@ -330,9 +382,10 @@ class WorkerHub {
 
         worker.activeRunId = null;
         worker.activeRunUserId = null;
+        worker.activeRunOwnerName = null;
         worker.status = 'idle';
 
-        this.sendToUser(run.user_id, 'run_update', {
+        this.broadcastToAll('run_update', {
           runId: run.id,
           status: 'failed',
           errorMsg: errText,
@@ -354,18 +407,19 @@ class WorkerHub {
             db.prepare(
               "UPDATE training_runs SET status = 'failed', error_msg = 'GPU worker disconnected mid-run', finished_at = ? WHERE id = ?"
             ).run(Date.now(), run.id);
-            this.sendToUser(run.user_id, 'run_update', {
+            this.broadcastToAll('run_update', {
               runId: run.id,
               status: 'failed',
               errorMsg: 'GPU worker disconnected mid-run',
             });
           }
         }
-        // Fail any active inference streams bound to this worker
         for (const [reqId, st] of this.activeInferences.entries()) {
           if (st.workerId === workerId) {
             this.activeInferences.delete(reqId);
-            if (!st.res.writableEnded) {
+            if (st.internal) {
+              st.reject(new Error('GPU 节点已断开连接'));
+            } else if (st.res && !st.res.writableEnded) {
               st.res.write(`data: ${JSON.stringify({ error: 'GPU 节点已断开连接' })}\n\n`);
               st.res.end();
             }
@@ -414,15 +468,18 @@ class WorkerHub {
       id: w.id,
       name: w.name,
       role: w.role,
+      engine: w.engine,
       gpuName: w.gpuName,
       vramTotalMb: w.vramTotalMb,
       computeCap: w.computeCap,
       baseModel: w.baseModel,
+      activeModelKey: w.activeModelKey,
       precision: w.precision,
       status: w.status,
       loadedLoras: w.loadedLoras,
       busyByOther: Boolean(w.activeRunId && w.activeRunUserId && w.activeRunUserId !== viewerUserId),
-      activeRunId: w.activeRunUserId === viewerUserId ? w.activeRunId : null,
+      activeRunId: w.activeRunId,
+      activeRunOwnerName: w.activeRunOwnerName,
       connectedAt: w.connectedAt,
       lastSeenAt: w.lastSeenAt,
       latestTelemetry: w.latestTelemetry,
@@ -439,22 +496,40 @@ class WorkerHub {
     }
   }
 
-  pickInferenceWorker() {
-    const candidates = [...this.workers.values()].filter(
-      (w) =>
-        (w.role === 'infer' || w.role === 'both') &&
-        w.status !== 'training' &&
-        w.status !== 'loading_model' &&
-        w.ws.readyState === 1
+  listOnlineInferenceWorkers() {
+    return [...this.workers.values()].filter(
+      (w) => (w.role === 'infer' || w.role === 'both') && w.ws.readyState === 1
     );
-    // Prefer dedicated inference workers first, then idle 'both' workers
-    candidates.sort((a, b) => {
+  }
+
+  pickInferenceWorker({ targetBaseModel = null, targetFullKey = null, requireExactMatch = false } = {}) {
+    const candidates = this.listOnlineInferenceWorkers().filter(
+      (w) => w.status !== 'training' && w.status !== 'loading_model' && w.status !== 'switching_model'
+    );
+    if (candidates.length === 0) return null;
+
+    const matches = (w) => {
+      if (targetFullKey) {
+        return w.activeModelKey === targetFullKey;
+      }
+      if (targetBaseModel) {
+        return w.baseModel === targetBaseModel && !w.activeModelKey;
+      }
+      return true;
+    };
+
+    const exact = candidates.filter(matches);
+    const pool = exact.length > 0 ? exact : requireExactMatch ? [] : candidates;
+    if (pool.length === 0) return null;
+
+    pool.sort((a, b) => {
       if (a.role === 'infer' && b.role !== 'infer') return -1;
       if (b.role === 'infer' && a.role !== 'infer') return 1;
       if (a.status === 'idle' && b.status !== 'idle') return -1;
+      if (b.status === 'idle' && a.status !== 'idle') return 1;
       return 0;
     });
-    return candidates[0] || null;
+    return pool[0] || null;
   }
 
   pickTrainingWorker() {
@@ -464,9 +539,9 @@ class WorkerHub {
         !w.activeRunId &&
         w.status !== 'training' &&
         w.status !== 'loading_model' &&
+        w.status !== 'switching_model' &&
         w.ws.readyState === 1
     );
-    // Prefer dedicated train workers first
     candidates.sort((a, b) => {
       if (a.role === 'train' && b.role !== 'train') return -1;
       if (b.role === 'train' && a.role !== 'train') return 1;
@@ -492,8 +567,11 @@ class WorkerHub {
       return;
     }
 
+    const owner = db.prepare('SELECT display_name FROM users WHERE id = ?').get(nextRun.user_id);
+
     worker.activeRunId = nextRun.id;
     worker.activeRunUserId = nextRun.user_id;
+    worker.activeRunOwnerName = owner?.display_name || null;
     worker.status = 'training';
 
     db.prepare("UPDATE training_runs SET status = 'running', worker_id = ?, worker_gpu = ?, started_at = ? WHERE id = ?").run(
@@ -505,6 +583,7 @@ class WorkerHub {
 
     const storageConfig = getStorageConfigForWorker();
     const adapterKey = `edda_${nextRun.id.replace(/^run_/, '')}`;
+    const parsedConfig = JSON.parse(nextRun.config_json || '{}');
 
     worker.ws.send(
       JSON.stringify({
@@ -513,13 +592,14 @@ class WorkerHub {
         datasetId: dataset.id,
         datasetFormat: dataset.format,
         baseModel: nextRun.base_model,
+        trainMethod: nextRun.train_method || parsedConfig.trainMethod || 'sft_lora',
         adapterKey,
-        config: JSON.parse(nextRun.config_json),
+        config: parsedConfig,
         storageConfig,
       })
     );
 
-    this.sendToUser(nextRun.user_id, 'run_update', {
+    this.broadcastToAll('run_update', {
       runId: nextRun.id,
       status: 'running',
       workerGpu: worker.gpuName,
@@ -538,9 +618,23 @@ class WorkerHub {
   }
 
   mountLoraOnInferenceWorker(adapter) {
-    const worker = this.pickInferenceWorker();
+    if ((adapter.artifact_type || 'lora') === 'full') {
+      return this.requestSwitchModel({
+        targetBaseModel: adapter.base_model,
+        fullAdapter: adapter,
+      });
+    }
+    const worker = this.pickInferenceWorker({
+      targetBaseModel: adapter.base_model,
+      requireExactMatch: true,
+    });
     if (!worker) {
-      return { ok: false, error: '当前没有空闲的推理 GPU 节点（可能正在训练或未连接）' };
+      return {
+        ok: false,
+        status: 409,
+        code: 'MODEL_SWITCH_REQUIRED',
+        error: `当前在线推理节点未加载 ${adapter.base_model}，请先切换推理底座后再挂载该 LoRA`,
+      };
     }
     worker.ws.send(
       JSON.stringify({
@@ -554,16 +648,187 @@ class WorkerHub {
     return { ok: true, workerName: worker.name, gpuName: worker.gpuName };
   }
 
-  startInference({ req, res, modelId, adapterInfo, messages, temperature, topP, repetitionPenalty, maxTokens, enableThinking }) {
+  requestSwitchModel({ workerId = null, targetBaseModel, fullAdapter = null, preMountLora = null }) {
+    const allInfer = this.listOnlineInferenceWorkers();
+    if (allInfer.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        error: '当前没有在线的推理 GPU 节点，请先在「节点与权限」接入算力节点',
+      };
+    }
+
+    let candidate = workerId ? allInfer.find((w) => w.id === workerId) : null;
+    if (workerId && !candidate) {
+      return { ok: false, status: 404, error: '指定的推理节点不在线' };
+    }
+
+    if (!candidate) {
+      const idlePool = allInfer.filter((w) => w.status === 'idle');
+      if (idlePool.length === 0) {
+        return {
+          ok: false,
+          status: 409,
+          error: '所有在线推理节点当前都在生成或训练中，为避免打断协作者，请稍候待空闲后再切换底座',
+        };
+      }
+      idlePool.sort((a, b) => {
+        if (a.role === 'infer' && b.role !== 'infer') return -1;
+        if (b.role === 'infer' && a.role !== 'infer') return 1;
+        return 0;
+      });
+      candidate = idlePool[0];
+    } else if (candidate.status !== 'idle') {
+      return {
+        ok: false,
+        status: 409,
+        error: `推理节点 ${candidate.name} 当前处于 ${candidate.status} 状态，暂不打断切换`,
+      };
+    }
+
+    const requestId = `sw_${crypto.randomBytes(6).toString('hex')}`;
+    candidate.status = 'loading_model';
+    const storageConfig = getStorageConfigForWorker();
+
+    candidate.ws.send(
+      JSON.stringify({
+        type: 'switch_model',
+        requestId,
+        baseModel: targetBaseModel,
+        fullModelInfo: fullAdapter
+          ? {
+              adapterKey: fullAdapter.adapter_key,
+              baseModel: fullAdapter.base_model,
+              storageType: fullAdapter.storage_type,
+              storageUri: fullAdapter.storage_uri,
+              storageConfig,
+            }
+          : null,
+        preMountLora: preMountLora
+          ? {
+              adapterKey: preMountLora.adapter_key,
+              storageType: preMountLora.storage_type,
+              storageUri: preMountLora.storage_uri,
+              storageConfig,
+            }
+          : null,
+      })
+    );
+
+    this.broadcastWorkersToAll();
+    return {
+      ok: true,
+      status: 202,
+      switching: true,
+      workerId: candidate.id,
+      workerName: candidate.name,
+      gpuName: candidate.gpuName,
+      targetBaseModel,
+      targetFullKey: fullAdapter?.adapter_key || null,
+    };
+  }
+
+  runCompletionOnce({ messages, temperature = 0.3, topP = 0.9, maxTokens = 900, enableThinking = false }) {
     const worker = this.pickInferenceWorker();
     if (!worker) {
+      return Promise.reject(new Error('当前没有空闲的推理 GPU 节点'));
+    }
+    const requestId = `int_${crypto.randomBytes(8).toString('hex')}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.activeInferences.has(requestId)) {
+          this.activeInferences.delete(requestId);
+          if (worker.ws.readyState === 1) {
+            worker.ws.send(JSON.stringify({ type: 'infer_abort', requestId }));
+          }
+          reject(new Error('在线推理节点响应超时'));
+        }
+      }, 180_000);
+
+      this.activeInferences.set(requestId, {
+        internal: true,
+        workerId: worker.id,
+        chunks: [],
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      worker.ws.send(
+        JSON.stringify({
+          type: 'infer_start',
+          requestId,
+          model: worker.activeModelKey || worker.baseModel,
+          adapterInfo: null,
+          messages,
+          temperature,
+          topP,
+          repetitionPenalty: 1.02,
+          maxTokens,
+          enableThinking,
+        })
+      );
+    });
+  }
+
+  startInference({
+    req,
+    res,
+    modelId,
+    adapterInfo,
+    messages,
+    temperature,
+    topP,
+    repetitionPenalty,
+    maxTokens,
+    enableThinking,
+  }) {
+    const isFull = Boolean(adapterInfo && (adapterInfo.artifact_type || 'lora') === 'full');
+    const targetBaseModel = adapterInfo ? adapterInfo.base_model : modelId;
+    const targetFullKey = isFull ? adapterInfo.adapter_key : null;
+
+    const worker = this.pickInferenceWorker({
+      targetBaseModel,
+      targetFullKey,
+      requireExactMatch: true,
+    });
+
+    if (!worker) {
+      const anyInfer = this.listOnlineInferenceWorkers();
       const trainingAny = [...this.workers.values()].some((w) => w.status === 'training');
+      if (anyInfer.length > 0) {
+        const loadingAny = anyInfer.some((w) => w.status === 'loading_model' || w.status === 'switching_model');
+        if (loadingAny) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: '推理节点正在加载模型权重，请稍候片刻重试。' }));
+          return;
+        }
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            code: 'MODEL_SWITCH_REQUIRED',
+            targetModel: modelId,
+            targetBaseModel,
+            artifactType: adapterInfo ? (isFull ? 'full' : 'lora') : 'base',
+            error: isFull
+              ? `当前在线推理卡尚未加载全参模型「${adapterInfo.name}」，请先在模型菜单确认切换加载。`
+              : `当前在线推理卡加载的是 ${anyInfer[0].activeModelKey || anyInfer[0].baseModel}，与目标底座 ${targetBaseModel} 不一致，请先确认热换底座。`,
+          })
+        );
+        return;
+      }
+
       res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
           error: trainingAny
-            ? '当前唯一 GPU 节点正在执行 LoRA 训练，训练结束后将自动恢复推理（或接入第二张 GPU 分离训推）。'
-            : '当前没有在线的 GPU Worker，请在「节点与权限」查看接入命令并启动 Colab GPU 节点。',
+            ? '当前唯一 GPU 节点正在执行训练任务，训练结束后将自动恢复推理（或接入第二张 GPU 分离训推）。'
+            : '当前没有在线的 GPU Worker，请在「节点与权限」查看接入命令并启动 GPU 节点。',
         })
       );
       return;
@@ -596,15 +861,16 @@ class WorkerHub {
       JSON.stringify({
         type: 'infer_start',
         requestId,
-        model: modelId,
-        adapterInfo: adapterInfo
-          ? {
-              adapterKey: adapterInfo.adapter_key,
-              storageType: adapterInfo.storage_type,
-              storageUri: adapterInfo.storage_uri,
-              storageConfig: getStorageConfigForWorker(),
-            }
-          : null,
+        model: isFull ? worker.baseModel : modelId,
+        adapterInfo:
+          adapterInfo && !isFull
+            ? {
+                adapterKey: adapterInfo.adapter_key,
+                storageType: adapterInfo.storage_type,
+                storageUri: adapterInfo.storage_uri,
+                storageConfig: getStorageConfigForWorker(),
+              }
+            : null,
         messages,
         temperature,
         topP,

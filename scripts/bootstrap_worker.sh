@@ -16,7 +16,7 @@ SERVER_WS_URL="${2:?Missing SERVER_WS_URL (e.g. wss://edda.yourdomain.com/ws/wor
 WORKER_TOKEN="${3:?Missing WORKER_TOKEN from Edda Nodes & Access}"
 ROLE="${4:-both}"
 NODE_NAME="${5:-colab-${SESSION_NAME}}"
-BASE_MODEL="${6:-Qwen/Qwen3-8B}"
+BASE_MODEL="${6:-Qwen/Qwen3-14B}"
 COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
 
 if ! "${COLAB_BIN}" status -s "${SESSION_NAME}" >/dev/null 2>&1; then

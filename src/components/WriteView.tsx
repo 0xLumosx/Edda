@@ -11,25 +11,32 @@ import {
   ClockCounterClockwise,
   Copy,
   DownloadSimple,
-  GlobeHemisphereWest,
-  LockSimple,
   Plus,
   SidebarSimple,
   SlidersHorizontal,
   Sparkle,
   Stop,
   Trash,
+  Users,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { SAMPLE_PROMPTS, STYLE_PRESETS, TARGET_WORD_OPTIONS } from '../data/presets';
+import {
+  DEFAULT_BASE_MODEL,
+  SAMPLE_PROMPTS,
+  STYLE_PRESETS,
+  TARGET_WORD_OPTIONS,
+} from '../data/presets';
 import { api } from '../lib/api';
 import { streamNovelCompletion } from '../lib/stream';
 import type {
   Chapter,
+  CharacterCard,
   DraftSnapshot,
+  LoraAdapter,
   ModelsResponse,
   NovelWorkspace,
+  RetrievedSnippet,
   SamplePrompt,
   WritingParams,
 } from '../types';
@@ -42,6 +49,13 @@ interface WriteViewProps {
   showToast: (msg: string) => void;
 }
 
+const METHOD_BADGE: Record<string, string> = {
+  sft_lora: 'SFT LoRA',
+  cpt_lora: 'CPT LoRA',
+  dpo_lora: 'DPO LoRA',
+  full_ft: '全参 Full-FT',
+};
+
 function countProseChars(text: string): number {
   return text.replace(/\s+/g, '').length;
 }
@@ -49,6 +63,16 @@ function countProseChars(text: string): number {
 function formatTime(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function stripJsonFence(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) return fenced[1].trim();
+  const a = trimmed.indexOf('{');
+  const b = trimmed.lastIndexOf('}');
+  if (a !== -1 && b > a) return trimmed.slice(a, b + 1);
+  return trimmed;
 }
 
 export const WriteView: React.FC<WriteViewProps> = ({
@@ -66,27 +90,31 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [params, setParams] = useState<WritingParams>({
     styleId: 'minimal-cold',
     customStyle: '',
-    targetWords: 1000,
+    targetWords: 2000,
     enableThinking: true,
     temperature: 0.8,
     topP: 0.9,
     repetitionPenalty: 1.05,
     includePrevEnding: true,
+    enableMemoryRetrieval: true,
   });
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
   const [liveTokens, setLiveTokens] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastRetrieved, setLastRetrieved] = useState<RetrievedSnippet[]>([]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [bibleExpanded, setBibleExpanded] = useState(false);
+  const [memoryTab, setMemoryTab] = useState<'theme' | 'chars' | 'ledger'>('theme');
   const [thinkingOpen, setThinkingOpen] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [customBaseInput, setCustomBaseInput] = useState('');
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [lengthMenuOpen, setLengthMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -167,11 +195,22 @@ export const WriteView: React.FC<WriteViewProps> = ({
     [chapters, activeChapterIndex]
   );
 
+  const earlierChaptersWithLedger = useMemo(
+    () =>
+      chapters.filter(
+        (c) =>
+          activeChapter &&
+          c.number < activeChapter.number &&
+          (c.summary?.trim() || c.foreshadowing?.trim())
+      ),
+    [chapters, activeChapter]
+  );
+
   const scheduleNovelSave = useCallback((nextNovel: NovelWorkspace) => {
     if (novelSaveTimer.current) window.clearTimeout(novelSaveTimer.current);
     novelSaveTimer.current = window.setTimeout(() => {
       api.updateNovel(nextNovel.id, nextNovel).catch(() => {});
-    }, 500);
+    }, 450);
   }, []);
 
   const scheduleChapterSave = useCallback((chapter: Chapter, immediate = false) => {
@@ -180,7 +219,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       api.updateChapter(chapter.id, chapter).catch(() => {});
     };
     if (immediate) run();
-    else chapterSaveTimer.current = window.setTimeout(run, 500);
+    else chapterSaveTimer.current = window.setTimeout(run, 450);
   }, []);
 
   const updateNovelField = (patch: Partial<NovelWorkspace>) => {
@@ -206,44 +245,120 @@ export const WriteView: React.FC<WriteViewProps> = ({
     [activeChapter, scheduleChapterSave]
   );
 
-  const baseModelId = modelsData?.baseModel || 'Qwen/Qwen3-8B';
-  const myLoras = useMemo(
-    () => (modelsData?.adapters || []).filter((a) => a.isOwner),
-    [modelsData]
-  );
-  const sharedLoras = useMemo(
-    () => (modelsData?.adapters || []).filter((a) => !a.isOwner && a.isShared),
-    [modelsData]
+  const activeBaseModel = modelsData?.baseModel || modelsData?.defaultBaseModel || DEFAULT_BASE_MODEL;
+  const allTrainedModels = useMemo(() => modelsData?.adapters || [], [modelsData]);
+
+  const selectedAdapter = useMemo(
+    () => allTrainedModels.find((a) => a.adapterKey === selectedModelId) || null,
+    [allTrainedModels, selectedModelId]
   );
 
   const currentModelDisplay = useMemo(() => {
-    if (selectedModelId === baseModelId || selectedModelId === 'Qwen/Qwen3-8B') {
+    if (selectedAdapter) {
       return {
-        id: baseModelId,
-        label: 'Edda Base',
-        badge: 'Base',
-        kind: 'base' as const,
-        mounted: Boolean(modelsData?.connected),
+        id: selectedAdapter.adapterKey,
+        label: selectedAdapter.name,
+        badge: `${selectedAdapter.ownerName} · ${METHOD_BADGE[selectedAdapter.trainMethod] || selectedAdapter.trainMethod}`,
+        kind: selectedAdapter.artifactType === 'full' ? ('full' as const) : ('lora' as const),
+        compatibleOnline: selectedAdapter.compatibleOnline,
+        baseModel: selectedAdapter.baseModel,
       };
     }
-    const found = (modelsData?.adapters || []).find((a) => a.adapterKey === selectedModelId);
-    if (found) {
-      return {
-        id: found.adapterKey,
-        label: found.name,
-        badge: found.isOwner ? '我的 LoRA' : `共享 · ${found.ownerName}`,
-        kind: 'lora' as const,
-        mounted: found.mounted,
-      };
-    }
+    const baseId = selectedModelId || activeBaseModel;
+    const onlineMatch = Boolean(
+      modelsData?.inferenceWorkers?.some((w) => !w.activeModelKey && w.baseModel === baseId && w.status !== 'training')
+    );
     return {
-      id: baseModelId,
-      label: 'Edda Base',
+      id: baseId,
+      label: baseId.split('/').pop() || baseId,
       badge: 'Base',
       kind: 'base' as const,
-      mounted: Boolean(modelsData?.connected),
+      compatibleOnline: onlineMatch,
+      baseModel: baseId,
     };
-  }, [selectedModelId, baseModelId, modelsData]);
+  }, [selectedAdapter, selectedModelId, activeBaseModel, modelsData]);
+
+  const requestModelHotSwitch = async (payload: { baseModel?: string; adapterKey?: string; label: string }) => {
+    if (switchingModel) return;
+    if (
+      !window.confirm(
+        `当前在线推理卡未加载「${payload.label}」。是否让空闲推理卡自动卸载当前模型并切换加载？（约需 20–60 秒，正在生成时不会被打断）`
+      )
+    ) {
+      return;
+    }
+    setSwitchingModel(true);
+    try {
+      const res = await api.switchWorkerModel({
+        baseModel: payload.baseModel,
+        adapterKey: payload.adapterKey,
+      });
+      showToast(`已通知节点 ${res.workerName} 开始切换至 ${payload.label}，加载完成后会自动提示`);
+      onRefreshModels();
+    } catch (err: any) {
+      showToast(err?.message || '触发模型切换失败');
+    } finally {
+      setSwitchingModel(false);
+    }
+  };
+
+  const handlePickTrainedModel = (ad: LoraAdapter) => {
+    onSelectModelId(ad.adapterKey);
+    setModelMenuOpen(false);
+    // Default thinking off for fine-tuned prose models to preserve style fidelity
+    if (params.enableThinking) {
+      setParams((p) => ({ ...p, enableThinking: false }));
+      showToast(`已选「${ad.name}」，已默认关闭思考模式以保持微调文风（可手动重开）`);
+    }
+    if (!ad.compatibleOnline && modelsData?.anyWorkerConnected) {
+      requestModelHotSwitch({
+        adapterKey: ad.adapterKey,
+        label: `${ad.name} (${ad.artifactType === 'full' ? '全参' : ad.baseModel})`,
+      });
+    }
+  };
+
+  const handlePickBaseModel = (baseId: string) => {
+    const clean = baseId.trim();
+    if (!clean) return;
+    onSelectModelId(clean);
+    setModelMenuOpen(false);
+    setCustomBaseInput('');
+    const alreadyLoaded = Boolean(
+      modelsData?.inferenceWorkers?.some((w) => !w.activeModelKey && w.baseModel === clean)
+    );
+    if (!alreadyLoaded && modelsData?.anyWorkerConnected) {
+      requestModelHotSwitch({ baseModel: clean, label: clean });
+    }
+  };
+
+  // Character card CRUD helpers
+  const handleAddCharacterCard = () => {
+    if (!novel) return;
+    const nextCard: CharacterCard = {
+      id: `char_${Date.now().toString(36)}`,
+      name: '',
+      coreTraits: '',
+      speechStyle: '',
+      currentState: '',
+      relationships: '',
+    };
+    updateNovelField({ characterCards: [...(novel.characterCards || []), nextCard] });
+  };
+
+  const handleUpdateCharacterCard = (id: string, patch: Partial<CharacterCard>) => {
+    if (!novel) return;
+    updateNovelField({
+      characterCards: (novel.characterCards || []).map((c) => (c.id === id ? { ...c, ...patch } : c)),
+    });
+  };
+
+  const handleDeleteCharacterCard = (id: string) => {
+    if (!novel) return;
+    updateNovelField({
+      characterCards: (novel.characterCards || []).filter((c) => c.id !== id),
+    });
+  };
 
   const handleAddChapter = async () => {
     if (!novel) return;
@@ -251,6 +366,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       const res = await api.createChapter(novel.id, {
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
+        targetWords: params.targetWords,
       });
       setChapters((prev) => [...prev, res.chapter]);
       setActiveChapterId(res.chapter.id);
@@ -289,8 +405,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
     if (!novel || !activeChapter) return;
     updateNovelField({
       title: novel.title === '未命名长篇' ? sample.chapterTitle : novel.title,
+      theme: sample.theme,
       worldSetting: sample.worldSetting,
       characters: sample.characters,
+      characterCards: sample.characterCards,
       recap: sample.recap,
     });
     setParams((prev) => ({ ...prev, styleId: sample.styleId }));
@@ -302,12 +420,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
       true
     );
     promptRef.current?.focus();
-    showToast(`已载入「${sample.chapterTitle}」设定与细纲`);
+    showToast(`已载入「${sample.chapterTitle}」四层设定与细纲`);
   };
 
   const buildMessages = (
     userPrompt: string,
-    mode: 'write' | 'continue'
+    mode: 'write' | 'continue',
+    snippets: RetrievedSnippet[]
   ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> => {
     const preset = STYLE_PRESETS.find((s) => s.id === params.styleId);
     const styleGuide =
@@ -317,11 +436,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
           : ''
         : preset?.instruction || '';
 
+    // Cap single-pass generation target for long 6000-8000 char chapters into disciplined scenes
+    const sceneTarget =
+      params.targetWords >= 4000
+        ? Math.min(2500, Math.max(1800, params.targetWords - countProseChars(activeChapter?.content || '')))
+        : params.targetWords;
+
     const systemParts = [
-      '你是 Edda，一位注重叙事节奏与文学细节的中文长篇小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现。',
+      '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleGuide,
-      `字数目标：本次输出约 ${params.targetWords} 中文字符，保持场景完整与自然收束。`,
+      params.targetWords >= 4000
+        ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
+        : `字数目标：本次输出约 ${sceneTarget} 中文字符，保持场景完整与自然收束。`,
     ].filter(Boolean);
 
     if (novel?.injectIntoPrompt) {
@@ -329,11 +456,53 @@ export const WriteView: React.FC<WriteViewProps> = ({
       if (novel.title.trim() && novel.title !== '未命名长篇') {
         loreBlocks.push(`【作品名】${novel.title.trim()}`);
       }
-      if (novel.worldSetting.trim()) loreBlocks.push(`【世界观与基调】\n${novel.worldSetting.trim()}`);
-      if (novel.characters.trim()) loreBlocks.push(`【核心人物设定】\n${novel.characters.trim()}`);
-      if (novel.recap.trim()) loreBlocks.push(`【前情提要】\n${novel.recap.trim()}`);
+      // Layer 1: Immutable Theme Anchor
+      if (novel.theme?.trim()) {
+        loreBlocks.push(`【全书主旨与不可违背底线】\n${novel.theme.trim()}`);
+      }
+      if (novel.worldSetting.trim()) {
+        loreBlocks.push(`【世界观与时代基调】\n${novel.worldSetting.trim()}`);
+      }
+      // Layer 2: Structured Character State Cards
+      const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
+      if (validCards.length > 0) {
+        const cardLines = validCards.map((c) => {
+          const segs = [
+            `${c.name.trim()}`,
+            c.coreTraits.trim() ? `性格底线：${c.coreTraits.trim()}` : '',
+            c.speechStyle.trim() ? `说话习惯：${c.speechStyle.trim()}` : '',
+            c.currentState.trim() ? `当前状态：${c.currentState.trim()}` : '',
+            c.relationships.trim() ? `人物关系：${c.relationships.trim()}` : '',
+          ].filter(Boolean);
+          return `- ${segs.join('｜')}`;
+        });
+        loreBlocks.push(`【角色状态卡】\n${cardLines.join('\n')}`);
+      } else if (novel.characters.trim()) {
+        loreBlocks.push(`【核心人物设定】\n${novel.characters.trim()}`);
+      }
+
+      // Layer 3: Per-chapter Chronological Event Ledger & Foreshadowing
+      if (earlierChaptersWithLedger.length > 0) {
+        const ledgerLines = earlierChaptersWithLedger.map((c) => {
+          const sum = c.summary?.trim() ? c.summary.trim() : '';
+          const fore = c.foreshadowing?.trim() ? `（伏笔：${c.foreshadowing.trim()}）` : '';
+          return `[第${c.number}章 ${c.title}] ${sum}${fore}`;
+        });
+        loreBlocks.push(`【前序事件账本与伏笔】\n${ledgerLines.join('\n')}`);
+      } else if (novel.recap.trim()) {
+        loreBlocks.push(`【前情提要】\n${novel.recap.trim()}`);
+      }
+
+      // Layer 4: Cross-chapter retrieved historical prose snippets
+      if (snippets.length > 0) {
+        const snipLines = snippets.map(
+          (s) => `[摘自第${s.chapterNumber}章·${s.chapterTitle}]\n${s.text}`
+        );
+        loreBlocks.push(`【跨章历史原文召回（核对细节与口癖）】\n${snipLines.join('\n\n')}`);
+      }
+
       if (loreBlocks.length > 0) {
-        systemParts.push(`\n请遵循以下长篇连续设定：\n${loreBlocks.join('\n\n')}`);
+        systemParts.push(`\n请严格遵循以下四层长篇记忆锚点：\n${loreBlocks.join('\n\n')}`);
       }
     }
 
@@ -342,21 +511,23 @@ export const WriteView: React.FC<WriteViewProps> = ({
     ];
 
     if (mode === 'continue' && activeChapter?.content.trim()) {
-      const tail = activeChapter.content.trim().slice(-1800);
+      const tail = activeChapter.content.trim().slice(-2500);
       messages.push({
         role: 'user',
-        content: `当前章节「${activeChapter.title}」已写正文末尾：\n\n${tail}\n\n请无缝顺接继续往下写${
-          userPrompt.trim() ? `，后续剧情要求：${userPrompt.trim()}` : '，自然推进冲突与细节。'
+        content: `当前章节「${activeChapter.title}」已写正文末尾（已累计 ${countProseChars(
+          activeChapter.content
+        )} 字）：\n\n${tail}\n\n请无缝顺接写下一场戏${
+          userPrompt.trim() ? `，本场剧情细纲与指令：${userPrompt.trim()}` : '，自然推进冲突与人物细节。'
         }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
       });
     } else if (activeChapter) {
       const prevTail =
         params.includePrevEnding && prevChapter?.content.trim()
-          ? `\n\n【上一章末尾衔接片段】\n${prevChapter.content.trim().slice(-700)}`
+          ? `\n\n【上一章末尾衔接片段】\n${prevChapter.content.trim().slice(-2000)}`
           : '';
       messages.push({
         role: 'user',
-        content: `章节标题：${activeChapter.title}${prevTail}\n\n【本章剧情细纲与指令】\n${userPrompt.trim()}`,
+        content: `章节标题：${activeChapter.title}${prevTail}\n\n【本场剧情细纲与指令】\n${userPrompt.trim()}`,
       });
     }
 
@@ -364,11 +535,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
   };
 
   const handleGenerate = async (mode: 'write' | 'continue' = 'write') => {
-    if (isStreaming || !activeChapter) return;
+    if (isStreaming || !activeChapter || !novel) return;
 
     const promptText = activeChapter.prompt.trim();
     if (mode === 'write' && !promptText) {
-      setErrorMsg('请先输入本章剧情细纲或写作指令，或点击上方示例开篇试写。');
+      setErrorMsg('请先输入本章剧情细纲或场次指令，或点击上方示例开篇试写。');
       promptRef.current?.focus();
       return;
     }
@@ -376,6 +547,25 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setErrorMsg(null);
     setIsStreaming(true);
     setLiveTokens(0);
+
+    // Fetch lightweight cross-chapter historical prose snippets before streaming
+    let retrieved: RetrievedSnippet[] = [];
+    if (novel.injectIntoPrompt && params.enableMemoryRetrieval && activeChapter.number > 1) {
+      try {
+        const ret = await api.retrieveContext(novel.id, {
+          currentChapterNumber: activeChapter.number,
+          prompt: `${promptText}\n${activeChapter.content.slice(-400)}`,
+          characterCards: novel.characterCards,
+          maxSnippets: 4,
+        });
+        retrieved = ret.snippets || [];
+        setLastRetrieved(retrieved);
+      } catch {
+        setLastRetrieved([]);
+      }
+    } else {
+      setLastRetrieved([]);
+    }
 
     const baseContent =
       mode === 'continue' && activeChapter.content.trim()
@@ -426,15 +616,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const effectiveSceneWords = params.targetWords >= 4000 ? 2500 : params.targetWords;
     const estimatedMaxTokens = Math.min(
-      6144,
-      Math.round(params.targetWords * 1.45) + (params.enableThinking ? 1400 : 300)
+      8192,
+      Math.round(effectiveSceneWords * 1.45) + (params.enableThinking ? 1400 : 400)
     );
 
     try {
       const result = await streamNovelCompletion({
         model: currentModelDisplay.id,
-        messages: buildMessages(promptText, mode),
+        messages: buildMessages(promptText, mode, retrieved),
         temperature: params.temperature,
         topP: params.topP,
         repetitionPenalty: params.repetitionPenalty,
@@ -486,6 +677,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
         showToast('已停止生成，已输出内容已保存');
         const current = chapters.find((c) => c.id === chapterId);
         if (current) scheduleChapterSave(current, true);
+      } else if (err?.code === 'MODEL_SWITCH_REQUIRED') {
+        setErrorMsg(err.message);
+        requestModelHotSwitch({
+          adapterKey: selectedAdapter?.adapterKey,
+          baseModel: selectedAdapter ? undefined : currentModelDisplay.baseModel,
+          label: currentModelDisplay.label,
+        });
       } else {
         setErrorMsg(err?.message || '生成失败，请检查 GPU 节点是否在线。');
       }
@@ -495,42 +693,88 @@ export const WriteView: React.FC<WriteViewProps> = ({
     }
   };
 
-  const handleSummarizeToRecap = async () => {
+  // Extract chapter summary + foreshadowing + character state updates in one pass
+  const handleExtractChapterMemory = async () => {
     if (!activeChapter?.content.trim() || !novel || isStreaming || isSummarizing) return;
     setIsSummarizing(true);
     const controller = new AbortController();
+    const existingCardNames = (novel.characterCards || []).map((c) => c.name).filter(Boolean);
+
     try {
       const res = await streamNovelCompletion({
-        model: baseModelId,
+        model: activeBaseModel,
         messages: [
           {
             role: 'system',
             content:
-              '你是小说编辑。请将以下章节浓缩为 120～180 字的紧凑「前情提要」，保留关键剧情推进与悬念，直接输出提要文本。',
+              '你是长篇小说记忆整理编辑。请阅读本章正文，严格输出一个合法 JSON 对象（不要额外说明文字），格式如下：\n' +
+              '{\n' +
+              '  "summary": "200-320字紧凑事件账本，按时间顺序保留关键行动、信息披露与关系变化",\n' +
+              '  "foreshadowing": "本章埋设或回收的伏笔/悬念清单（50-120字，无则留空字符串）",\n' +
+              '  "characterUpdates": [{"name": "角色名", "currentState": "本章结束时的处境与情绪", "relationships": "最新人物关系变动（无变动留空）"}]\n' +
+              '}',
           },
           {
             role: 'user',
-            content: `章节：${activeChapter.title}\n\n${activeChapter.content.slice(0, 5000)}`,
+            content:
+              (existingCardNames.length > 0 ? `【已有角色卡名录】${existingCardNames.join('、')}\n` : '') +
+              `【章节】第${activeChapter.number}章 ${activeChapter.title}\n\n${activeChapter.content.slice(0, 9000)}`,
           },
         ],
-        temperature: 0.3,
+        temperature: 0.25,
         topP: 0.85,
         repetitionPenalty: 1.0,
-        maxTokens: 400,
+        maxTokens: 900,
         enableThinking: false,
         signal: controller.signal,
         onDelta: () => {},
       });
-      if (res.content.trim()) {
-        updateNovelField({
-          recap: novel.recap.trim()
-            ? `${novel.recap.trim()}\n\n[${activeChapter.title}] ${res.content.trim()}`
-            : `[${activeChapter.title}] ${res.content.trim()}`,
-        });
-        showToast('已提炼本章摘要至前情提要');
+
+      const parsed = JSON.parse(stripJsonFence(res.content));
+      const nextSummary = String(parsed?.summary || '').trim();
+      const nextForeshadow = String(parsed?.foreshadowing || '').trim();
+      if (nextSummary || nextForeshadow) {
+        updateActiveChapter(
+          {
+            summary: nextSummary || activeChapter.summary,
+            foreshadowing: nextForeshadow,
+          },
+          true
+        );
       }
+
+      const updates: Array<{ name?: string; currentState?: string; relationships?: string }> =
+        Array.isArray(parsed?.characterUpdates) ? parsed.characterUpdates : [];
+      if (updates.length > 0) {
+        const nextCards = [...(novel.characterCards || [])];
+        for (const u of updates) {
+          const uname = String(u?.name || '').trim();
+          if (!uname) continue;
+          const idx = nextCards.findIndex((c) => c.name.trim() === uname);
+          if (idx !== -1) {
+            nextCards[idx] = {
+              ...nextCards[idx],
+              currentState: String(u.currentState || '').trim() || nextCards[idx].currentState,
+              relationships: String(u.relationships || '').trim() || nextCards[idx].relationships,
+            };
+          } else {
+            nextCards.push({
+              id: `char_${Date.now().toString(36)}_${nextCards.length}`,
+              name: uname,
+              coreTraits: '',
+              speechStyle: '',
+              currentState: String(u.currentState || '').trim(),
+              relationships: String(u.relationships || '').trim(),
+            });
+          }
+        }
+        updateNovelField({ characterCards: nextCards });
+      }
+
+      setMemoryTab('ledger');
+      showToast('已提炼本章事件账本、伏笔并同步更新角色状态卡');
     } catch (err: any) {
-      showToast(`提炼失败：${err?.message || '连接异常'}`);
+      showToast(`提炼失败：${err?.message || '模型返回格式异常'}`);
     } finally {
       setIsSummarizing(false);
     }
@@ -570,7 +814,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     if (!novel) return;
     const md = [
       `# ${novel.title}`,
-      '',
+      novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
       ...chapters.flatMap((c) => [`## ${c.title}`, '', c.content.trim() || '（待撰写）', '']),
     ].join('\n');
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
@@ -598,11 +842,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
     .filter(Boolean);
   const hasDraft = paragraphs.length > 0;
   const primaryMode: 'write' | 'continue' = hasDraft ? 'continue' : 'write';
-  const hasAnyLore = Boolean(
-    novel.worldSetting.trim() || novel.characters.trim() || novel.recap.trim()
-  );
-  const currentStyleLabel =
-    STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+  const currentStyleLabel = STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+  const isLongChapterGoal = params.targetWords >= 4000;
 
   return (
     <div className={`write-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
@@ -614,8 +855,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
         />
       )}
 
-      {/* Left Clean Sidebar */}
-      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label="章节与故事设定">
+      {/* Left Clean Sidebar: Chapters + 4-Layer Novel Memory */}
+      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label="章节与四层记忆设定">
         <div className="sidebar-subtop">
           <span className="side-title">我的文稿</span>
           <button
@@ -698,17 +939,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
             </div>
           </div>
 
-          {/* Story Bible */}
+          {/* 4-Layer Story Memory */}
           <div className="side-section">
             <div className="side-head">
-              <h2 className="side-title">故事设定集</h2>
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => setBibleExpanded((v) => !v)}
-              >
-                {bibleExpanded ? '收起' : '编辑'}
-              </button>
+              <h2 className="side-title">四层长篇记忆</h2>
             </div>
 
             <div className="bible-card">
@@ -721,35 +955,45 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 />
               </label>
 
-              {!bibleExpanded ? (
-                <div className="bible-preview">
-                  {hasAnyLore ? (
-                    <>
-                      {novel.worldSetting.trim() && (
-                        <div className="bible-preview-line">
-                          <strong>世界</strong>
-                          {novel.worldSetting}
-                        </div>
-                      )}
-                      {novel.characters.trim() && (
-                        <div className="bible-preview-line">
-                          <strong>人物</strong>
-                          {novel.characters}
-                        </div>
-                      )}
-                      {novel.recap.trim() && (
-                        <div className="bible-preview-line">
-                          <strong>前情</strong>
-                          {novel.recap}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <span>点击「编辑」填写世界观、人物表与前情提要，服务器自动按账号保存。</span>
-                  )}
-                </div>
-              ) : (
-                <>
+              <div className="segmented" style={{ marginBottom: 10 }}>
+                <button
+                  type="button"
+                  className={`segmented-item ${memoryTab === 'theme' ? 'is-active' : ''}`}
+                  onClick={() => setMemoryTab('theme')}
+                >
+                  主旨
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${memoryTab === 'chars' ? 'is-active' : ''}`}
+                  onClick={() => setMemoryTab('chars')}
+                >
+                  角色({novel.characterCards?.length || 0})
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${memoryTab === 'ledger' ? 'is-active' : ''}`}
+                  onClick={() => setMemoryTab('ledger')}
+                >
+                  账本
+                </button>
+              </div>
+
+              {memoryTab === 'theme' && (
+                <div className="form-stack">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="bible-theme">
+                      全书主旨与不可违背底线（每次置顶）
+                    </label>
+                    <textarea
+                      id="bible-theme"
+                      className="minimal-textarea"
+                      rows={3}
+                      value={novel.theme || ''}
+                      onChange={(e) => updateNovelField({ theme: e.target.value })}
+                      placeholder="核心母题、主题立场、禁写雷区…"
+                    />
+                  </div>
                   <div className="field-group">
                     <label className="field-label" htmlFor="bible-world">
                       世界观与时代基调
@@ -763,43 +1007,120 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       placeholder="时代背景、地理风貌、核心规则…"
                     />
                   </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="bible-chars">
-                      人物小传
-                    </label>
-                    <textarea
-                      id="bible-chars"
-                      className="minimal-textarea"
-                      rows={3}
-                      value={novel.characters}
-                      onChange={(e) => updateNovelField({ characters: e.target.value })}
-                      placeholder="角色姓名、性格与当前立场…"
-                    />
+                </div>
+              )}
+
+              {memoryTab === 'chars' && (
+                <div className="form-stack">
+                  <div className="field-label-row">
+                    <span className="field-label">结构化角色状态卡</span>
+                    <button type="button" className="link-btn" onClick={handleAddCharacterCard}>
+                      <Plus size={12} style={{ marginRight: 2 }} />
+                      新增角色
+                    </button>
                   </div>
-                  <div className="field-group">
-                    <div className="field-label-row">
-                      <label className="field-label" htmlFor="bible-recap">
-                        前情提要
-                      </label>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={!activeChapter.content.trim() || isStreaming || isSummarizing}
-                        onClick={handleSummarizeToRecap}
-                      >
-                        {isSummarizing ? '提炼中…' : '提炼本章'}
-                      </button>
+
+                  {(!novel.characterCards || novel.characterCards.length === 0) && (
+                    <p className="field-hint">
+                      为每个核心人物建卡，固定性格底线与口癖，写完章节后会自动同步动态状态。
+                    </p>
+                  )}
+
+                  {(novel.characterCards || []).map((card) => (
+                    <div key={card.id} className="char-card-editor">
+                      <div className="char-card-head">
+                        <input
+                          className="minimal-input"
+                          style={{ height: 28, fontWeight: 600 }}
+                          value={card.name}
+                          onChange={(e) => handleUpdateCharacterCard(card.id, { name: e.target.value })}
+                          placeholder="角色姓名"
+                        />
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 26, height: 26 }}
+                          onClick={() => handleDeleteCharacterCard(card.id)}
+                          aria-label="删除角色卡"
+                        >
+                          <Trash size={12} />
+                        </button>
+                      </div>
+                      <input
+                        className="minimal-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={card.coreTraits}
+                        onChange={(e) => handleUpdateCharacterCard(card.id, { coreTraits: e.target.value })}
+                        placeholder="性格底线（不 OOC 锚点）"
+                      />
+                      <input
+                        className="minimal-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={card.speechStyle}
+                        onChange={(e) => handleUpdateCharacterCard(card.id, { speechStyle: e.target.value })}
+                        placeholder="说话习惯 / 口癖"
+                      />
+                      <input
+                        className="minimal-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={card.currentState}
+                        onChange={(e) => handleUpdateCharacterCard(card.id, { currentState: e.target.value })}
+                        placeholder="当前处境与心理状态"
+                      />
+                      <input
+                        className="minimal-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={card.relationships}
+                        onChange={(e) => handleUpdateCharacterCard(card.id, { relationships: e.target.value })}
+                        placeholder="关键人物关系"
+                      />
                     </div>
+                  ))}
+                </div>
+              )}
+
+              {memoryTab === 'ledger' && (
+                <div className="form-stack">
+                  <div className="field-label-row">
+                    <span className="field-label">第 {activeChapter.number} 章事件账本</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      disabled={!activeChapter.content.trim() || isStreaming || isSummarizing}
+                      onClick={handleExtractChapterMemory}
+                    >
+                      {isSummarizing ? '提炼中…' : 'AI 提炼并更新角色'}
+                    </button>
+                  </div>
+                  <textarea
+                    className="minimal-textarea"
+                    rows={3}
+                    value={activeChapter.summary || ''}
+                    onChange={(e) => updateActiveChapter({ summary: e.target.value })}
+                    placeholder="250-350 字本章关键事件与关系变动（写入后续章节前情账本）…"
+                  />
+                  <div className="field-group">
+                    <label className="field-label">本章伏笔与未解悬念</label>
                     <textarea
-                      id="bible-recap"
                       className="minimal-textarea"
-                      rows={3}
-                      value={novel.recap}
-                      onChange={(e) => updateNovelField({ recap: e.target.value })}
-                      placeholder="已发生的剧情摘要与伏笔…"
+                      rows={2}
+                      value={activeChapter.foreshadowing || ''}
+                      onChange={(e) => updateActiveChapter({ foreshadowing: e.target.value })}
+                      placeholder="埋设或回收的伏笔线索…"
                     />
                   </div>
-                </>
+                  {earlierChaptersWithLedger.length > 0 && (
+                    <div className="ledger-history">
+                      <span className="field-label">前序已归档（{earlierChaptersWithLedger.length} 章）</span>
+                      {earlierChaptersWithLedger.map((c) => (
+                        <div key={c.id} className="ledger-history-row">
+                          <strong>第{c.number}章</strong>
+                          <span>{c.summary || c.foreshadowing}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -830,7 +1151,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
               <SidebarSimple size={16} />
             </button>
 
-            {/* Model & LoRA Switcher Pill */}
+            {/* Unrestricted Base Model + Team Trained Models Switcher */}
             <div className="popover-anchor" ref={modelMenuRef}>
               <button
                 type="button"
@@ -841,13 +1162,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
               >
                 <span
                   className={`status-dot ${
-                    modelsData?.connected ? 'status-dot--ok' : 'status-dot--warn'
+                    currentModelDisplay.compatibleOnline ? 'status-dot--ok' : 'status-dot--warn'
                   }`}
                 />
                 <span className="model-pill-name">{currentModelDisplay.label}</span>
                 <span
                   className={`model-tag ${
-                    currentModelDisplay.kind === 'lora' ? 'model-tag--lora' : ''
+                    currentModelDisplay.kind !== 'base' ? 'model-tag--lora' : ''
                   }`}
                 >
                   {currentModelDisplay.badge}
@@ -856,53 +1177,88 @@ export const WriteView: React.FC<WriteViewProps> = ({
               </button>
 
               {modelMenuOpen && (
-                <div className="popover" role="listbox" aria-label="选择推理模型或 LoRA">
+                <div className="popover popover--models" role="listbox" aria-label="选择推理底座或团队训练模型">
                   <div className="popover-head">
-                    <span>选择基座或 LoRA 权重</span>
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() => onRefreshModels()}
-                    >
+                    <span>选择底座或团队训练模型</span>
+                    <button type="button" className="link-btn" onClick={() => onRefreshModels()}>
                       <ArrowsClockwise size={12} style={{ verticalAlign: -1, marginRight: 3 }} />
                       刷新
                     </button>
                   </div>
 
                   <div className="popover-list">
+                    <div className="popover-group-label">在线底座与自由切换</div>
                     <button
                       type="button"
                       role="option"
-                      aria-selected={currentModelDisplay.id === baseModelId}
+                      aria-selected={currentModelDisplay.kind === 'base' && currentModelDisplay.id === activeBaseModel}
                       className={`option-row ${
-                        currentModelDisplay.id === baseModelId ? 'is-selected' : ''
+                        currentModelDisplay.kind === 'base' && currentModelDisplay.id === activeBaseModel
+                          ? 'is-selected'
+                          : ''
                       }`}
-                      onClick={() => {
-                        onSelectModelId(baseModelId);
-                        setModelMenuOpen(false);
-                      }}
+                      onClick={() => handlePickBaseModel(activeBaseModel)}
                     >
                       <div className="option-top">
                         <span className="option-top-left">
-                          <span>Edda Base</span>
-                          <span className="model-tag">Base</span>
+                          <span>{activeBaseModel.split('/').pop()}</span>
+                          <span className="model-tag">当前底座</span>
                         </span>
                         <span
                           className={`option-status ${
                             modelsData?.connected ? 'option-status--ok' : 'option-status--warn'
                           }`}
                         >
-                          {modelsData?.connected ? '在线' : '等待 GPU'}
+                          {modelsData?.connected ? '在线就绪' : '等待 GPU'}
                         </span>
                       </div>
-                      <span className="option-meta">{baseModelId}</span>
-                      <span className="option-desc">原版基座模型，支持直出与深度思考双模式。</span>
+                      <span className="option-meta">{activeBaseModel}</span>
                     </button>
 
-                    {myLoras.length > 0 && (
-                      <>
-                        <div className="popover-group-label">我的 LoRA 权重</div>
-                        {myLoras.map((ad) => (
+                    <div className="custom-base-row">
+                      <input
+                        className="minimal-input mono"
+                        style={{ height: 30, fontSize: 12 }}
+                        value={customBaseInput}
+                        onChange={(e) => setCustomBaseInput(e.target.value)}
+                        placeholder="输入任意 HF 底座 ID 热换…"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handlePickBaseModel(customBaseInput);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 30 }}
+                        disabled={!customBaseInput.trim() || switchingModel}
+                        onClick={() => handlePickBaseModel(customBaseInput)}
+                      >
+                        切换
+                      </button>
+                    </div>
+
+                    <div className="popover-group-label">
+                      <Users size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                      团队训练模型（{allTrainedModels.length}）
+                    </div>
+
+                    {allTrainedModels.length === 0 ? (
+                      <div className="popover-hint">
+                        还没有训练产出的模型。去「训练」完成一次微调后，全员都能直接在这里调用。
+                      </div>
+                    ) : (
+                      allTrainedModels.map((ad) => {
+                        const statusText = ad.mounted
+                          ? '已挂载'
+                          : ad.compatibleOnline
+                            ? '同底座秒挂'
+                            : ad.artifactType === 'full'
+                              ? '点此加载全参'
+                              : '需切换底座';
+                        return (
                           <button
                             key={ad.id}
                             type="button"
@@ -911,83 +1267,35 @@ export const WriteView: React.FC<WriteViewProps> = ({
                             className={`option-row ${
                               currentModelDisplay.id === ad.adapterKey ? 'is-selected' : ''
                             }`}
-                            onClick={() => {
-                              onSelectModelId(ad.adapterKey);
-                              setModelMenuOpen(false);
-                            }}
+                            onClick={() => handlePickTrainedModel(ad)}
                           >
                             <div className="option-top">
                               <span className="option-top-left">
                                 <span>{ad.name}</span>
                                 <span className="model-tag model-tag--lora">
-                                  {ad.isShared ? (
-                                    <GlobeHemisphereWest size={11} style={{ marginRight: 3 }} />
-                                  ) : (
-                                    <LockSimple size={11} style={{ marginRight: 3 }} />
-                                  )}
-                                  {ad.isShared ? '已共享' : '私有'}
+                                  {METHOD_BADGE[ad.trainMethod] || ad.trainMethod}
+                                </span>
+                                <span className="model-tag">
+                                  {ad.ownerName}{ad.isOwner ? '（我）' : ''}
                                 </span>
                               </span>
                               <span
                                 className={`option-status ${
-                                  ad.mounted ? 'option-status--ok' : ''
+                                  ad.mounted || ad.compatibleOnline
+                                    ? 'option-status--ok'
+                                    : 'option-status--warn'
                                 }`}
                               >
-                                {ad.mounted ? '已热挂载' : '按需加载'}
+                                {statusText}
                               </span>
                             </div>
                             <span className="option-meta">
-                              {ad.adapterKey}
+                              底座 {ad.baseModel}
                               {ad.finalLoss != null ? ` · loss ${ad.finalLoss.toFixed(3)}` : ''}
                             </span>
                           </button>
-                        ))}
-                      </>
-                    )}
-
-                    {sharedLoras.length > 0 && (
-                      <>
-                        <div className="popover-group-label">团队共享 LoRA</div>
-                        {sharedLoras.map((ad) => (
-                          <button
-                            key={ad.id}
-                            type="button"
-                            role="option"
-                            aria-selected={currentModelDisplay.id === ad.adapterKey}
-                            className={`option-row ${
-                              currentModelDisplay.id === ad.adapterKey ? 'is-selected' : ''
-                            }`}
-                            onClick={() => {
-                              onSelectModelId(ad.adapterKey);
-                              setModelMenuOpen(false);
-                            }}
-                          >
-                            <div className="option-top">
-                              <span className="option-top-left">
-                                <span>{ad.name}</span>
-                                <span className="model-tag">{ad.ownerName}</span>
-                              </span>
-                              <span
-                                className={`option-status ${
-                                  ad.mounted ? 'option-status--ok' : ''
-                                }`}
-                              >
-                                {ad.mounted ? '已热挂载' : '按需加载'}
-                              </span>
-                            </div>
-                            <span className="option-meta">
-                              {ad.adapterKey}
-                              {ad.finalLoss != null ? ` · loss ${ad.finalLoss.toFixed(3)}` : ''}
-                            </span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-
-                    {myLoras.length === 0 && sharedLoras.length === 0 && (
-                      <div className="popover-hint">
-                        还没有可用的 LoRA 权重。去「训练」完成一次微调后，权重会自动出现在这里。
-                      </div>
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -1003,7 +1311,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
               aria-expanded={inspectorOpen}
             >
               <ClockCounterClockwise size={15} />
-              <span className="desktop-text">版本与信息</span>
+              <span className="desktop-text">版本与记忆</span>
               {(activeChapter.snapshots?.length || 0) > 0 && (
                 <span className="badge-count">{activeChapter.snapshots.length}</span>
               )}
@@ -1026,10 +1334,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 placeholder="输入章节标题…"
               />
               <div className="chapter-meta">
-                {charCount > 0 && <span className="tabular">{charCount} 字</span>}
-                {isStreaming && liveTokens > 0 && (
-                  <span className="mono">{liveTokens} tok</span>
+                {charCount > 0 && (
+                  <span className="tabular">
+                    {isLongChapterGoal ? `${charCount} / ${params.targetWords} 字` : `${charCount} 字`}
+                  </span>
                 )}
+                {isStreaming && liveTokens > 0 && <span className="mono">{liveTokens} tok</span>}
                 {!isStreaming && activeChapter.tokensPerSec && (
                   <span className="mono">{activeChapter.tokensPerSec} tok/s</span>
                 )}
@@ -1101,7 +1411,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             ) : (
               <section className="empty-state">
                 <p className="empty-desc">
-                  在下方写下这一章的剧情细纲或场景指令即可开始；也可从下面任选一段开篇示例，快速测试基座与微调 LoRA 的文风差异。
+                  写长篇（每章 6000–8000 字）建议先在左侧填好「主旨」和「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章点一次「归档本章记忆」同步账本与角色动态。
                 </p>
                 <div className="starter-list">
                   {SAMPLE_PROMPTS.map((sp) => (
@@ -1131,20 +1441,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
             {hasDraft && !isStreaming && (
               <div className="prose-toolbar">
                 <div className="toolbar-group">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => handleGenerate('continue')}
-                  >
+                  <button type="button" className="btn" onClick={() => handleGenerate('continue')}>
                     <Sparkle size={14} />
-                    顺接续写
+                    顺接下一场
                   </button>
                   <button
                     type="button"
                     className="btn btn--ghost"
                     onClick={() => handleGenerate('write')}
                   >
-                    重新生成本章
+                    重写本章
                   </button>
                 </div>
                 <div className="toolbar-group">
@@ -1155,11 +1461,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   <button
                     type="button"
                     className="btn btn--ghost"
-                    onClick={handleSummarizeToRecap}
+                    onClick={handleExtractChapterMemory}
                     disabled={isSummarizing}
                   >
                     <BookOpenText size={14} />
-                    {isSummarizing ? '提炼中…' : '提炼前情'}
+                    {isSummarizing ? '提炼账本中…' : '归档本章记忆'}
                   </button>
                   <button type="button" className="btn btn--ghost" onClick={handleExportMarkdown}>
                     <DownloadSimple size={14} />
@@ -1192,11 +1498,17 @@ export const WriteView: React.FC<WriteViewProps> = ({
               }}
               placeholder={
                 hasDraft
-                  ? '输入接下来的剧情走向，点击续写（⌘/Ctrl + Enter）；留空将顺接当前文风继续写…'
-                  : '输入本章剧情细纲、场景冲突或对白提示…（⌘/Ctrl + Enter 开始生成）'
+                  ? '输入下一场戏的剧情走向，点击续写（⌘/Ctrl + Enter）；留空将顺接当前文风继续写…'
+                  : '输入本场剧情细纲、冲突推进与出场人物提示…（⌘/Ctrl + Enter 开始生成）'
               }
               disabled={isStreaming}
             />
+
+            {isLongChapterGoal && (
+              <div className="scene-hint-bar">
+                长章模式（目标 {params.targetWords} 字）：每次点击自动按 1800–2500 字/场稳步推进，避免单次狂吐失焦；已写 {charCount} 字。
+              </div>
+            )}
 
             {params.styleId === 'custom' && (
               <div className="custom-style-box">
@@ -1332,7 +1644,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
                             }}
                           >
                             <div className="option-top">
-                              <span className="tabular">{w} 字</span>
+                              <span className="tabular">
+                                {w} 字{w >= 6000 ? '（分场）' : ''}
+                              </span>
                               {params.targetWords === w && <Check size={13} />}
                             </div>
                           </button>
@@ -1380,7 +1694,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     className="send-btn"
                     onClick={() => handleGenerate(primaryMode)}
                   >
-                    <span>{hasDraft ? '续写' : '生成'}</span>
+                    <span>{hasDraft ? '续写下一场' : '生成'}</span>
                     <ArrowUp size={14} weight="bold" />
                   </button>
                 )}
@@ -1398,9 +1712,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
             onClick={() => setInspectorOpen(false)}
             aria-hidden="true"
           />
-          <aside className="inspector-drawer" aria-label="版本记录与模型信息">
+          <aside className="inspector-drawer" aria-label="版本记录与记忆命中">
             <div className="drawer-header">
-              <h2 className="drawer-title">版本与运行信息</h2>
+              <h2 className="drawer-title">版本与记忆运行信息</h2>
               <button
                 type="button"
                 className="icon-btn"
@@ -1419,9 +1733,15 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   <span className="stat-val">{activeChapter.modelLabel || currentModelDisplay.label}</span>
                 </div>
                 <div className="stat-row">
+                  <span className="stat-key">所属底座</span>
+                  <span className="stat-val mono">{currentModelDisplay.baseModel}</span>
+                </div>
+                <div className="stat-row">
                   <span className="stat-key">推理节点</span>
                   <span className="stat-val mono">
-                    {modelsData?.activeWorker?.gpuName || '离线 / 训练占用'}
+                    {modelsData?.activeWorker
+                      ? `${modelsData.activeWorker.gpuName} (${modelsData.activeWorker.engine || 'transformers'})`
+                      : '离线 / 训练占用'}
                   </span>
                 </div>
                 <div className="stat-row">
@@ -1434,14 +1754,49 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     {activeChapter.tokensPerSec ? `${activeChapter.tokensPerSec} tok/s` : '—'}
                   </span>
                 </div>
-                <div className="stat-row">
-                  <span className="stat-key">耗时</span>
-                  <span className="stat-val mono">
-                    {activeChapter.durationSec ? `${activeChapter.durationSec}s` : '—'}
-                  </span>
-                </div>
               </div>
             </div>
+
+            <div className="side-section">
+              <span className="side-title">长篇记忆开关</span>
+              <label className="bible-toggle" style={{ padding: '4px 2px' }}>
+                <span>自动衔接上章末尾 2000 字</span>
+                <input
+                  type="checkbox"
+                  checked={params.includePrevEnding}
+                  onChange={(e) =>
+                    setParams((p) => ({ ...p, includePrevEnding: e.target.checked }))
+                  }
+                />
+              </label>
+              <label className="bible-toggle" style={{ padding: '4px 2px' }}>
+                <span>跨章历史原文片段召回</span>
+                <input
+                  type="checkbox"
+                  checked={params.enableMemoryRetrieval}
+                  onChange={(e) =>
+                    setParams((p) => ({ ...p, enableMemoryRetrieval: e.target.checked }))
+                  }
+                />
+              </label>
+            </div>
+
+            {lastRetrieved.length > 0 && (
+              <div className="side-section">
+                <span className="side-title">最近一次召回的历史片段（{lastRetrieved.length}）</span>
+                <div className="form-stack">
+                  {lastRetrieved.map((s, idx) => (
+                    <div key={idx} className="subpanel">
+                      <div className="field-label-row" style={{ marginBottom: 4 }}>
+                        <strong style={{ fontSize: 12 }}>第{s.chapterNumber}章 {s.chapterTitle}</strong>
+                        <span className="panel-meta">{s.matchedTerms.join(' · ')}</span>
+                      </div>
+                      <p className="field-hint">{s.text.slice(0, 160)}…</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="side-section">
               <span className="side-title">
@@ -1449,7 +1804,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
               </span>
               {!activeChapter.snapshots || activeChapter.snapshots.length === 0 ? (
                 <p style={{ fontSize: 12.5, color: 'var(--text-muted)', margin: 0 }}>
-                  当你切换原版基座与 LoRA 重新生成同一章时，旧稿会自动保存在这里，方便随时对比回退。
+                  当你切换不同底座或微调权重重写本章时，旧稿会自动保存在这里，方便随时对比回退。
                 </p>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1472,20 +1827,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   ))}
                 </div>
               )}
-            </div>
-
-            <div className="side-section">
-              <span className="side-title">上下文衔接</span>
-              <label className="bible-toggle" style={{ padding: '4px 2px' }}>
-                <span>自动参考上一章结尾</span>
-                <input
-                  type="checkbox"
-                  checked={params.includePrevEnding}
-                  onChange={(e) =>
-                    setParams((p) => ({ ...p, includePrevEnding: e.target.checked }))
-                  }
-                />
-              </label>
             </div>
           </aside>
         </>
