@@ -344,7 +344,14 @@ class EddaWorkerAgent:
 
                 ds_path = run_dir / f"{dataset_id}.jsonl"
                 log(f"[Worker] Downloading dataset {dataset_id} from Edda Control Plane...")
-                download_dataset(dataset_id, self.server_http_url, self.worker_token, ds_path)
+                download_dataset(
+                    dataset_id,
+                    self.server_http_url,
+                    self.worker_token,
+                    ds_path,
+                    log_fn=log,
+                    cache_root=self.cache_root,
+                )
 
                 if adapter_out_dir.exists():
                     shutil.rmtree(adapter_out_dir, ignore_errors=True)

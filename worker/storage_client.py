@@ -5,13 +5,18 @@ shared filesystem (shared_fs:// for multi-GPU hosts or mounted network disks),
 and automatic Control Plane archive fallback for lightweight LoRA adapters.
 """
 
+import gzip
+import hashlib
 import json
+import math
 import os
 import shutil
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -51,21 +56,164 @@ def download_dataset(
     server_http_url: str,
     worker_token: str,
     dest_path: Path,
+    log_fn: Optional[Callable[[str], None]] = None,
+    cache_root: Optional[Path] = None,
 ) -> Path:
+    """
+    Downloads a dataset from Edda Control Plane using gzip compression + 128 KB ranged chunks
+    with disk-backed resumability, parallel chunk fetches, per-chunk retry, and SHA-256 verification.
+    Falls back cleanly to legacy raw streaming if the server does not return chunk headers.
+    """
+    log = log_fn or (lambda msg: print(msg, flush=True))
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    url = (
+
+    chunk_size = 128 * 1024
+    base_url = (
         f"{server_http_url.rstrip('/')}/api/worker/datasets/"
-        f"{urllib.parse.quote(dataset_id)}?token={urllib.parse.quote(worker_token)}"
+        f"{urllib.parse.quote(dataset_id)}"
     )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {worker_token}",
-            "User-Agent": WORKER_USER_AGENT,
-        },
+    headers = {
+        "Authorization": f"Bearer {worker_token}",
+        "User-Agent": WORKER_USER_AGENT,
+    }
+
+    def fetch_chunk(offset: int, length: int) -> Tuple[bytes, Dict[str, str]]:
+        url = (
+            f"{base_url}?encoding=gzip&offset={offset}&len={length}"
+            f"&token={urllib.parse.quote(worker_token)}"
+        )
+        last_err: Optional[Exception] = None
+        for attempt in range(6):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    data = resp.read()
+                expected_hdr = resp_headers.get("x-chunk-length")
+                if expected_hdr is not None and len(data) != int(expected_hdr):
+                    raise IOError(f"Short chunk read ({len(data)} != {expected_hdr})")
+                return data, resp_headers
+            except Exception as exc:
+                last_err = exc
+                if attempt < 5:
+                    time.sleep(min(8.0, 1.0 * (attempt + 1)))
+        raise RuntimeError(f"Dataset chunk download failed at offset={offset}: {last_err}") from last_err
+
+    started = time.time()
+    first_data, first_headers = fetch_chunk(0, chunk_size)
+
+    # Legacy server fallback (no X-Total-Bytes header)
+    if "x-total-bytes" not in first_headers:
+        raw_url = f"{base_url}?token={urllib.parse.quote(worker_token)}"
+        req = urllib.request.Request(raw_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        return dest_path
+
+    total_bytes = int(first_headers["x-total-bytes"])
+    raw_bytes = int(first_headers.get("x-raw-bytes") or 0)
+    expected_sha = str(first_headers.get("x-file-sha256") or "").strip().lower()
+    encoding = str(first_headers.get("x-dataset-encoding") or "gzip").strip().lower()
+
+    # Check shared dataset cache first (zero re-download on retries/re-runs with matching sha256)
+    ds_cache_dir = (cache_root / "datasets") if cache_root else (dest_path.parent / "_ds_cache")
+    ds_cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_gz = ds_cache_dir / f"{dataset_id}_{expected_sha[:12] or 'latest'}.jsonl.gz"
+
+    if encoding == "gzip" and expected_sha and cached_gz.is_file() and cached_gz.stat().st_size == total_bytes:
+        cached_bytes = cached_gz.read_bytes()
+        if hashlib.sha256(cached_bytes).hexdigest() == expected_sha:
+            raw_out = gzip.decompress(cached_bytes)
+            tmp_dest = dest_path.with_suffix(".jsonl.tmp")
+            tmp_dest.write_bytes(raw_out)
+            tmp_dest.replace(dest_path)
+            log(
+                f"[Storage] Dataset {dataset_id} cache hit ({len(raw_out) / 1024:.1f} KB, sha256 ok)."
+            )
+            return dest_path
+
+    total_chunks = max(1, math.ceil(total_bytes / chunk_size))
+    part_dir = ds_cache_dir / f"{dataset_id}_{expected_sha[:12] or 'part'}.parts"
+    part_dir.mkdir(parents=True, exist_ok=True)
+
+    # Persist chunk 0 immediately for resumability
+    p0 = part_dir / "0.bin"
+    p0.write_bytes(first_data)
+
+    missing_indices = []
+    resumed_chunks = 0
+    for idx in range(1, total_chunks):
+        expected_len = min(chunk_size, total_bytes - idx * chunk_size)
+        p_file = part_dir / f"{idx}.bin"
+        if p_file.is_file() and p_file.stat().st_size == expected_len:
+            resumed_chunks += 1
+        else:
+            missing_indices.append(idx)
+
+    if total_chunks > 1:
+        log(
+            f"[Storage] Downloading gzipped dataset {dataset_id} "
+            f"({total_bytes / 1024:.1f} KB gzip"
+            + (f" / {raw_bytes / 1024:.1f} KB raw" if raw_bytes else "")
+            + f", {total_chunks} chunks"
+            + (f", resumed {resumed_chunks}" if resumed_chunks else "")
+            + ")..."
+        )
+
+    if missing_indices:
+        workers = min(3, len(missing_indices))
+
+        def download_one(idx: int) -> int:
+            off = idx * chunk_size
+            want = min(chunk_size, total_bytes - off)
+            chunk_bytes, _ = fetch_chunk(off, want)
+            if len(chunk_bytes) != want:
+                raise IOError(f"Chunk {idx} length mismatch: {len(chunk_bytes)} != {want}")
+            tmp_part = part_dir / f"{idx}.bin.tmp"
+            tmp_part.write_bytes(chunk_bytes)
+            tmp_part.replace(part_dir / f"{idx}.bin")
+            return idx
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(download_one, idx) for idx in missing_indices]
+            for fut in as_completed(futs):
+                fut.result()
+
+    # Assemble all chunks & verify SHA-256
+    assembled = bytearray()
+    for idx in range(total_chunks):
+        assembled.extend((part_dir / f"{idx}.bin").read_bytes())
+
+    gz_bytes = bytes(assembled)
+    if len(gz_bytes) != total_bytes:
+        shutil.rmtree(part_dir, ignore_errors=True)
+        raise RuntimeError(f"Assembled dataset size mismatch ({len(gz_bytes)} != {total_bytes})")
+
+    if expected_sha:
+        actual_sha = hashlib.sha256(gz_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            shutil.rmtree(part_dir, ignore_errors=True)
+            raise RuntimeError(f"Dataset SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})")
+
+    if encoding == "gzip":
+        tmp_gz = cached_gz.with_suffix(".gz.tmp")
+        tmp_gz.write_bytes(gz_bytes)
+        tmp_gz.replace(cached_gz)
+        raw_out = gzip.decompress(gz_bytes)
+    else:
+        raw_out = gz_bytes
+
+    tmp_dest = dest_path.with_suffix(".jsonl.tmp")
+    tmp_dest.write_bytes(raw_out)
+    tmp_dest.replace(dest_path)
+    shutil.rmtree(part_dir, ignore_errors=True)
+
+    elapsed = max(0.1, time.time() - started)
+    kbps = (total_bytes / 1024.0) / elapsed
+    log(
+        f"[Storage] Dataset {dataset_id} ready ({len(raw_out) / 1024:.1f} KB raw <- "
+        f"{total_bytes / 1024:.1f} KB gzip, {total_chunks} chunks in {elapsed:.1f}s, {kbps:.0f} KB/s)."
     )
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
-        shutil.copyfileobj(resp, out)
     return dest_path
 
 

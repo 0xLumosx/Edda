@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
   DATASETS_DIR,
@@ -236,8 +237,93 @@ const server = http.createServer(async (req, res) => {
       if (!ds || !fs.existsSync(ds.file_path)) {
         return sendJson(res, 404, { error: 'Dataset file not found' });
       }
-      res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
-      fs.createReadStream(ds.file_path).pipe(res);
+
+      const wantGzip = urlObj.searchParams.get('encoding') === 'gzip';
+      let servePath = ds.file_path;
+      let rawSize = fs.statSync(ds.file_path).size;
+
+      if (wantGzip) {
+        const gzPath = `${ds.file_path}.gz`;
+        const srcStat = fs.statSync(ds.file_path);
+        const gzStat = fs.existsSync(gzPath) ? fs.statSync(gzPath) : null;
+        if (!gzStat || gzStat.mtimeMs < srcStat.mtimeMs) {
+          const gzBuf = zlib.gzipSync(fs.readFileSync(ds.file_path), { level: 6 });
+          const tmpGz = `${gzPath}.${process.pid}.${Date.now()}.tmp`;
+          fs.writeFileSync(tmpGz, gzBuf);
+          fs.renameSync(tmpGz, gzPath);
+        }
+        servePath = gzPath;
+      }
+
+      const stat = fs.statSync(servePath);
+      const totalBytes = stat.size;
+      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(servePath)).digest('hex');
+
+      const offsetParam = urlObj.searchParams.get('offset');
+      const lenParam = urlObj.searchParams.get('len');
+      const rangeHeader = String(req.headers.range || '');
+
+      let start = 0;
+      let end = totalBytes - 1;
+      let isPartial = false;
+
+      if (offsetParam !== null) {
+        start = Math.max(0, Math.min(totalBytes, Number(offsetParam) || 0));
+        const reqLen = Math.max(1, Math.min(4 * 1024 * 1024, Number(lenParam) || 131072));
+        end = Math.min(totalBytes - 1, start + reqLen - 1);
+        isPartial = true;
+      } else if (rangeHeader.startsWith('bytes=')) {
+        const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+        if (m) {
+          start = m[1] ? Math.max(0, Number(m[1])) : 0;
+          end = m[2] ? Math.min(totalBytes - 1, Number(m[2])) : totalBytes - 1;
+          isPartial = true;
+        }
+      }
+
+      if (start >= totalBytes) {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': '0',
+          'Cache-Control': 'no-store',
+          'X-Total-Bytes': String(totalBytes),
+          'X-Raw-Bytes': String(rawSize),
+          'X-Chunk-Offset': String(start),
+          'X-Chunk-Length': '0',
+          'X-File-Sha256': sha256,
+          'X-Dataset-Encoding': wantGzip ? 'gzip' : 'identity',
+        });
+        res.end();
+        return;
+      }
+
+      const chunkLen = Math.max(0, end - start + 1);
+      const buf = Buffer.allocUnsafe(chunkLen);
+      const fd = fs.openSync(servePath, 'r');
+      try {
+        fs.readSync(fd, buf, 0, chunkLen, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      const status = !isPartial || offsetParam !== null ? 200 : 206;
+      const headers = {
+        'Content-Type': wantGzip ? 'application/octet-stream' : 'application/x-ndjson; charset=utf-8',
+        'Content-Length': String(chunkLen),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+        'X-Total-Bytes': String(totalBytes),
+        'X-Raw-Bytes': String(rawSize),
+        'X-Chunk-Offset': String(start),
+        'X-Chunk-Length': String(chunkLen),
+        'X-File-Sha256': sha256,
+        'X-Dataset-Encoding': wantGzip ? 'gzip' : 'identity',
+      };
+      if (status === 206) {
+        headers['Content-Range'] = `bytes ${start}-${end}/${totalBytes}`;
+      }
+      res.writeHead(status, headers);
+      res.end(buf);
       return;
     }
 
