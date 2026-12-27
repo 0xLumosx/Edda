@@ -55,9 +55,20 @@ required = [
     ("boto3", "boto3"),
 ]
 missing = [pkg for mod, pkg in required if importlib.util.find_spec(mod) is None]
+
+# Ensure Brotli >= 1.2.0 when httpx2 is present (avoids TypeError: process() takes no keyword arguments)
+if importlib.util.find_spec("httpx2") is not None and importlib.util.find_spec("brotli") is not None:
+    try:
+        import brotli
+        ver = tuple(int(p) for p in str(getattr(brotli, "__version__", "0")).split(".")[:2] if p.isdigit())
+        if ver < (1, 2):
+            missing.append("Brotli>=1.2.0")
+    except Exception:
+        missing.append("Brotli>=1.2.0")
+
 if missing:
-    print("Installing missing packages:", missing, flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+    print("Installing/upgrading packages:", missing, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", *missing])
 else:
     print("All worker dependencies already present.", flush=True)
 EOF
@@ -82,8 +93,12 @@ if command -v tmux >/dev/null 2>&1; then
   TMUX_NAME="edda_${NODE_NAME//[^a-zA-Z0-9_-]/_}"
   tmux kill-session -t "${TMUX_NAME}" 2>/dev/null || true
   printf -v QUOTED_CMD '%q ' "${CMD[@]}"
+  ENV_PREFIX="HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}'"
+  if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    ENV_PREFIX="${ENV_PREFIX} CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}'"
+  fi
   tmux new-session -d -s "${TMUX_NAME}" \
-    "HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}' CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES:-}' ${QUOTED_CMD} 2>&1 | tee '${LOG_FILE}'"
+    "${ENV_PREFIX} ${QUOTED_CMD} 2>&1 | tee '${LOG_FILE}'"
   echo "[Edda Linux Worker] Running inside tmux session '${TMUX_NAME}'."
   echo "  Attach: tmux attach -t ${TMUX_NAME}"
   echo "  Logs:   tail -f ${LOG_FILE}"
