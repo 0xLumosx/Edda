@@ -449,6 +449,59 @@ function extractCleanTailForPrompt(text, maxChars = 500) {
   return slice.trim();
 }
 
+const PROSE_EXTRACT_MAX_CHARS = 12000;
+const PROSE_EXTRACT_HEAD_CHARS = 9000;
+const PROSE_EXTRACT_TAIL_CHARS = 3000;
+
+export function buildProseExcerptForExtraction(prose) {
+  const text = String(prose || '');
+  if (text.length <= PROSE_EXTRACT_MAX_CHARS) return text;
+  const omitted = text.length - PROSE_EXTRACT_HEAD_CHARS - PROSE_EXTRACT_TAIL_CHARS;
+  return (
+    `${text.slice(0, PROSE_EXTRACT_HEAD_CHARS)}\n\n` +
+    `……（中段省略 ${omitted} 字）……\n\n` +
+    `${text.slice(-PROSE_EXTRACT_TAIL_CHARS)}`
+  );
+}
+
+function stripDialogueForPovDetection(text) {
+  return String(text || '')
+    .replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/g, '')
+    .replace(/[“「『"][^\n]*$/gm, '')
+    .replace(/^[^\n“「『”」』]*[”」』]/gm, '');
+}
+
+export function detectNarrativePovFallback(prose) {
+  const narration = stripDialogueForPovDetection(prose);
+  const compactLen = narration.replace(/\s+/g, '').length;
+  if (compactLen < 60) return '第三人称';
+
+  const firstPersonHits = (narration.match(/我/g) || []).length;
+  if (firstPersonHits >= 3 && (firstPersonHits * 100) / compactLen >= 0.45) {
+    return '第一人称';
+  }
+
+  const secondPersonHits = (narration.match(/你/g) || []).length;
+  if (secondPersonHits >= 4 && (secondPersonHits * 100) / compactLen >= 0.8) {
+    return '第二人称';
+  }
+
+  return '第三人称';
+}
+
+export function normalizeNarrativePov(rawPov, prose) {
+  const cleaned = stripInlineFootnoteMarkers(String(rawPov || '')).trim();
+  if (cleaned) {
+    if (/(?:第一人称|第三人称|第二人称)/.test(cleaned)) {
+      return cleaned.slice(0, 60);
+    }
+    if (/(?:第一视角|1st|我视角)/i.test(cleaned)) return '第一人称';
+    if (/(?:第二视角|2nd)/i.test(cleaned)) return '第二人称';
+    if (/(?:第三视角|3rd|限知视角|全知视角|上帝视角)/i.test(cleaned)) return '第三人称';
+  }
+  return detectNarrativePovFallback(prose);
+}
+
 /**
  * Reverse-engineers raw novel text_cpt chunks into memory-aligned SFT messages pairs
  * matching Edda's 10-chapter writing prompt structure, with per-chunk disk persistence
@@ -599,13 +652,14 @@ export async function synthesizeMemoryAlignedSft({
         role: 'system',
         content:
           '你是资深中文长篇小说编辑。请阅读给定小说片段，严格输出一个合法 JSON 对象（不要任何 Markdown 解释文字），包含字段：\n' +
+          '- "narrativePov": 判断正文叙述人称（仅看引号外叙述正文，不要受人物对话里的“我/你”干扰），必须以「第一人称」「第三人称」或「第二人称」开头，可附简短视角说明（如「第一人称（“我”为值班工程师）」「第三人称（限知视角，围绕周明远）」或直接写「第三人称」）\n' +
           '- "theme": 本片段呼应的核心主旨与底线（20-40字）\n' +
           '- "chapterGoal": 本场核心剧情推进目标（25-50字）\n' +
           '- "forbidden": 本场尚不能提前揭破的悬念或叙事禁区（15-35字，无则留空）\n' +
           '- "characters": 出场角色性格与状态简表（字符串，每人一行：姓名｜性格底线与口癖｜当前处境）\n' +
           '- "foreshadowingNote": 本段呼应/回收或新埋设的关键伏笔一句话（15-40字，无则留空）\n' +
           '- "sceneSummary": 用 60-100 字客观概括本片段发生的关键事实、物品与状态变化（供下一场当前情账本）\n' +
-          '- "sceneOutline": 反向提炼出写这段正文所需的剧情细纲与冲突推进指令（80-160字，不要照抄原句）\n' +
+          '- "sceneOutline": 反向提炼出写这段正文所需的剧情细纲与冲突推进指令（100-220字，覆盖本段从开头到结尾的主要情节点，不要照抄原句）\n' +
           '- "styleNote": 文风特征一句话（15-30字）\n' +
           '注意：所有输出字段中均不要保留或生成 [1]、[2]、注： 等脚注或引用标记。',
       },
@@ -620,7 +674,7 @@ export async function synthesizeMemoryAlignedSft({
           (rollingLedger.length > 0
             ? `【前序事件账本】\n${rollingLedger.slice(-4).join('\n')}\n\n`
             : '') +
-          `【待反向提炼的小说正文片段（第 ${i + 1} 段）】\n${prose.slice(0, 4500)}`,
+          `【待反向提炼的小说正文片段（第 ${i + 1} 段，全文共 ${prose.length} 字）】\n${buildProseExcerptForExtraction(prose)}`,
       },
     ];
 
@@ -663,6 +717,7 @@ export async function synthesizeMemoryAlignedSft({
     const cleanField = (val, fallback = '') =>
       stripInlineFootnoteMarkers(String(val || fallback)).trim();
 
+    const narrativePov = normalizeNarrativePov(parsed?.narrativePov, prose);
     const theme = cleanField(parsed?.theme || bookTheme || '保持叙事连贯与人物动机真实');
     const chapterGoal = cleanField(parsed?.chapterGoal);
     const forbidden = cleanField(parsed?.forbidden);
@@ -684,7 +739,8 @@ export async function synthesizeMemoryAlignedSft({
 
     const sysParts = [
       '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不 OOC。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守指定叙事人称、全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不擅自切换人称或 OOC。',
+      `叙事人称与视角：${narrativePov}`,
       styleNote ? `文风要求：${styleNote}` : '',
       `【全书主旨与不可违背底线】\n${theme}`,
       roadmapLines.length > 0 ? `【本章路线目标与禁区】\n${roadmapLines.join('\n')}` : '',
@@ -696,6 +752,7 @@ export async function synthesizeMemoryAlignedSft({
     const prevTail = i > 0 ? extractCleanTailForPrompt(targetChunks[i - 1], 500) : '';
     const userPrompt =
       (prevTail ? `【上一段末尾衔接】\n${prevTail}\n\n` : '') +
+      `【叙事人称要求】${narrativePov}\n\n` +
       `【本场剧情细纲与指令】\n${sceneOutline}`;
 
     const record = {

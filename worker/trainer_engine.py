@@ -424,6 +424,190 @@ class DpoLoraTrainer(Trainer):
         return (loss, chosen_out) if return_outputs else loss
 
 
+def _percentile(sorted_vals: List[int], q: float) -> int:
+    if not sorted_vals:
+        return 0
+    idx = int(round((len(sorted_vals) - 1) * q))
+    idx = max(0, min(len(sorted_vals) - 1, idx))
+    return sorted_vals[idx]
+
+
+def _resolve_stop_token_ids(tokenizer) -> Tuple[Optional[int], List[int]]:
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    stop_ids: List[int] = []
+    if isinstance(raw_eos, int):
+        stop_ids.append(raw_eos)
+    elif isinstance(raw_eos, (list, tuple)):
+        for x in raw_eos:
+            if isinstance(x, int) and x not in stop_ids:
+                stop_ids.append(x)
+    primary_eos = stop_ids[0] if stop_ids else None
+
+    special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+    for tok in ("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|endoftext|>"):
+        try:
+            tid = tokenizer.convert_tokens_to_ids(tok)
+        except Exception:
+            tid = None
+        if isinstance(tid, int) and tid >= 0 and (not special_ids or tid in special_ids):
+            if tid not in stop_ids:
+                stop_ids.append(tid)
+    return primary_eos, stop_ids
+
+
+def _extract_closing_suffix(raw_ids: List[int], primary_eos: Optional[int], stop_ids: List[int]) -> List[int]:
+    if stop_ids and raw_ids:
+        tail_start = max(0, len(raw_ids) - 4)
+        for idx in range(len(raw_ids) - 1, tail_start - 1, -1):
+            if raw_ids[idx] in stop_ids:
+                return list(raw_ids[idx:])
+    return [primary_eos] if primary_eos is not None else []
+
+
+def _snap_truncated_body(
+    body_ids: List[int],
+    min_keep_len: int,
+    tokenizer,
+    max_lookback_tokens: int = 128,
+) -> List[int]:
+    """
+    Pulls a truncated sequence slightly back to a clean sentence/paragraph boundary
+    (and avoids splitting multi-byte UTF-8 tokens) before re-attaching the EOS suffix.
+    """
+    if len(body_ids) <= min_keep_len:
+        return list(body_ids)
+
+    lookback_floor = max(min_keep_len, len(body_ids) - max_lookback_tokens)
+
+    for pos in range(len(body_ids), lookback_floor, -1):
+        ctx_start = max(0, pos - 6)
+        piece = tokenizer.decode(body_ids[ctx_start:pos], skip_special_tokens=False)
+        if not piece or piece.endswith("\ufffd"):
+            continue
+        stripped = piece.rstrip(" \t")
+        if not stripped:
+            continue
+        if stripped.endswith("\n"):
+            trim_pos = pos
+            while trim_pos > lookback_floor:
+                prev_tok = tokenizer.decode([body_ids[trim_pos - 1]], skip_special_tokens=False)
+                if prev_tok and prev_tok.strip() == "":
+                    trim_pos -= 1
+                else:
+                    break
+            if trim_pos >= min_keep_len:
+                return list(body_ids[:trim_pos])
+            return list(body_ids[:pos])
+        trimmed_quotes = stripped.rstrip("”’」』）)]\"'")
+        if trimmed_quotes and trimmed_quotes[-1] in "。！？!?…":
+            return list(body_ids[:pos])
+
+    for pos in range(len(body_ids), max(min_keep_len, len(body_ids) - 4) - 1, -1):
+        ctx_start = max(0, pos - 6)
+        piece = tokenizer.decode(body_ids[ctx_start:pos], skip_special_tokens=False)
+        if piece and not piece.endswith("\ufffd"):
+            return list(body_ids[:pos])
+
+    return list(body_ids)
+
+
+def _fit_sequence_with_eos(
+    raw_ids: List[int],
+    cutoff_len: int,
+    min_body_len: int,
+    tokenizer,
+    primary_eos: Optional[int],
+    stop_ids: List[int],
+    preserve_chat_suffix: bool = True,
+) -> Tuple[List[int], bool, bool]:
+    """
+    Fits raw_ids within cutoff_len while ensuring the stop/EOS token (<|im_end|> / eos_token_id)
+    is never silently chopped off by truncation.
+    Returns (fitted_ids, was_truncated, eos_preserved).
+    """
+    closing_suffix = (
+        _extract_closing_suffix(raw_ids, primary_eos, stop_ids)
+        if preserve_chat_suffix
+        else ([primary_eos] if primary_eos is not None else [])
+    )
+
+    if len(raw_ids) <= cutoff_len:
+        has_stop = bool(stop_ids) and any(tid in stop_ids for tid in raw_ids[-4:])
+        if not has_stop and closing_suffix:
+            if len(raw_ids) + len(closing_suffix) <= cutoff_len:
+                return list(raw_ids) + closing_suffix, False, True
+            body_limit = cutoff_len - len(closing_suffix)
+            if body_limit < min_body_len:
+                return [], True, False
+            assistant_span = max(0, body_limit - min_body_len)
+            snap_floor = min_body_len + int(assistant_span * 0.75)
+            body_ids = _snap_truncated_body(raw_ids[:body_limit], snap_floor, tokenizer)
+            return body_ids + closing_suffix, True, True
+        return list(raw_ids), False, has_stop
+
+    body_limit = cutoff_len - len(closing_suffix)
+    if body_limit < min_body_len:
+        return [], True, False
+
+    assistant_span = max(0, body_limit - min_body_len)
+    snap_floor = min_body_len + int(assistant_span * 0.75)
+    body_ids = _snap_truncated_body(raw_ids[:body_limit], snap_floor, tokenizer)
+    return body_ids + closing_suffix, True, bool(closing_suffix)
+
+
+def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[str], None]) -> None:
+    if stats.get("mode") == "cpt_packed":
+        log(
+            f"[Dataset] CPT Packing 统计 (cutoff_len={cutoff_len}): "
+            f"原始文本 {stats['raw_docs']} 段 -> 打包 {stats['packed_blocks']} 块 "
+            f"(共 {stats['total_tokens']:,} tokens，无单段截断)"
+        )
+        return
+
+    raw_lengths: List[int] = stats.get("raw_lengths", [])
+    total = int(stats.get("total_checked", len(raw_lengths)))
+    trunc = int(stats.get("truncated_count", 0))
+    eos_saved = int(stats.get("eos_preserved_on_trunc", 0))
+    dropped = int(stats.get("dropped_prompt_too_long", 0))
+    trunc_pct = (100.0 * trunc / total) if total > 0 else 0.0
+
+    if raw_lengths:
+        sorted_lens = sorted(raw_lengths)
+        min_l = sorted_lens[0]
+        p50 = _percentile(sorted_lens, 0.50)
+        p95 = _percentile(sorted_lens, 0.95)
+        max_l = sorted_lens[-1]
+        log(
+            f"[Dataset] Token 长度统计 (cutoff_len={cutoff_len}): "
+            f"共 {total} 条样本 | min={min_l}, p50={p50}, p95={p95}, max={max_l} | "
+            f"超长截断: {trunc}/{total} ({trunc_pct:.1f}%)"
+        )
+
+    if trunc > 0:
+        max_l = max(raw_lengths) if raw_lengths else cutoff_len
+        eos_note = (
+            f"已自动在句末安全截断并保留 {eos_saved} 条样本的 <|im_end|>/EOS 停止符"
+            if eos_saved > 0
+            else "部分样本因提示词本身超长而被跳过"
+        )
+        if trunc_pct >= 20.0:
+            log(
+                f"[Warning] 严重超长截断：{trunc}/{total} 条样本 ({trunc_pct:.1f}%) 超过 cutoffLen={cutoff_len}"
+                f"（最长 {max_l} tokens）。{eos_note}，"
+                f"但仍建议缩短单段切分字数或调高最大序列长度，以免丢失后半段正文对齐。"
+            )
+        else:
+            log(
+                f"[Warning] 检测到 {trunc}/{total} 条样本 ({trunc_pct:.1f}%) 超过 cutoffLen={cutoff_len}"
+                f"（最长 {max_l} tokens），{eos_note}。"
+            )
+
+    if dropped > 0:
+        log(
+            f"[Warning] 已跳过 {dropped} 条因提示词本身超过 cutoffLen={cutoff_len} 而没有正文训练空间的样本。"
+        )
+
+
 def _split_train_val(encoded: List[Dict[str, Any]], val_size: float, seed: int):
     rng = random.Random(seed)
     rng.shuffle(encoded)
@@ -446,34 +630,70 @@ def _build_causal_datasets(
     qwen3_thinking: bool,
     val_size: float,
     seed: int,
-) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset]]:
+) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset], Dict[str, Any]]:
     encoded: List[Dict[str, List[int]]] = []
-    eos_id = tokenizer.eos_token_id
+    primary_eos, stop_ids = _resolve_stop_token_ids(tokenizer)
+    stats: Dict[str, Any] = {
+        "mode": effective_mode,
+        "total_checked": 0,
+        "truncated_count": 0,
+        "eos_preserved_on_trunc": 0,
+        "dropped_prompt_too_long": 0,
+        "raw_lengths": [],
+    }
 
     if effective_mode == "cpt":
         if packing:
             all_ids: List[int] = []
+            raw_docs = 0
             for rec in records:
                 txt = _extract_cpt_text(rec)
                 if not txt:
                     continue
                 ids = tokenizer.encode(txt, add_special_tokens=False)
                 if ids:
+                    raw_docs += 1
                     all_ids.extend(ids)
-                    if eos_id is not None:
-                        all_ids.append(eos_id)
+                    if primary_eos is not None:
+                        all_ids.append(primary_eos)
             for i in range(0, len(all_ids), cutoff_len):
                 chunk = all_ids[i : i + cutoff_len]
                 if len(chunk) >= 16:
                     encoded.append({"input_ids": chunk, "attention_mask": [1] * len(chunk), "labels": list(chunk)})
+            stats = {
+                "mode": "cpt_packed",
+                "raw_docs": raw_docs,
+                "packed_blocks": len(encoded),
+                "total_tokens": len(all_ids),
+                "total_checked": raw_docs,
+                "truncated_count": 0,
+                "eos_preserved_on_trunc": 0,
+                "dropped_prompt_too_long": 0,
+                "raw_lengths": [],
+            }
         else:
             for rec in records:
                 txt = _extract_cpt_text(rec)
                 if not txt:
                     continue
-                ids = tokenizer.encode(txt, truncation=True, max_length=cutoff_len)
-                if eos_id is not None and (not ids or ids[-1] != eos_id) and len(ids) < cutoff_len:
-                    ids.append(eos_id)
+                raw_ids = tokenizer.encode(txt, truncation=False)
+                if len(raw_ids) < 8:
+                    continue
+                stats["total_checked"] += 1
+                stats["raw_lengths"].append(len(raw_ids))
+                ids, was_trunc, eos_ok = _fit_sequence_with_eos(
+                    raw_ids=raw_ids,
+                    cutoff_len=cutoff_len,
+                    min_body_len=8,
+                    tokenizer=tokenizer,
+                    primary_eos=primary_eos,
+                    stop_ids=stop_ids,
+                    preserve_chat_suffix=False,
+                )
+                if was_trunc:
+                    stats["truncated_count"] += 1
+                    if eos_ok:
+                        stats["eos_preserved_on_trunc"] += 1
                 if len(ids) >= 8:
                     encoded.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": list(ids)})
     else:
@@ -491,16 +711,38 @@ def _build_causal_datasets(
                 )
                 prompt_len = len(tokenizer.encode(prompt_text, add_special_tokens=False))
 
-            full_ids = tokenizer.encode(full_text, add_special_tokens=False, truncation=True, max_length=cutoff_len)
-            if len(full_ids) < 8:
+            raw_ids = tokenizer.encode(full_text, add_special_tokens=False, truncation=False)
+            if len(raw_ids) < 8:
                 continue
-            labels = list(full_ids) if prompt_len >= len(full_ids) - 4 else ([-100] * prompt_len + full_ids[prompt_len:])
+            stats["total_checked"] += 1
+            stats["raw_lengths"].append(len(raw_ids))
+
+            min_body_len = (prompt_len + 4) if prompt_msgs else 8
+            full_ids, was_trunc, eos_ok = _fit_sequence_with_eos(
+                raw_ids=raw_ids,
+                cutoff_len=cutoff_len,
+                min_body_len=min_body_len,
+                tokenizer=tokenizer,
+                primary_eos=primary_eos,
+                stop_ids=stop_ids,
+                preserve_chat_suffix=True,
+            )
+            if was_trunc:
+                stats["truncated_count"] += 1
+                if eos_ok and full_ids:
+                    stats["eos_preserved_on_trunc"] += 1
+            if not full_ids or len(full_ids) < 8 or (prompt_msgs and prompt_len >= len(full_ids)):
+                stats["dropped_prompt_too_long"] += 1
+                continue
+
+            labels = [-100] * prompt_len + full_ids[prompt_len:] if prompt_msgs else list(full_ids)
             encoded.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
 
     if not encoded:
-        raise ValueError("数据集中没有解析出可训练的样本，请检查格式或增加文本长度。")
+        raise ValueError("数据集中没有解析出可训练的样本，请检查格式或调高最大序列长度。")
 
-    return _split_train_val(encoded, val_size, seed)
+    train_ds, val_ds = _split_train_val(encoded, val_size, seed)
+    return train_ds, val_ds, stats
 
 
 def _build_dpo_datasets(
@@ -510,8 +752,17 @@ def _build_dpo_datasets(
     qwen3_thinking: bool,
     val_size: float,
     seed: int,
-) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset]]:
+) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset], Dict[str, Any]]:
     encoded: List[Dict[str, List[int]]] = []
+    primary_eos, stop_ids = _resolve_stop_token_ids(tokenizer)
+    stats: Dict[str, Any] = {
+        "mode": "dpo",
+        "total_checked": 0,
+        "truncated_count": 0,
+        "eos_preserved_on_trunc": 0,
+        "dropped_prompt_too_long": 0,
+        "raw_lengths": [],
+    }
     for rec in records:
         extracted = _extract_dpo_sample(rec)
         if not extracted:
@@ -538,9 +789,39 @@ def _build_dpo_datasets(
             enable_thinking=qwen3_thinking,
         )
 
-        c_ids = tokenizer.encode(c_text, add_special_tokens=False, truncation=True, max_length=cutoff_len)
-        r_ids = tokenizer.encode(r_text, add_special_tokens=False, truncation=True, max_length=cutoff_len)
-        if len(c_ids) < 8 or len(r_ids) < 8 or prompt_len >= min(len(c_ids), len(r_ids)) - 2:
+        c_raw_ids = tokenizer.encode(c_text, add_special_tokens=False, truncation=False)
+        r_raw_ids = tokenizer.encode(r_text, add_special_tokens=False, truncation=False)
+        if len(c_raw_ids) < 8 or len(r_raw_ids) < 8:
+            continue
+
+        stats["total_checked"] += 1
+        stats["raw_lengths"].append(max(len(c_raw_ids), len(r_raw_ids)))
+
+        c_ids, c_trunc, c_eos = _fit_sequence_with_eos(
+            raw_ids=c_raw_ids,
+            cutoff_len=cutoff_len,
+            min_body_len=prompt_len + 4,
+            tokenizer=tokenizer,
+            primary_eos=primary_eos,
+            stop_ids=stop_ids,
+            preserve_chat_suffix=True,
+        )
+        r_ids, r_trunc, r_eos = _fit_sequence_with_eos(
+            raw_ids=r_raw_ids,
+            cutoff_len=cutoff_len,
+            min_body_len=prompt_len + 4,
+            tokenizer=tokenizer,
+            primary_eos=primary_eos,
+            stop_ids=stop_ids,
+            preserve_chat_suffix=True,
+        )
+        if c_trunc or r_trunc:
+            stats["truncated_count"] += 1
+            if c_ids and r_ids and (not c_trunc or c_eos) and (not r_trunc or r_eos):
+                stats["eos_preserved_on_trunc"] += 1
+
+        if not c_ids or not r_ids or len(c_ids) < 8 or len(r_ids) < 8 or prompt_len >= min(len(c_ids), len(r_ids)) - 2:
+            stats["dropped_prompt_too_long"] += 1
             continue
 
         encoded.append(
@@ -557,7 +838,8 @@ def _build_dpo_datasets(
     if not encoded:
         raise ValueError("数据集中没有解析出有效的 DPO 偏好对（需要 prompt / chosen / rejected 且不超过截断长度）。")
 
-    return _split_train_val(encoded, val_size, seed)
+    train_ds, val_ds = _split_train_val(encoded, val_size, seed)
+    return train_ds, val_ds, stats
 
 
 class EddaTrainerCallback(TrainerCallback):
@@ -844,7 +1126,7 @@ def _execute_strategy_core(
     tokenizer.padding_side = "right"
 
     if is_dpo:
-        train_ds, val_ds = _build_dpo_datasets(
+        train_ds, val_ds, ds_stats = _build_dpo_datasets(
             records=records,
             tokenizer=tokenizer,
             cutoff_len=cutoff_len,
@@ -861,7 +1143,7 @@ def _execute_strategy_core(
         else:
             effective_mode = "cpt" if (raw_mode == "cpt" or (raw_mode == "auto" and dataset_format == "text_cpt")) else "sft"
 
-        train_ds, val_ds = _build_causal_datasets(
+        train_ds, val_ds, ds_stats = _build_causal_datasets(
             records=records,
             dataset_format=dataset_format,
             effective_mode=effective_mode,
@@ -873,6 +1155,7 @@ def _execute_strategy_core(
             seed=seed,
         )
 
+    _log_dataset_stats(ds_stats, cutoff_len, log)
     log(
         f"[Dataset] Prepared {len(train_ds)} train samples"
         + (f" and {len(val_ds)} validation samples." if val_ds else ".")

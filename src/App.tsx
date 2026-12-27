@@ -46,11 +46,13 @@ export default function App() {
   const [workers, setWorkers] = useState<GpuWorker[]>([]);
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [runs, setRuns] = useState<TrainingRun[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
 
   const [selectedModelId, setSelectedModelId] = useState<string>(DEFAULT_BASE_MODEL);
   const hasManualModelPickRef = useRef(false);
   const [preselectedDatasetId, setPreselectedDatasetId] = useState<string | null>(null);
   const [preselectedResumeAdapterId, setPreselectedResumeAdapterId] = useState<string | null>(null);
+  const [editingQueuedRunId, setEditingQueuedRunId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [datasetsVersion, setDatasetsVersion] = useState(0);
 
@@ -109,7 +111,10 @@ export default function App() {
   const refreshRuns = useCallback(() => {
     api
       .runs()
-      .then((res) => setRuns(res.runs))
+      .then((res) => {
+        setRuns(res.runs);
+        setQueuePaused(Boolean(res.queuePaused));
+      })
       .catch(() => {});
   }, []);
 
@@ -155,6 +160,15 @@ export default function App() {
 
     es.addEventListener('datasets_changed', () => {
       setDatasetsVersion((v) => v + 1);
+    });
+
+    es.addEventListener('queue_state', (e) => {
+      try {
+        const msg = JSON.parse((e as MessageEvent).data);
+        setQueuePaused(Boolean(msg.paused));
+      } catch {
+        // ignore
+      }
     });
 
     es.addEventListener('model_switched', (e) => {
@@ -398,18 +412,31 @@ export default function App() {
 
         {activeTab === 'train' && (
           <TrainView
+            currentUser={user}
             datasetsVersion={datasetsVersion}
             preselectedDatasetId={preselectedDatasetId}
             preselectedResumeAdapterId={preselectedResumeAdapterId}
             onClearPreselectedResume={() => setPreselectedResumeAdapterId(null)}
+            editingQueuedRunId={editingQueuedRunId}
+            onClearEditingQueuedRun={() => setEditingQueuedRunId(null)}
             adapters={modelsData?.adapters || []}
             workers={workers}
+            runs={runs}
+            queuePaused={queuePaused}
+            onQueuePausedChange={setQueuePaused}
+            onRefreshRuns={refreshRuns}
             showToast={showToast}
             onGoDatasets={() => setActiveTab('datasets')}
-            onRunCreated={(runId) => {
-              refreshRuns();
-              setSelectedRunId(runId);
+            onOpenMonitorRun={(runId) => {
+              if (runId) setSelectedRunId(runId);
               setActiveTab('monitor');
+            }}
+            onRunCreated={(runId, openMonitor) => {
+              refreshRuns();
+              if (openMonitor) {
+                setSelectedRunId(runId);
+                setActiveTab('monitor');
+              }
             }}
           />
         )}
@@ -419,6 +446,8 @@ export default function App() {
             currentUser={user}
             workers={workers}
             runs={runs}
+            queuePaused={queuePaused}
+            onQueuePausedChange={setQueuePaused}
             selectedRunId={selectedRunId}
             onSelectRunId={setSelectedRunId}
             onRefreshRuns={refreshRuns}
@@ -432,6 +461,10 @@ export default function App() {
               setPreselectedResumeAdapterId(adapterId);
               setActiveTab('train');
               showToast('已选中该训练版本作为续训起点，选择语料后即可发起继续训练');
+            }}
+            onEditQueuedRun={(runId) => {
+              setEditingQueuedRunId(runId);
+              setActiveTab('train');
             }}
             liveEventCounter={liveEvents}
             showToast={showToast}

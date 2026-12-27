@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
-import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker } from './db.mjs';
+import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker, setSetting } from './db.mjs';
 
 const MAX_TELEMETRY_POINTS = 120;
 const DISCONNECT_GRACE_MS = Math.max(1_000, Number(process.env.EDDA_WORKER_GRACE_MS || 120_000));
@@ -177,7 +177,13 @@ class WorkerHub {
       worker.lastSeenAt = Date.now();
 
       if (type === 'telemetry') {
-        worker.status = String(msg.status || worker.status);
+        const incomingStatus = String(msg.status || worker.status);
+        const inDispatchHandoff = Boolean(
+          worker.activeRunId &&
+            incomingStatus === 'idle' &&
+            Date.now() - Number(worker.dispatchedAt || 0) < 5000
+        );
+        worker.status = inDispatchHandoff ? 'training' : incomingStatus;
         if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
         if (msg.precision) worker.precision = String(msg.precision);
         if (msg.baseModel) worker.baseModel = String(msg.baseModel);
@@ -544,6 +550,7 @@ class WorkerHub {
                   status: 'failed',
                   errorMsg: errMsg,
                 });
+                this.dispatchQueue();
               }
             }, DISCONNECT_GRACE_MS);
 
@@ -693,101 +700,143 @@ class WorkerHub {
     return candidates[0] || null;
   }
 
+  isQueuePaused() {
+    return getSetting('queue_paused', '0') === '1';
+  }
+
+  setQueuePaused(paused) {
+    const next = Boolean(paused);
+    setSetting('queue_paused', next ? '1' : '0');
+    this.broadcastToAll('queue_state', { paused: next });
+    if (!next) {
+      this.dispatchQueue();
+    }
+    return next;
+  }
+
+  hasRunningTraining() {
+    const row = db.prepare("SELECT id FROM training_runs WHERE status = 'running' LIMIT 1").get();
+    return Boolean(row);
+  }
+
   dispatchQueue() {
-    const worker = this.pickTrainingWorker();
-    if (!worker) return;
-    const nextRun = db
-      .prepare("SELECT * FROM training_runs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
-      .get();
-    if (!nextRun) return;
+    if (this.isQueuePaused()) return;
 
-    let dataset = null;
-    if (nextRun.dataset_file_path && fs.existsSync(nextRun.dataset_file_path)) {
-      dataset = {
-        id: nextRun.dataset_id,
-        format: nextRun.dataset_format || 'mixed',
-      };
-    } else {
-      dataset = db.prepare('SELECT * FROM datasets WHERE id = ?').get(nextRun.dataset_id);
-    }
-    if (!dataset) {
-      db.prepare("UPDATE training_runs SET status = 'failed', error_msg = 'Dataset not found', finished_at = ? WHERE id = ?").run(
-        Date.now(),
-        nextRun.id
-      );
-      return;
-    }
+    while (true) {
+      const worker = this.pickTrainingWorker();
+      if (!worker) return;
 
-    const owner = db.prepare('SELECT display_name FROM users WHERE id = ?').get(nextRun.user_id);
+      const nextRun = db
+        .prepare(
+          `SELECT * FROM training_runs
+           WHERE status = 'queued'
+           ORDER BY CASE WHEN queue_order > 0 THEN queue_order ELSE created_at END ASC, created_at ASC
+           LIMIT 1`
+        )
+        .get();
+      if (!nextRun) return;
 
-    worker.activeRunId = nextRun.id;
-    worker.activeRunUserId = nextRun.user_id;
-    worker.activeRunOwnerName = owner?.display_name || null;
-    worker.status = 'training';
-
-    db.prepare("UPDATE training_runs SET status = 'running', worker_id = ?, worker_gpu = ?, started_at = ? WHERE id = ?").run(
-      worker.id,
-      worker.gpuName,
-      Date.now(),
-      nextRun.id
-    );
-
-    const storageConfig = getStorageConfigForWorker();
-    const adapterKey = `edda_${nextRun.id.replace(/^run_/, '')}`;
-    const parsedConfig = JSON.parse(nextRun.config_json || '{}');
-
-    let resumeAdapter = null;
-    if (nextRun.resume_adapter_id) {
-      const parent = db
-        .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
-        .get(nextRun.resume_adapter_id, nextRun.resume_adapter_id);
-      if (!parent) {
-        worker.activeRunId = null;
-        worker.activeRunUserId = null;
-        worker.activeRunOwnerName = null;
-        worker.status = 'idle';
-        const errMsg = '要继续训练的源模型版本已不存在，无法启动任务';
-        db.prepare("UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ? WHERE id = ?").run(
-          errMsg,
-          Date.now(),
-          nextRun.id
-        );
-        this.broadcastToAll('run_update', { runId: nextRun.id, status: 'failed', errorMsg: errMsg });
-        this.broadcastWorkersToAll();
-        return;
+      let dataset = null;
+      if (nextRun.dataset_file_path && fs.existsSync(nextRun.dataset_file_path)) {
+        dataset = {
+          id: nextRun.dataset_id,
+          format: nextRun.dataset_format || 'mixed',
+        };
+      } else {
+        dataset = db.prepare('SELECT * FROM datasets WHERE id = ?').get(nextRun.dataset_id);
       }
-      resumeAdapter = {
-        id: parent.id,
-        name: parent.name,
-        adapterKey: parent.adapter_key,
-        baseModel: parent.base_model,
-        artifactType: parent.artifact_type || 'lora',
-        storageType: parent.storage_type,
-        storageUri: parent.storage_uri,
-      };
-    }
+      if (!dataset) {
+        const errMsg = '所选数据集已不存在，无法启动排队任务';
+        const now = Date.now();
+        db.prepare(
+          "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
+        ).run(errMsg, now, nextRun.id);
+        this._appendRunLog(nextRun.id, `[Queue] ${errMsg}，自动跳过并继续调度下一任务。`);
+        this.broadcastToAll('run_update', {
+          runId: nextRun.id,
+          status: 'failed',
+          errorMsg: errMsg,
+          finishedAt: now,
+        });
+        continue;
+      }
 
-    worker.ws.send(
-      JSON.stringify({
-        type: 'train_start',
+      const parsedConfig = JSON.parse(nextRun.config_json || '{}');
+
+      let resumeAdapter = null;
+      if (nextRun.resume_adapter_id) {
+        const parent = db
+          .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
+          .get(nextRun.resume_adapter_id, nextRun.resume_adapter_id);
+        if (!parent) {
+          const errMsg = '要继续训练的源模型版本已不存在，无法启动任务';
+          const now = Date.now();
+          db.prepare(
+            "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
+          ).run(errMsg, now, nextRun.id);
+          this._appendRunLog(nextRun.id, `[Queue] ${errMsg}，自动跳过并继续调度下一任务。`);
+          this.broadcastToAll('run_update', {
+            runId: nextRun.id,
+            status: 'failed',
+            errorMsg: errMsg,
+            finishedAt: now,
+          });
+          continue;
+        }
+        resumeAdapter = {
+          id: parent.id,
+          name: parent.name,
+          adapterKey: parent.adapter_key,
+          baseModel: parent.base_model,
+          artifactType: parent.artifact_type || 'lora',
+          storageType: parent.storage_type,
+          storageUri: parent.storage_uri,
+        };
+      }
+
+      const owner = db.prepare('SELECT display_name FROM users WHERE id = ?').get(nextRun.user_id);
+      const now = Date.now();
+
+      worker.activeRunId = nextRun.id;
+      worker.activeRunUserId = nextRun.user_id;
+      worker.activeRunOwnerName = owner?.display_name || null;
+      worker.dispatchedAt = now;
+      worker.status = 'training';
+
+      db.prepare(
+        "UPDATE training_runs SET status = 'running', worker_id = ?, worker_gpu = ?, started_at = ? WHERE id = ?"
+      ).run(worker.id, worker.gpuName, now, nextRun.id);
+
+      this._appendRunLog(
+        nextRun.id,
+        `[Queue] 已自动调度至训练节点 ${worker.name} (${worker.gpuName})，开始准备训练...`
+      );
+
+      const storageConfig = getStorageConfigForWorker();
+      const adapterKey = `edda_${nextRun.id.replace(/^run_/, '')}`;
+
+      worker.ws.send(
+        JSON.stringify({
+          type: 'train_start',
+          runId: nextRun.id,
+          datasetId: dataset.id,
+          datasetFormat: dataset.format,
+          baseModel: nextRun.base_model,
+          trainMethod: nextRun.train_method || parsedConfig.trainMethod || 'sft_lora',
+          adapterKey,
+          resumeAdapter,
+          config: parsedConfig,
+          storageConfig,
+        })
+      );
+
+      this.broadcastToAll('run_update', {
         runId: nextRun.id,
-        datasetId: dataset.id,
-        datasetFormat: dataset.format,
-        baseModel: nextRun.base_model,
-        trainMethod: nextRun.train_method || parsedConfig.trainMethod || 'sft_lora',
-        adapterKey,
-        resumeAdapter,
-        config: parsedConfig,
-        storageConfig,
-      })
-    );
-
-    this.broadcastToAll('run_update', {
-      runId: nextRun.id,
-      status: 'running',
-      workerGpu: worker.gpuName,
-    });
-    this.broadcastWorkersToAll();
+        status: 'running',
+        workerGpu: worker.gpuName,
+      });
+      this.broadcastWorkersToAll();
+    }
   }
 
   stopTrainingRun(runId) {

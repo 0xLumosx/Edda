@@ -238,7 +238,7 @@ export const api = {
   },
 
   // Team Training Runs
-  runs: () => request<{ runs: TrainingRun[] }>('/api/runs'),
+  runs: () => request<{ runs: TrainingRun[]; queuePaused: boolean }>('/api/runs'),
   createRun: (payload: {
     datasetId?: string;
     datasetTag?: string;
@@ -247,8 +247,44 @@ export const api = {
     baseModel: string;
     trainMethod: TrainMethod;
     resumeFromAdapterId?: string;
+    enqueueOnly?: boolean;
     config: TrainingConfig;
-  }) => request<{ run: TrainingRun }>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
+  }) =>
+    request<{ run: TrainingRun; queuePaused: boolean }>('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateQueuedRun: (
+    id: string,
+    payload: {
+      datasetId?: string;
+      datasetTag?: string;
+      datasetIds?: string[];
+      name: string;
+      baseModel: string;
+      trainMethod: TrainMethod;
+      resumeFromAdapterId?: string;
+      config: TrainingConfig;
+    }
+  ) =>
+    request<{ run: TrainingRun }>(`/api/runs/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  reorderRunQueue: (payload: {
+    runId?: string;
+    direction?: 'up' | 'down' | 'top' | 'bottom';
+    orderedIds?: string[];
+  }) =>
+    request<{ ok: boolean; orderedIds: string[] }>('/api/runs/reorder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  setRunQueuePaused: (paused: boolean) =>
+    request<{ ok: boolean; queuePaused: boolean }>('/api/runs/queue-control', {
+      method: 'POST',
+      body: JSON.stringify({ paused }),
+    }),
   runDetail: (id: string) => request<RunDetailResponse>(`/api/runs/${id}`),
   stopRun: (id: string) => request<{ ok: boolean; status?: string; stopping?: boolean }>(`/api/runs/${id}/stop`, { method: 'POST' }),
   deleteRun: (id: string, force = false) =>

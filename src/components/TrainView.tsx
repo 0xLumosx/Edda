@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
   CaretDown,
   CaretRight,
   Check,
+  ListPlus,
+  Pause,
+  PencilSimple,
   Play,
   SlidersHorizontal,
   Sparkle,
   Tag,
+  Trash,
   WarningCircle,
+  X,
 } from '@phosphor-icons/react';
 import {
   DEFAULT_BASE_MODEL,
@@ -17,29 +25,60 @@ import {
   TRAIN_METHOD_OPTIONS,
 } from '../data/presets';
 import { api } from '../lib/api';
-import type { DatasetItem, GpuWorker, LoraAdapter, TrainMethod, TrainingConfig } from '../types';
+import type {
+  AuthUser,
+  DatasetItem,
+  GpuWorker,
+  LoraAdapter,
+  TrainMethod,
+  TrainingConfig,
+  TrainingRun,
+} from '../types';
 
 interface TrainViewProps {
+  currentUser: AuthUser;
   datasetsVersion: number;
   preselectedDatasetId: string | null;
   preselectedResumeAdapterId: string | null;
   onClearPreselectedResume: () => void;
+  editingQueuedRunId: string | null;
+  onClearEditingQueuedRun: () => void;
   adapters: LoraAdapter[];
   workers: GpuWorker[];
+  runs: TrainingRun[];
+  queuePaused: boolean;
+  onQueuePausedChange: (paused: boolean) => void;
+  onRefreshRuns: () => void;
   showToast: (msg: string) => void;
-  onRunCreated: (runId: string) => void;
+  onRunCreated: (runId: string, openMonitor: boolean) => void;
+  onOpenMonitorRun: (runId?: string) => void;
   onGoDatasets: () => void;
 }
 
+const METHOD_SHORT_LABELS: Record<string, string> = {
+  sft_lora: 'SFT LoRA',
+  cpt_lora: 'CPT LoRA',
+  dpo_lora: 'DPO LoRA',
+  full_ft: 'Full-FT',
+};
+
 export const TrainView: React.FC<TrainViewProps> = ({
+  currentUser,
   datasetsVersion,
   preselectedDatasetId,
   preselectedResumeAdapterId,
   onClearPreselectedResume,
+  editingQueuedRunId,
+  onClearEditingQueuedRun,
   adapters,
   workers,
+  runs,
+  queuePaused,
+  onQueuePausedChange,
+  onRefreshRuns,
   showToast,
   onRunCreated,
+  onOpenMonitorRun,
   onGoDatasets,
 }) => {
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
@@ -60,7 +99,22 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const [schedMenuOpen, setSchedMenuOpen] = useState(false);
   const [optimMenuOpen, setOptimMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [editingRunId, setEditingRunId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const runningRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
+  const queuedRuns = useMemo(
+    () =>
+      runs
+        .filter((r) => r.status === 'queued')
+        .sort((a, b) => (a.queuePosition ?? 9999) - (b.queuePosition ?? 9999) || a.createdAt - b.createdAt),
+    [runs]
+  );
+  const editingRun = useMemo(
+    () => (editingRunId ? queuedRuns.find((r) => r.id === editingRunId) || null : null),
+    [editingRunId, queuedRuns]
+  );
 
   const dsMenuRef = useRef<HTMLDivElement | null>(null);
   const resumeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -284,8 +338,116 @@ export const TrainView: React.FC<TrainViewProps> = ({
     setCfg((prev) => ({ ...prev, [key]: val }));
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const loadQueuedRunIntoForm = (run: TrainingRun) => {
+    setError(null);
+    setEditingRunId(run.id);
+    setRunName(run.name);
+    setBaseModel(run.baseModel || DEFAULT_BASE_MODEL);
+    const mergedCfg: TrainingConfig = {
+      ...DEFAULT_TRAINING_CONFIG,
+      ...(run.config || {}),
+      trainMethod: (run.trainMethod as TrainMethod) || (run.config?.trainMethod as TrainMethod) || 'sft_lora',
+    };
+    setCfg(mergedCfg);
+
+    if (run.resumeFromAdapterId) {
+      setStartFrom('resume');
+      setResumeAdapterId(run.resumeFromAdapterId);
+    } else {
+      setStartFrom('base');
+      setResumeAdapterId('');
+    }
+
+    const src = run.config?._source;
+    if (src?.mode === 'tag' && src.datasetTag) {
+      setSourceMode('tag');
+      setSelectedTag(src.datasetTag);
+      const keepIds = new Set(src.datasetIds || []);
+      const group = teamTagGroups.find(([t]) => t === src.datasetTag)?.[1] || [];
+      setExcludedTagDatasetIds(
+        keepIds.size > 0 ? group.filter((d) => !keepIds.has(d.id)).map((d) => d.id) : []
+      );
+    } else if (run.datasetId && datasets.some((d) => d.id === run.datasetId)) {
+      setSourceMode('single');
+      setSelectedDatasetId(run.datasetId);
+    }
+  };
+
+  // Handle jump from MonitorView ("修改预设")
+  useEffect(() => {
+    if (!editingQueuedRunId) return;
+    const found = queuedRuns.find((r) => r.id === editingQueuedRunId);
+    if (!found) {
+      onClearEditingQueuedRun();
+      return;
+    }
+    loadQueuedRunIntoForm(found);
+    onClearEditingQueuedRun();
+  }, [editingQueuedRunId, queuedRuns, datasets, onClearEditingQueuedRun]);
+
+  // If the queued run being edited starts running or gets removed, leave edit mode cleanly
+  useEffect(() => {
+    if (editingRunId && !queuedRuns.some((r) => r.id === editingRunId)) {
+      setEditingRunId(null);
+      showToast('正在编辑的排队任务已开始训练或已移出队列，已退出编辑模式');
+    }
+  }, [editingRunId, queuedRuns, showToast]);
+
+  const handleToggleQueuePaused = async () => {
+    setQueueBusy(true);
+    try {
+      const nextPaused = !queuePaused;
+      const res = await api.setRunQueuePaused(nextPaused);
+      onQueuePausedChange(res.queuePaused);
+      onRefreshRuns();
+      showToast(
+        res.queuePaused
+          ? '已暂停自动接续（当前训练不受影响，结束后不会自动启动下一个）'
+          : queuedRuns.length > 0 && runningRuns.length === 0
+            ? '已恢复自动排队，正在拉起队列首位任务'
+            : '已恢复自动接续，上一个训练结束后将自动开始下一个'
+      );
+    } catch (err: any) {
+      showToast(err?.message || '切换队列状态失败');
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const handleReorderQueued = async (runId: string, direction: 'up' | 'down' | 'top') => {
+    setQueueBusy(true);
+    try {
+      await api.reorderRunQueue({ runId, direction });
+      onRefreshRuns();
+    } catch (err: any) {
+      showToast(err?.message || '调整排队顺序失败');
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const handleRemoveQueued = async (run: TrainingRun) => {
+    if (!window.confirm(`确定将排队中的「${run.name}」移出训练队列吗？`)) return;
+    setQueueBusy(true);
+    try {
+      await api.deleteRun(run.id, false);
+      if (editingRunId === run.id) setEditingRunId(null);
+      onRefreshRuns();
+      showToast(`已将「${run.name}」移出训练队列`);
+    } catch (err: any) {
+      showToast(err?.message || '移出队列失败');
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const submitTrainingJob = async ({
+    enqueueOnly = false,
+    openMonitor = true,
+  }: {
+    enqueueOnly?: boolean;
+    openMonitor?: boolean;
+  }) => {
     if (activeTrainingDatasets.length === 0) {
       setError(
         sourceMode === 'tag'
@@ -330,7 +492,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
         (startFrom === 'resume' && selectedResumeAdapter
           ? `${selectedResumeAdapter.name}-续训-${new Date().toTimeString().slice(0, 5).replace(':', '')}`
           : `${defaultLabel}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`);
-      const res = await api.createRun({
+
+      const payload = {
         ...(sourceMode === 'tag'
           ? { datasetTag: selectedTag, datasetIds: activeTrainingDatasets.map((d) => d.id) }
           : { datasetId: activeTrainingDatasets[0].id }),
@@ -341,14 +504,53 @@ export const TrainView: React.FC<TrainViewProps> = ({
           ? { resumeFromAdapterId: selectedResumeAdapter.id }
           : {}),
         config: cfg,
-      });
-      showToast(`训练任务「${res.run.name}」已进入团队调度队列`);
-      onRunCreated(res.run.id);
+      };
+
+      if (editingRunId) {
+        const res = await api.updateQueuedRun(editingRunId, payload);
+        setEditingRunId(null);
+        setRunName('');
+        onRefreshRuns();
+        showToast(`已保存排队预设「${res.run.name}」的修改`);
+        return;
+      }
+
+      const res = await api.createRun({ ...payload, enqueueOnly });
+      onQueuePausedChange(res.queuePaused);
+
+      if (res.run.status === 'running') {
+        showToast(`已立即启动训练任务「${res.run.name}」`);
+      } else if (res.queuePaused) {
+        showToast(
+          `「${res.run.name}」已加入预设队列第 #${res.run.queuePosition || 1} 位（自动拉起已暂停，配好全部任务后可一键启动）`
+        );
+      } else if (runningRuns.length > 0) {
+        showToast(
+          `「${res.run.name}」已排在第 #${res.run.queuePosition || 1} 位，上一个训练结束后将自动开始`
+        );
+      } else {
+        showToast(`「${res.run.name}」已排在第 #${res.run.queuePosition || 1} 位，训练节点就绪后将自动开始`);
+      }
+
+      if (!openMonitor) {
+        setRunName('');
+      }
+      onRunCreated(res.run.id, openMonitor);
     } catch (err: any) {
-      setError(err?.message || '创建训练任务失败');
+      setError(err?.message || (editingRunId ? '保存排队修改失败' : '创建训练任务失败'));
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editingRunId) {
+      await submitTrainingJob({ openMonitor: false });
+      return;
+    }
+    const willQueueNow = runningRuns.length > 0 || queuePaused || onlineTrainWorkers.length === 0;
+    await submitTrainingJob({ enqueueOnly: false, openMonitor: !willQueueNow });
   };
 
   const onlineTrainWorkers = workers.filter((w) => w.role === 'both' || w.role === 'train');
@@ -356,6 +558,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const isFullFt = cfg.trainMethod === 'full_ft';
   const isDpo = cfg.trainMethod === 'dpo_lora';
   const currentMethodMeta = TRAIN_METHOD_OPTIONS.find((m) => m.id === cfg.trainMethod);
+  const willQueueDirectly = runningRuns.length > 0 || queuePaused || onlineTrainWorkers.length === 0;
+  const showQueuePanel = runningRuns.length > 0 || queuedRuns.length > 0 || queuePaused;
 
   return (
     <div className="page-scroll">
@@ -387,6 +591,194 @@ export const TrainView: React.FC<TrainViewProps> = ({
               <WarningCircle size={16} style={{ color: 'var(--status-error)', flexShrink: 0, marginTop: 2 }} />
               <span>{error}</span>
             </div>
+          </div>
+        )}
+
+        {showQueuePanel && (
+          <section className="panel train-queue-panel" aria-label="训练调度队列">
+            <div className="panel-head">
+              <div className="train-queue-head-left">
+                <h2 className="panel-title">训练调度队列</h2>
+                <span className="panel-meta tabular">
+                  {runningRuns.length > 0 ? `${runningRuns.length} 运行中` : '当前空闲'}
+                  {' · '}
+                  {queuedRuns.length} 个待执行
+                  {queuePaused ? ' · 自动接续已暂停' : ' · 前序结束后自动启动'}
+                </span>
+              </div>
+              <div className="toolbar-group">
+                <button
+                  type="button"
+                  className={queuePaused && queuedRuns.length > 0 && runningRuns.length === 0 ? 'btn btn--primary' : 'btn'}
+                  style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                  disabled={queueBusy}
+                  onClick={handleToggleQueuePaused}
+                >
+                  {queuePaused ? <Play size={12} weight="fill" /> : <Pause size={12} weight="fill" />}
+                  <span>
+                    {queuePaused
+                      ? runningRuns.length === 0 && queuedRuns.length > 0
+                        ? '启动队列'
+                        : '恢复自动接续'
+                      : '暂停自动接续'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => onOpenMonitorRun(runningRuns[0]?.id || queuedRuns[0]?.id)}
+                >
+                  查看监测 →
+                </button>
+              </div>
+            </div>
+
+            <div className="train-queue-list">
+              {runningRuns.map((run) => {
+                const pct =
+                  run.totalSteps > 0 ? Math.min(100, Math.round((run.currentStep / run.totalSteps) * 100)) : 0;
+                return (
+                  <div
+                    key={run.id}
+                    className="train-queue-row is-running"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenMonitorRun(run.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenMonitorRun(run.id);
+                      }
+                    }}
+                  >
+                    <div className="train-queue-row-main">
+                      <span className="queue-pos-badge queue-pos-badge--live">
+                        <span className="status-dot status-dot--streaming" />
+                        <span>运行中</span>
+                      </span>
+                      <span className="train-queue-name">{run.name}</span>
+                      <span className="model-tag">{METHOD_SHORT_LABELS[run.trainMethod] || run.trainMethod}</span>
+                      <span className="panel-meta mono tabular">
+                        Step {run.currentStep}/{run.totalSteps || '—'} ({pct}%)
+                        {run.latestLoss != null ? ` · loss ${run.latestLoss.toFixed(3)}` : ''}
+                      </span>
+                    </div>
+                    <div className="train-queue-row-actions">
+                      <span className="panel-meta">{run.datasetName}</span>
+                      <ArrowRight size={13} style={{ color: 'var(--text-muted)' }} />
+                    </div>
+                  </div>
+                );
+              })}
+
+              {queuedRuns.map((run, idx) => {
+                const canManage = run.isOwner || currentUser.role === 'admin';
+                const isEditingThis = editingRunId === run.id;
+                const lrText = run.config?.learningRate != null ? run.config.learningRate.toExponential(1) : '—';
+                const epText =
+                  run.config?.maxSteps && run.config.maxSteps > 0
+                    ? `${run.config.maxSteps} 步`
+                    : `${run.config?.epochs ?? '—'} ep`;
+                return (
+                  <div
+                    key={run.id}
+                    className={`train-queue-row ${isEditingThis ? 'is-editing' : ''}`}
+                  >
+                    <div className="train-queue-row-main">
+                      <span className="queue-pos-badge mono tabular">#{run.queuePosition ?? idx + 1}</span>
+                      <span className="train-queue-name">{run.name}</span>
+                      <span className="model-tag">{METHOD_SHORT_LABELS[run.trainMethod] || run.trainMethod}</span>
+                      <span className="panel-meta mono tabular">
+                        {run.trainMethod !== 'full_ft' && run.config?.loraR ? `r=${run.config.loraR} · ` : ''}
+                        lr {lrText} · {epText} · len {run.config?.cutoffLen ?? 4096}
+                      </span>
+                    </div>
+                    <div className="train-queue-row-actions">
+                      <span className="panel-meta train-queue-ds" title={run.datasetName}>
+                        {run.datasetName}
+                      </span>
+                      {canManage && (
+                        <>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            disabled={queueBusy || idx === 0}
+                            onClick={() => handleReorderQueued(run.id, 'up')}
+                            title="上移一位"
+                            aria-label={`上移 ${run.name}`}
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            disabled={queueBusy || idx === queuedRuns.length - 1}
+                            onClick={() => handleReorderQueued(run.id, 'down')}
+                            title="下移一位"
+                            aria-label={`下移 ${run.name}`}
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            disabled={queueBusy}
+                            onClick={() => loadQueuedRunIntoForm(run)}
+                            title="加载到下方修改预设参数"
+                            aria-label={`编辑 ${run.name}`}
+                          >
+                            <PencilSimple size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            disabled={queueBusy}
+                            onClick={() => handleRemoveQueued(run)}
+                            title="移出队列"
+                            aria-label={`移出 ${run.name}`}
+                          >
+                            <Trash size={13} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {queuedRuns.length === 0 && (
+                <div className="train-queue-empty">
+                  在下方配置好下一轮训练参数后点「加入排队队列」，当前训练结束后会自动衔接执行。
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {editingRun && (
+          <div className="queue-edit-banner" role="status">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <PencilSimple size={15} style={{ flexShrink: 0 }} />
+              <span>
+                正在编辑排队任务 <strong>#{editingRun.queuePosition ?? 1} {editingRun.name}</strong>，修改完成后点击下方「保存排队修改」。
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 26, padding: '0 9px', fontSize: 12, flexShrink: 0 }}
+              onClick={() => {
+                setEditingRunId(null);
+                setRunName('');
+              }}
+            >
+              <X size={12} />
+              <span>取消编辑</span>
+            </button>
           </div>
         )}
 
@@ -1299,14 +1691,75 @@ export const TrainView: React.FC<TrainViewProps> = ({
                   : '请先选择训练数据集'}
               </span>
             </div>
-            <button
-              type="submit"
-              className="btn btn--primary btn--lg"
-              disabled={submitting || activeTrainingDatasets.length === 0}
-            >
-              <Play size={14} weight="fill" />
-              <span>{submitting ? '正在提交…' : '提交训练任务'}</span>
-            </button>
+            <div className="train-submit-actions">
+              {editingRun ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn--lg"
+                    disabled={submitting}
+                    onClick={() => {
+                      setEditingRunId(null);
+                      setRunName('');
+                    }}
+                  >
+                    取消编辑
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn--primary btn--lg"
+                    disabled={submitting || activeTrainingDatasets.length === 0}
+                  >
+                    <Check size={14} weight="bold" />
+                    <span>{submitting ? '正在保存…' : '保存排队修改'}</span>
+                  </button>
+                </>
+              ) : willQueueDirectly ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn--lg"
+                    disabled={submitting || activeTrainingDatasets.length === 0}
+                    onClick={() => submitTrainingJob({ enqueueOnly: false, openMonitor: true })}
+                  >
+                    <span>加入并查看监测</span>
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn--primary btn--lg"
+                    disabled={submitting || activeTrainingDatasets.length === 0}
+                  >
+                    <ListPlus size={15} weight="bold" />
+                    <span>
+                      {submitting
+                        ? '正在入队…'
+                        : `加入排队队列（第 #${queuedRuns.length + 1} 位）`}
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn--lg"
+                    disabled={submitting || activeTrainingDatasets.length === 0}
+                    onClick={() => submitTrainingJob({ enqueueOnly: true, openMonitor: false })}
+                    title="先暂停自动拉起并将本任务加入预设队列，方便连续预设多组任务后再统一启动"
+                  >
+                    <ListPlus size={15} />
+                    <span>先加入队列（暂不启动）</span>
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn--primary btn--lg"
+                    disabled={submitting || activeTrainingDatasets.length === 0}
+                  >
+                    <Play size={14} weight="fill" />
+                    <span>{submitting ? '正在提交…' : '立即开始训练'}</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </form>
       </div>

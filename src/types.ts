@@ -288,6 +288,11 @@ export interface TrainingConfig {
   loggingSteps: number;
   samplePrompt: string;
   sampleSteps: number;
+  _source?: {
+    mode: 'single' | 'tag';
+    datasetTag?: string;
+    datasetIds?: string[];
+  };
 }
 
 export interface TrainingRun {
@@ -305,6 +310,8 @@ export interface TrainingRun {
   workerId: string | null;
   workerGpu: string | null;
   status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed';
+  queueOrder?: number;
+  queuePosition?: number | null;
   config: Partial<TrainingConfig>;
   currentStep: number;
   totalSteps: number;

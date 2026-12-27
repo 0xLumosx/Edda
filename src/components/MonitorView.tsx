@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLineUp,
   ArrowRight,
   ArrowsClockwise,
+  ArrowUp,
   Check,
   Copy,
+  Pause,
+  PencilSimple,
   PenNib,
+  Play,
   Stop,
   TerminalWindow,
   Trash,
@@ -26,12 +32,15 @@ interface MonitorViewProps {
   currentUser: AuthUser;
   workers: GpuWorker[];
   runs: TrainingRun[];
+  queuePaused: boolean;
+  onQueuePausedChange: (paused: boolean) => void;
   selectedRunId: string | null;
   onSelectRunId: (id: string) => void;
   onRefreshRuns: () => void;
   onRefreshModels: () => void;
   onLoadAdapterInWrite: (adapterKey: string) => void;
   onContinueTrainingAdapter: (adapterId: string) => void;
+  onEditQueuedRun: (runId: string) => void;
   liveEventCounter: {
     metric?: { runId: string; item: TrainingMetric };
     log?: { runId: string; item: TrainingLog };
@@ -76,12 +85,15 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   currentUser,
   workers,
   runs,
+  queuePaused,
+  onQueuePausedChange,
   selectedRunId,
   onSelectRunId,
   onRefreshRuns,
   onRefreshModels,
   onLoadAdapterInWrite,
   onContinueTrainingAdapter,
+  onEditQueuedRun,
   liveEventCounter,
   showToast,
 }) => {
@@ -89,13 +101,27 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [clearingQueue, setClearingQueue] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
 
+  const activeRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
+  const queuedRuns = useMemo(
+    () =>
+      runs
+        .filter((r) => r.status === 'queued')
+        .sort((a, b) => (a.queuePosition ?? 9999) - (b.queuePosition ?? 9999) || a.createdAt - b.createdAt),
+    [runs]
+  );
+  const historyRuns = useMemo(
+    () => runs.filter((r) => r.status !== 'running' && r.status !== 'queued'),
+    [runs]
+  );
+
   const activeRunId = useMemo(() => {
     if (selectedRunId && runs.some((r) => r.id === selectedRunId)) return selectedRunId;
-    return runs[0]?.id || null;
-  }, [selectedRunId, runs]);
+    return activeRuns[0]?.id || queuedRuns[0]?.id || runs[0]?.id || null;
+  }, [selectedRunId, runs, activeRuns, queuedRuns]);
 
   const fetchDetail = async (runId: string) => {
     setLoadingDetail(true);
@@ -221,6 +247,46 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       showToast(err?.message || '清理队列失败');
     } finally {
       setClearingQueue(false);
+    }
+  };
+
+  const handleToggleQueuePaused = async () => {
+    setQueueBusy(true);
+    try {
+      const res = await api.setRunQueuePaused(!queuePaused);
+      onQueuePausedChange(res.queuePaused);
+      onRefreshRuns();
+      showToast(
+        res.queuePaused
+          ? '已暂停自动接续（当前训练结束后不会自动拉起下一个任务）'
+          : queuedRuns.length > 0 && activeRuns.length === 0
+            ? '已恢复自动排队，正在拉起队列首位任务'
+            : '已恢复自动接续，上一个训练结束后将自动开始下一个'
+      );
+    } catch (err: any) {
+      showToast(err?.message || '切换队列状态失败');
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+
+  const handleReorderQueued = async (
+    runId: string,
+    direction: 'up' | 'down' | 'top',
+    e?: React.MouseEvent
+  ) => {
+    e?.stopPropagation();
+    setQueueBusy(true);
+    try {
+      await api.reorderRunQueue({ runId, direction });
+      onRefreshRuns();
+      if (direction === 'top') {
+        showToast('已将该任务置顶为下一个优先执行');
+      }
+    } catch (err: any) {
+      showToast(err?.message || '调整排队顺序失败');
+    } finally {
+      setQueueBusy(false);
     }
   };
 
@@ -443,70 +509,222 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               </div>
             </div>
 
+            {(queuedRuns.length > 0 || queuePaused) && (
+              <div className="queue-control-strip">
+                <div className="queue-control-left">
+                  <span
+                    className={`status-dot ${queuePaused ? 'status-dot--warn' : 'status-dot--ok'}`}
+                  />
+                  <span>
+                    {queuePaused
+                      ? `自动接续已暂停 · ${queuedRuns.length} 个待执行`
+                      : `自动接续已开启 · ${queuedRuns.length} 个待执行`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={queuePaused && activeRuns.length === 0 && queuedRuns.length > 0 ? 'btn btn--primary' : 'btn'}
+                  style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                  disabled={queueBusy}
+                  onClick={handleToggleQueuePaused}
+                >
+                  {queuePaused ? <Play size={11} weight="fill" /> : <Pause size={11} weight="fill" />}
+                  <span>
+                    {queuePaused
+                      ? activeRuns.length === 0 && queuedRuns.length > 0
+                        ? '启动队列'
+                        : '恢复'
+                      : '暂停'}
+                  </span>
+                </button>
+              </div>
+            )}
+
             {runs.length === 0 ? (
               <div className="empty-inline">
                 尚无训练记录。前往「训练」发起一次微调后，所有曲线、日志与试写演化会在此实时展示。
               </div>
             ) : (
               <div className="run-list">
-                {runs.map((r) => {
-                  const st = STATUS_META[r.status] || { label: r.status, dot: '' };
-                  const isAct = r.id === activeRunId;
-                  const canDel = r.isOwner || currentUser.role === 'admin';
-                  return (
-                    <div
-                      key={r.id}
-                      role="button"
-                      tabIndex={0}
-                      className={`run-item ${isAct ? 'is-active' : ''}`}
-                      onClick={() => onSelectRunId(r.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onSelectRunId(r.id);
-                        }
-                      }}
-                    >
-                      <div className="run-item-top">
-                        <span className="run-item-name">
-                          <span className={`status-dot ${st.dot}`} />
-                          <span>{r.name}</span>
-                        </span>
-                        {canDel && (
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={(e) => handleDeleteRun(r, e)}
-                            aria-label={`删除 ${r.name}`}
-                            title={
-                              r.status === 'running'
-                                ? '强制停止并删除任务'
-                                : r.status === 'queued'
-                                  ? '移出训练队列'
-                                  : '删除训练记录'
-                            }
-                          >
-                            <Trash size={13} />
-                          </button>
-                        )}
-                      </div>
-                      <div className="run-item-sub">
-                        <span>{r.ownerName || '协作者'}</span>
-                        <span>·</span>
-                        <span>{METHOD_LABELS[r.trainMethod] || r.trainMethod}</span>
-                        <span>·</span>
-                        <span>{st.label}</span>
-                        {r.latestLoss != null && (
-                          <>
-                            <span>·</span>
-                            <span className="mono">loss {r.latestLoss.toFixed(3)}</span>
-                          </>
-                        )}
-                      </div>
+                {(activeRuns.length > 0 || queuedRuns.length > 0) && (
+                  <>
+                    <div className="run-group-label">
+                      进行中与待执行队列（{activeRuns.length + queuedRuns.length}）
                     </div>
-                  );
-                })}
+                    {[...activeRuns, ...queuedRuns].map((r) => {
+                      const st = STATUS_META[r.status] || { label: r.status, dot: '' };
+                      const isAct = r.id === activeRunId;
+                      const canDel = r.isOwner || currentUser.role === 'admin';
+                      const qIdx = r.status === 'queued' ? queuedRuns.findIndex((q) => q.id === r.id) : -1;
+                      return (
+                        <div
+                          key={r.id}
+                          role="button"
+                          tabIndex={0}
+                          className={`run-item ${isAct ? 'is-active' : ''}`}
+                          onClick={() => onSelectRunId(r.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectRunId(r.id);
+                            }
+                          }}
+                        >
+                          <div className="run-item-top">
+                            <span className="run-item-name">
+                              {r.status === 'queued' ? (
+                                <span className="queue-pos-badge mono tabular">
+                                  #{r.queuePosition ?? qIdx + 1}
+                                </span>
+                              ) : (
+                                <span className={`status-dot ${st.dot}`} />
+                              )}
+                              <span>{r.name}</span>
+                            </span>
+                            {canDel && (
+                              <div className="run-item-tools" onClick={(e) => e.stopPropagation()}>
+                                {r.status === 'queued' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      style={{ width: 22, height: 22 }}
+                                      disabled={queueBusy || qIdx <= 0}
+                                      onClick={(e) => handleReorderQueued(r.id, 'up', e)}
+                                      aria-label={`上移 ${r.name}`}
+                                      title="上移一位"
+                                    >
+                                      <ArrowUp size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      style={{ width: 22, height: 22 }}
+                                      disabled={queueBusy || qIdx === queuedRuns.length - 1}
+                                      onClick={(e) => handleReorderQueued(r.id, 'down', e)}
+                                      aria-label={`下移 ${r.name}`}
+                                      title="下移一位"
+                                    >
+                                      <ArrowDown size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      style={{ width: 22, height: 22 }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onEditQueuedRun(r.id);
+                                      }}
+                                      aria-label={`修改预设 ${r.name}`}
+                                      title="修改预设参数"
+                                    >
+                                      <PencilSimple size={12} />
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ width: 22, height: 22 }}
+                                  onClick={(e) => handleDeleteRun(r, e)}
+                                  aria-label={`删除 ${r.name}`}
+                                  title={
+                                    r.status === 'running'
+                                      ? '强制停止并删除任务'
+                                      : '移出训练队列'
+                                  }
+                                >
+                                  <Trash size={12} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="run-item-sub">
+                            <span>{r.ownerName || '协作者'}</span>
+                            <span>·</span>
+                            <span>{METHOD_LABELS[r.trainMethod] || r.trainMethod}</span>
+                            <span>·</span>
+                            <span>
+                              {r.status === 'queued'
+                                ? queuePaused
+                                  ? '已暂停排队'
+                                  : '待自动启动'
+                                : st.label}
+                            </span>
+                            {r.latestLoss != null && (
+                              <>
+                                <span>·</span>
+                                <span className="mono">loss {r.latestLoss.toFixed(3)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+
+                {historyRuns.length > 0 && (
+                  <>
+                    {(activeRuns.length > 0 || queuedRuns.length > 0) && (
+                      <div className="run-group-label" style={{ marginTop: 8 }}>
+                        历史记录（{historyRuns.length}）
+                      </div>
+                    )}
+                    {historyRuns.map((r) => {
+                      const st = STATUS_META[r.status] || { label: r.status, dot: '' };
+                      const isAct = r.id === activeRunId;
+                      const canDel = r.isOwner || currentUser.role === 'admin';
+                      return (
+                        <div
+                          key={r.id}
+                          role="button"
+                          tabIndex={0}
+                          className={`run-item ${isAct ? 'is-active' : ''}`}
+                          onClick={() => onSelectRunId(r.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectRunId(r.id);
+                            }
+                          }}
+                        >
+                          <div className="run-item-top">
+                            <span className="run-item-name">
+                              <span className={`status-dot ${st.dot}`} />
+                              <span>{r.name}</span>
+                            </span>
+                            {canDel && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => handleDeleteRun(r, e)}
+                                aria-label={`删除 ${r.name}`}
+                                title="删除训练记录"
+                              >
+                                <Trash size={13} />
+                              </button>
+                            )}
+                          </div>
+                          <div className="run-item-sub">
+                            <span>{r.ownerName || '协作者'}</span>
+                            <span>·</span>
+                            <span>{METHOD_LABELS[r.trainMethod] || r.trainMethod}</span>
+                            <span>·</span>
+                            <span>{st.label}</span>
+                            {r.latestLoss != null && (
+                              <>
+                                <span>·</span>
+                                <span className="mono">loss {r.latestLoss.toFixed(3)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
               </div>
             )}
           </section>
@@ -558,6 +776,31 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     </div>
 
                     <div className="run-detail-actions">
+                      {runObj.status === 'queued' && canStopRun && (runObj.queuePosition ?? 1) > 1 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={queueBusy}
+                          onClick={() => handleReorderQueued(runObj.id, 'top')}
+                          title="移至队列首位，当前训练结束后优先启动"
+                        >
+                          <ArrowLineUp size={14} />
+                          <span>优先下一个</span>
+                        </button>
+                      )}
+
+                      {runObj.status === 'queued' && canStopRun && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => onEditQueuedRun(runObj.id)}
+                          title="在训练配置页修改此排队任务的预设参数"
+                        >
+                          <PencilSimple size={14} />
+                          <span>修改预设</span>
+                        </button>
+                      )}
+
                       {(runObj.status === 'running' || runObj.status === 'queued') && canStopRun && (
                         <button
                           type="button"
@@ -652,6 +895,74 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                       <div className="progress-fill" style={{ width: `${progressPct}%` }} />
                     </div>
                   </div>
+
+                  {runObj.status === 'queued' && (
+                    <>
+                      <div className="queue-wait-banner">
+                        <div className="queue-wait-text">
+                          <span className="queue-pos-badge mono tabular">
+                            #{runObj.queuePosition ?? 1}
+                          </span>
+                          <span>
+                            {queuePaused
+                              ? '自动排队已暂停，恢复后将在训练节点空闲时按序自动开始训练。'
+                              : activeRuns.length > 0
+                                ? `等待当前运行任务「${activeRuns[0].name}」结束后自动开始训练。`
+                                : '等待在线训练节点空闲或上线后自动开始训练。'}
+                          </span>
+                        </div>
+                        {queuePaused && (
+                          <button
+                            type="button"
+                            className="btn btn--primary"
+                            style={{ height: 26, padding: '0 10px', fontSize: 12, flexShrink: 0 }}
+                            disabled={queueBusy}
+                            onClick={handleToggleQueuePaused}
+                          >
+                            <Play size={11} weight="fill" />
+                            <span>{activeRuns.length === 0 ? '立即启动队列' : '恢复自动接续'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="preset-summary-grid">
+                        <div className="metric-kv">
+                          <span>精度 / 长度</span>
+                          <strong className="mono">
+                            {String(runObj.config?.precision || '4bit').toUpperCase()} · cutoff{' '}
+                            {runObj.config?.cutoffLen ?? 4096}
+                          </strong>
+                        </div>
+                        <div className="metric-kv">
+                          <span>学习率 / 调度</span>
+                          <strong className="mono">
+                            {runObj.config?.learningRate != null
+                              ? runObj.config.learningRate.toExponential(1)
+                              : '—'}{' '}
+                            · {runObj.config?.lrScheduler || 'cosine'}
+                          </strong>
+                        </div>
+                        <div className="metric-kv">
+                          <span>轮次 / Batch</span>
+                          <strong className="mono">
+                            {runObj.config?.maxSteps && runObj.config.maxSteps > 0
+                              ? `${runObj.config.maxSteps} 步`
+                              : `${runObj.config?.epochs ?? '—'} epochs`}{' '}
+                            · BS {(runObj.config?.batchSize || 1) * (runObj.config?.gradAccum || 1)}
+                          </strong>
+                        </div>
+                        {runObj.trainMethod !== 'full_ft' && (
+                          <div className="metric-kv">
+                            <span>LoRA 结构</span>
+                            <strong className="mono">
+                              r={runObj.config?.loraR ?? 16} · α={runObj.config?.loraAlpha ?? 32} · dropout{' '}
+                              {runObj.config?.loraDropout ?? 0.05}
+                            </strong>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
 
                   {runObj.errorMsg && (
                     <div className="error-card" style={{ marginTop: 12, marginBottom: 0 }}>

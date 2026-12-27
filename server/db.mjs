@@ -216,6 +216,7 @@ ensureColumn('training_runs', 'dataset_file_path', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('training_runs', 'dataset_format', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('training_runs', 'resume_adapter_id', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('training_runs', 'resume_adapter_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('training_runs', 'queue_order', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('lora_adapters', 'artifact_type', "TEXT NOT NULL DEFAULT 'lora'");
 ensureColumn('lora_adapters', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 
@@ -264,6 +265,9 @@ if (!getSetting('editor_api_base_url')) {
 }
 if (!getSetting('editor_api_model')) {
   setSetting('editor_api_model', process.env.EDDA_EDITOR_API_MODEL || 'deepseek-chat');
+}
+if (!getSetting('queue_paused')) {
+  setSetting('queue_paused', '0');
 }
 if (!getSetting('editor_api_key') && process.env.EDDA_EDITOR_API_KEY) {
   setSetting('editor_api_key', process.env.EDDA_EDITOR_API_KEY);

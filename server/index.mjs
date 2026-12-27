@@ -185,7 +185,176 @@ function mapChapterRow(row) {
   };
 }
 
-function mapRunRow(row, currentUserId) {
+function getOrderedQueuedRunIds() {
+  return db
+    .prepare(
+      `SELECT id FROM training_runs
+       WHERE status = 'queued'
+       ORDER BY CASE WHEN queue_order > 0 THEN queue_order ELSE created_at END ASC, created_at ASC`
+    )
+    .all()
+    .map((r) => r.id);
+}
+
+function buildQueuePositionMap() {
+  const map = new Map();
+  const ids = getOrderedQueuedRunIds();
+  ids.forEach((id, idx) => map.set(id, idx + 1));
+  return map;
+}
+
+function normalizeQueueOrders(orderedIds) {
+  const stmt = db.prepare("UPDATE training_runs SET queue_order = ? WHERE id = ? AND status = 'queued'");
+  orderedIds.forEach((id, idx) => {
+    stmt.run((idx + 1) * 10, id);
+  });
+}
+
+function resolveTrainingRunSubmission(body, runId) {
+  const datasetTag = String(body.datasetTag || '').trim();
+  const rawIds = Array.isArray(body.datasetIds)
+    ? [...new Set(body.datasetIds.map((x) => String(x || '').trim()).filter(Boolean))]
+    : [];
+
+  let selectedRows = [];
+  if (rawIds.length > 0) {
+    for (const id of rawIds) {
+      const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(id);
+      if (row && row.file_path && fs.existsSync(row.file_path)) selectedRows.push(row);
+    }
+  } else if (datasetTag) {
+    const tagLower = datasetTag.toLowerCase();
+    const allRows = db.prepare('SELECT * FROM datasets ORDER BY created_at ASC').all();
+    selectedRows = allRows.filter((row) => {
+      if (!row.file_path || !fs.existsSync(row.file_path)) return false;
+      const tags = safeParseJson(row.tags_json || '[]', []);
+      return tags.some((t) => String(t).trim().toLowerCase() === tagLower);
+    });
+  } else if (body.datasetId) {
+    const single = db.prepare('SELECT * FROM datasets WHERE id = ?').get(body.datasetId);
+    if (single && single.file_path && fs.existsSync(single.file_path)) {
+      selectedRows = [single];
+    }
+  }
+
+  if (selectedRows.length === 0) {
+    return {
+      errorStatus: 400,
+      error: datasetTag ? `标签「${datasetTag}」下没有可用数据集` : '请选择一个有效的数据集',
+    };
+  }
+
+  const cfg = body.config && typeof body.config === 'object' ? { ...body.config } : {};
+  const rawMethod = String(body.trainMethod || cfg.trainMethod || 'sft_lora').trim();
+  const trainMethod = ALLOWED_TRAIN_METHODS.has(rawMethod) ? rawMethod : 'sft_lora';
+  cfg.trainMethod = trainMethod;
+
+  if (trainMethod === 'dpo_lora') {
+    const nonDpo = selectedRows.filter((r) => r.format !== 'dpo_preference');
+    if (nonDpo.length > 0) {
+      return {
+        errorStatus: 400,
+        error: `DPO 偏好对齐训练要求所选数据集均为 dpo_preference 格式（发现不匹配：${nonDpo
+          .slice(0, 3)
+          .map((r) => r.name)
+          .join('、')}）`,
+      };
+    }
+  }
+
+  if (trainMethod === 'full_ft') {
+    const storageCfg = getStorageConfigForWorker();
+    const allowLocalCache = Boolean(cfg.allowLocalFullModelCache);
+    if (storageCfg.mode === 'local' && !allowLocalCache) {
+      return {
+        errorStatus: 400,
+        error:
+          '全参数微调产物高达数十 GB，不能上传至控制面本地磁盘。请先在「节点与权限」配置 S3/OSS、Hugging Face 私有库或共享目录（shared_fs），或在训练页勾选“仅保存在训练卡本地缓存（单卡模式）”。',
+      };
+    }
+  }
+
+  let baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
+  let resumeAdapterId = '';
+  let resumeAdapterName = '';
+  const rawResumeRef = String(body.resumeFromAdapterId || cfg.resumeFromAdapterId || '').trim();
+  if (rawResumeRef) {
+    const parentAdapter = db
+      .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
+      .get(rawResumeRef, rawResumeRef);
+    if (!parentAdapter) {
+      return { errorStatus: 404, error: '要继续训练的源模型版本不存在或已被删除' };
+    }
+    const parentArtifactType = parentAdapter.artifact_type || 'lora';
+    if (trainMethod === 'full_ft' && parentArtifactType !== 'full') {
+      return {
+        errorStatus: 400,
+        error: '全参数微调仅支持在全参版本上继续训练；要在 LoRA 版本上继续训练，请选择 SFT / CPT / DPO LoRA',
+      };
+    }
+    resumeAdapterId = parentAdapter.id;
+    resumeAdapterName = parentAdapter.name;
+    baseModel = parentAdapter.base_model || baseModel;
+    cfg.resumeFromAdapterId = parentAdapter.id;
+    cfg.resumeFromAdapterName = parentAdapter.name;
+  } else {
+    delete cfg.resumeFromAdapterId;
+    delete cfg.resumeFromAdapterName;
+  }
+
+  cfg._source = {
+    mode: datasetTag || rawIds.length > 1 ? 'tag' : 'single',
+    datasetTag: datasetTag || '',
+    datasetIds: selectedRows.map((r) => r.id),
+  };
+
+  let effectiveDatasetId = selectedRows[0].id;
+  let effectiveDatasetName = selectedRows[0].name;
+  let effectiveDatasetPath = '';
+  let effectiveDatasetFormat = selectedRows[0].format;
+
+  if (selectedRows.length > 1) {
+    const mergedLines = [];
+    for (const row of selectedRows) {
+      const raw = fs.readFileSync(row.file_path, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) mergedLines.push(trimmed);
+      }
+    }
+    if (mergedLines.length === 0) {
+      return { errorStatus: 400, error: '合并后的数据集为空，无法发起训练' };
+    }
+    const mergedPath = path.join(DATASETS_DIR, `run_merged_${runId}.jsonl`);
+    fs.writeFileSync(mergedPath, mergedLines.join('\n') + '\n', 'utf8');
+
+    const distinctFormats = new Set(selectedRows.map((r) => r.format));
+    effectiveDatasetId = `merged_${runId}`;
+    effectiveDatasetPath = mergedPath;
+    effectiveDatasetFormat = distinctFormats.size === 1 ? [...distinctFormats][0] : 'mixed';
+    effectiveDatasetName = datasetTag
+      ? `#${datasetTag}（${selectedRows.length} 份合并 · ${mergedLines.length} 条）`
+      : `${selectedRows[0].name} 等 ${selectedRows.length} 份合并（${mergedLines.length} 条）`;
+  }
+
+  const runName = String(body.name || `${effectiveDatasetName}-${trainMethod}`).trim().slice(0, 80);
+
+  return {
+    runName,
+    baseModel,
+    trainMethod,
+    resumeAdapterId,
+    resumeAdapterName,
+    effectiveDatasetId,
+    effectiveDatasetName,
+    effectiveDatasetPath,
+    effectiveDatasetFormat,
+    cfg,
+  };
+}
+
+function mapRunRow(row, currentUserId, queuePosMap = null) {
+  const posMap = queuePosMap || (row.status === 'queued' ? buildQueuePositionMap() : null);
   return {
     id: row.id,
     userId: row.user_id,
@@ -201,6 +370,8 @@ function mapRunRow(row, currentUserId) {
     workerId: row.worker_id,
     workerGpu: row.worker_gpu,
     status: row.status,
+    queueOrder: Number(row.queue_order || 0),
+    queuePosition: row.status === 'queued' && posMap ? (posMap.get(row.id) ?? null) : null,
     config: safeParseJson(row.config_json || '{}', {}),
     currentStep: row.current_step,
     totalSteps: row.total_steps,
@@ -471,6 +642,7 @@ const server = http.createServer(async (req, res) => {
         });
         workerHub.addSseClient(user.id, res);
         res.write(`event: workers\ndata: ${JSON.stringify(workerHub.getPublicWorkers(user.id))}\n\n`);
+        res.write(`event: queue_state\ndata: ${JSON.stringify({ paused: workerHub.isQueuePaused() })}\n\n`);
         const hb = setInterval(() => {
           if (!res.writableEnded) res.write(': ping\n\n');
         }, 20_000);
@@ -1333,153 +1505,125 @@ const server = http.createServer(async (req, res) => {
              ORDER BY r.created_at DESC LIMIT 80`
           )
           .all();
-        return sendJson(res, 200, { runs: rows.map((r) => mapRunRow(r, user.id)) });
+        const queuePosMap = buildQueuePositionMap();
+        return sendJson(res, 200, {
+          runs: rows.map((r) => mapRunRow(r, user.id, queuePosMap)),
+          queuePaused: workerHub.isQueuePaused(),
+        });
+      }
+
+      if (pathname === '/api/runs/queue-control' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const paused = workerHub.setQueuePaused(Boolean(body.paused));
+        return sendJson(res, 200, { ok: true, queuePaused: paused });
+      }
+
+      if (pathname === '/api/runs/reorder' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const queuedRows = db
+          .prepare(
+            `SELECT id, user_id FROM training_runs
+             WHERE status = 'queued'
+             ORDER BY CASE WHEN queue_order > 0 THEN queue_order ELSE created_at END ASC, created_at ASC`
+          )
+          .all();
+        if (queuedRows.length <= 1) {
+          return sendJson(res, 200, { ok: true, orderedIds: queuedRows.map((r) => r.id) });
+        }
+
+        const currentIds = queuedRows.map((r) => r.id);
+        let nextIds = [...currentIds];
+
+        if (Array.isArray(body.orderedIds) && body.orderedIds.length > 0) {
+          const validSet = new Set(currentIds);
+          const requested = body.orderedIds.map((x) => String(x || '').trim()).filter((id) => validSet.has(id));
+          if (user.role !== 'admin') {
+            const ownerMap = new Map(queuedRows.map((r) => [r.id, r.user_id]));
+            const changed = requested.some((id, idx) => currentIds[idx] !== id && ownerMap.get(id) !== user.id);
+            if (changed) {
+              return sendJson(res, 403, { error: '仅任务发起人或管理员可调整排队顺序' });
+            }
+          }
+          const seen = new Set(requested);
+          nextIds = [...requested, ...currentIds.filter((id) => !seen.has(id))];
+        } else if (body.runId && body.direction) {
+          const runId = String(body.runId).trim();
+          const idx = currentIds.indexOf(runId);
+          if (idx === -1) {
+            return sendJson(res, 404, { error: '该任务当前不在排队队列中' });
+          }
+          const targetRow = queuedRows[idx];
+          if (user.role !== 'admin' && targetRow.user_id !== user.id) {
+            return sendJson(res, 403, { error: '仅任务发起人或管理员可调整该任务的排队顺序' });
+          }
+          const dir = String(body.direction);
+          nextIds.splice(idx, 1);
+          if (dir === 'top') {
+            nextIds.unshift(runId);
+          } else if (dir === 'bottom') {
+            nextIds.push(runId);
+          } else if (dir === 'up') {
+            nextIds.splice(Math.max(0, idx - 1), 0, runId);
+          } else if (dir === 'down') {
+            nextIds.splice(Math.min(nextIds.length, idx + 1), 0, runId);
+          } else {
+            return sendJson(res, 400, { error: '不支持的排序方向' });
+          }
+        } else {
+          return sendJson(res, 400, { error: '缺少排序参数' });
+        }
+
+        normalizeQueueOrders(nextIds);
+        workerHub.broadcastToAll('run_update', { action: 'reordered', orderedIds: nextIds });
+        return sendJson(res, 200, { ok: true, orderedIds: nextIds });
       }
 
       if (pathname === '/api/runs' && method === 'POST') {
         const body = await readJsonBody(req);
-        const datasetTag = String(body.datasetTag || '').trim();
-        const rawIds = Array.isArray(body.datasetIds)
-          ? [...new Set(body.datasetIds.map((x) => String(x || '').trim()).filter(Boolean))]
-          : [];
-
-        let selectedRows = [];
-        if (rawIds.length > 0) {
-          for (const id of rawIds) {
-            const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(id);
-            if (row && row.file_path && fs.existsSync(row.file_path)) selectedRows.push(row);
-          }
-        } else if (datasetTag) {
-          const tagLower = datasetTag.toLowerCase();
-          const allRows = db.prepare('SELECT * FROM datasets ORDER BY created_at ASC').all();
-          selectedRows = allRows.filter((row) => {
-            if (!row.file_path || !fs.existsSync(row.file_path)) return false;
-            const tags = safeParseJson(row.tags_json || '[]', []);
-            return tags.some((t) => String(t).trim().toLowerCase() === tagLower);
-          });
-        } else if (body.datasetId) {
-          const single = db.prepare('SELECT * FROM datasets WHERE id = ?').get(body.datasetId);
-          if (single && single.file_path && fs.existsSync(single.file_path)) {
-            selectedRows = [single];
-          }
-        }
-
-        if (selectedRows.length === 0) {
-          return sendJson(res, 400, {
-            error: datasetTag ? `标签「${datasetTag}」下没有可用数据集` : '请选择一个有效的数据集',
-          });
-        }
-
-        const cfg = body.config && typeof body.config === 'object' ? { ...body.config } : {};
-        const rawMethod = String(body.trainMethod || cfg.trainMethod || 'sft_lora').trim();
-        const trainMethod = ALLOWED_TRAIN_METHODS.has(rawMethod) ? rawMethod : 'sft_lora';
-        cfg.trainMethod = trainMethod;
-
-        if (trainMethod === 'dpo_lora') {
-          const nonDpo = selectedRows.filter((r) => r.format !== 'dpo_preference');
-          if (nonDpo.length > 0) {
-            return sendJson(res, 400, {
-              error: `DPO 偏好对齐训练要求所选数据集均为 dpo_preference 格式（发现不匹配：${nonDpo
-                .slice(0, 3)
-                .map((r) => r.name)
-                .join('、')}）`,
-            });
-          }
-        }
-
-        if (trainMethod === 'full_ft') {
-          const storageCfg = getStorageConfigForWorker();
-          const allowLocalCache = Boolean(cfg.allowLocalFullModelCache);
-          if (storageCfg.mode === 'local' && !allowLocalCache) {
-            return sendJson(res, 400, {
-              error:
-                '全参数微调产物高达数十 GB，不能上传至控制面本地磁盘。请先在「节点与权限」配置 S3/OSS、Hugging Face 私有库或共享目录（shared_fs），或在训练页勾选“仅保存在训练卡本地缓存（单卡模式）”。',
-            });
-          }
-        }
-
         const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-        let baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
+        const resolved = resolveTrainingRunSubmission(body, runId);
+        if (resolved.error) {
+          return sendJson(res, resolved.errorStatus || 400, { error: resolved.error });
+        }
+
         const now = Date.now();
-
-        let resumeAdapterId = '';
-        let resumeAdapterName = '';
-        const rawResumeRef = String(body.resumeFromAdapterId || cfg.resumeFromAdapterId || '').trim();
-        if (rawResumeRef) {
-          const parentAdapter = db
-            .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
-            .get(rawResumeRef, rawResumeRef);
-          if (!parentAdapter) {
-            return sendJson(res, 404, { error: '要继续训练的源模型版本不存在或已被删除' });
-          }
-          const parentArtifactType = parentAdapter.artifact_type || 'lora';
-          if (trainMethod === 'full_ft' && parentArtifactType !== 'full') {
-            return sendJson(res, 400, {
-              error: '全参数微调仅支持在全参版本上继续训练；要在 LoRA 版本上继续训练，请选择 SFT / CPT / DPO LoRA',
-            });
-          }
-          resumeAdapterId = parentAdapter.id;
-          resumeAdapterName = parentAdapter.name;
-          baseModel = parentAdapter.base_model || baseModel;
-          cfg.resumeFromAdapterId = parentAdapter.id;
-          cfg.resumeFromAdapterName = parentAdapter.name;
-        } else {
-          delete cfg.resumeFromAdapterId;
-          delete cfg.resumeFromAdapterName;
+        const enqueueOnly = Boolean(body.enqueueOnly);
+        // When GPU is idle and user explicitly chooses "enqueue without starting", pause auto-dispatch
+        // so they can stage multiple presets and start when ready. If a run is already active, keep
+        // auto-dispatch enabled so this preset launches automatically once the active run finishes.
+        if (enqueueOnly && !workerHub.hasRunningTraining() && !workerHub.isQueuePaused()) {
+          workerHub.setQueuePaused(true);
         }
 
-        let effectiveDatasetId = selectedRows[0].id;
-        let effectiveDatasetName = selectedRows[0].name;
-        let effectiveDatasetPath = '';
-        let effectiveDatasetFormat = selectedRows[0].format;
-
-        if (selectedRows.length > 1) {
-          const mergedLines = [];
-          for (const row of selectedRows) {
-            const raw = fs.readFileSync(row.file_path, 'utf8');
-            for (const line of raw.split(/\r?\n/)) {
-              const trimmed = line.trim();
-              if (trimmed) mergedLines.push(trimmed);
-            }
-          }
-          if (mergedLines.length === 0) {
-            return sendJson(res, 400, { error: '合并后的数据集为空，无法发起训练' });
-          }
-          const mergedPath = path.join(DATASETS_DIR, `run_merged_${runId}.jsonl`);
-          fs.writeFileSync(mergedPath, mergedLines.join('\n') + '\n', 'utf8');
-
-          const distinctFormats = new Set(selectedRows.map((r) => r.format));
-          effectiveDatasetId = `merged_${runId}`;
-          effectiveDatasetPath = mergedPath;
-          effectiveDatasetFormat = distinctFormats.size === 1 ? [...distinctFormats][0] : 'mixed';
-          effectiveDatasetName = datasetTag
-            ? `#${datasetTag}（${selectedRows.length} 份合并 · ${mergedLines.length} 条）`
-            : `${selectedRows[0].name} 等 ${selectedRows.length} 份合并（${mergedLines.length} 条）`;
-        }
-
-        const runName = String(body.name || `${effectiveDatasetName}-${trainMethod}`).trim().slice(0, 80);
+        const maxOrder = Number(
+          db.prepare("SELECT COALESCE(MAX(queue_order), 0) AS m FROM training_runs WHERE status = 'queued'").get()?.m ||
+            0
+        );
+        const nextQueueOrder = maxOrder > 0 ? maxOrder + 10 : 10;
 
         db.prepare(
           `INSERT INTO training_runs
-           (id, user_id, dataset_id, dataset_name, dataset_file_path, dataset_format, name, base_model, train_method, resume_adapter_id, resume_adapter_name, status, config_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
+           (id, user_id, dataset_id, dataset_name, dataset_file_path, dataset_format, name, base_model, train_method, resume_adapter_id, resume_adapter_name, status, queue_order, config_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`
         ).run(
           runId,
           user.id,
-          effectiveDatasetId,
-          effectiveDatasetName,
-          effectiveDatasetPath,
-          effectiveDatasetFormat,
-          runName,
-          baseModel,
-          trainMethod,
-          resumeAdapterId,
-          resumeAdapterName,
-          JSON.stringify(cfg),
+          resolved.effectiveDatasetId,
+          resolved.effectiveDatasetName,
+          resolved.effectiveDatasetPath,
+          resolved.effectiveDatasetFormat,
+          resolved.runName,
+          resolved.baseModel,
+          resolved.trainMethod,
+          resolved.resumeAdapterId,
+          resolved.resumeAdapterName,
+          nextQueueOrder,
+          JSON.stringify(resolved.cfg),
           now
         );
 
         workerHub.dispatchQueue();
+
         const row = db
           .prepare(
             `SELECT r.*, u.display_name AS owner_name
@@ -1487,7 +1631,27 @@ const server = http.createServer(async (req, res) => {
              WHERE r.id = ?`
           )
           .get(runId);
-        return sendJson(res, 200, { run: mapRunRow(row, user.id) });
+
+        const queuePosMap = buildQueuePositionMap();
+        const mapped = mapRunRow(row, user.id, queuePosMap);
+
+        if (mapped.status === 'queued') {
+          const posText = mapped.queuePosition ? `队列第 #${mapped.queuePosition} 位` : '训练队列';
+          const reasonText = workerHub.isQueuePaused()
+            ? '当前自动排队已暂停，点击「恢复自动排队」后将按序自动启动。'
+            : workerHub.hasRunningTraining()
+              ? '将在上一个训练任务结束后自动开始训练。'
+              : '等待训练节点空闲或上线后自动开始训练。';
+          workerHub._appendRunLog(runId, `[Queue] 任务已预设进入${posText}，${reasonText}`);
+          workerHub.broadcastToAll('run_update', {
+            runId,
+            status: 'queued',
+            action: 'created',
+            queuePosition: mapped.queuePosition,
+          });
+        }
+
+        return sendJson(res, 200, { run: mapped, queuePaused: workerHub.isQueuePaused() });
       }
 
       if (pathname === '/api/runs/clear-queue' && method === 'POST') {
@@ -1623,6 +1787,71 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      if (runDetailMatch && method === 'PATCH') {
+        const existing = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(runDetailMatch[1]);
+        if (!existing) return sendJson(res, 404, { error: '训练任务不存在' });
+        if (existing.user_id !== user.id && user.role !== 'admin') {
+          return sendJson(res, 403, { error: '仅任务发起人或管理员可修改排队中的预设' });
+        }
+        if (existing.status !== 'queued') {
+          return sendJson(res, 409, { error: '该任务已开始或已结束，无法再修改预设参数' });
+        }
+
+        const body = await readJsonBody(req);
+        const resolved = resolveTrainingRunSubmission(body, existing.id);
+        if (resolved.error) {
+          return sendJson(res, resolved.errorStatus || 400, { error: resolved.error });
+        }
+
+        const oldMergedPath = existing.dataset_file_path || '';
+        const result = db
+          .prepare(
+            `UPDATE training_runs
+             SET dataset_id = ?, dataset_name = ?, dataset_file_path = ?, dataset_format = ?,
+                 name = ?, base_model = ?, train_method = ?,
+                 resume_adapter_id = ?, resume_adapter_name = ?, config_json = ?
+             WHERE id = ? AND status = 'queued'`
+          )
+          .run(
+            resolved.effectiveDatasetId,
+            resolved.effectiveDatasetName,
+            resolved.effectiveDatasetPath,
+            resolved.effectiveDatasetFormat,
+            resolved.runName,
+            resolved.baseModel,
+            resolved.trainMethod,
+            resolved.resumeAdapterId,
+            resolved.resumeAdapterName,
+            JSON.stringify(resolved.cfg),
+            existing.id
+          );
+
+        if (result.changes === 0) {
+          return sendJson(res, 409, { error: '该任务刚刚已开始训练，无法修改预设' });
+        }
+
+        if (oldMergedPath && oldMergedPath !== resolved.effectiveDatasetPath && fs.existsSync(oldMergedPath)) {
+          try {
+            fs.unlinkSync(oldMergedPath);
+            if (fs.existsSync(`${oldMergedPath}.gz`)) fs.unlinkSync(`${oldMergedPath}.gz`);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+
+        workerHub._appendRunLog(existing.id, `[Queue] 已更新排队任务预设参数（${resolved.runName}）。`);
+        workerHub.broadcastToAll('run_update', { runId: existing.id, action: 'updated' });
+
+        const updatedRow = db
+          .prepare(
+            `SELECT r.*, u.display_name AS owner_name
+             FROM training_runs r JOIN users u ON u.id = r.user_id
+             WHERE r.id = ?`
+          )
+          .get(existing.id);
+        return sendJson(res, 200, { run: mapRunRow(updatedRow, user.id) });
+      }
+
       if (runDetailMatch && method === 'DELETE') {
         const row = db
           .prepare('SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE id = ?')
@@ -1651,6 +1880,9 @@ const server = http.createServer(async (req, res) => {
           }
         }
         workerHub.broadcastToAll('run_update', { runId: row.id, action: 'deleted' });
+        if (row.status === 'running') {
+          workerHub.dispatchQueue();
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1678,6 +1910,7 @@ const server = http.createServer(async (req, res) => {
             row.id
           );
           workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: now });
+          workerHub.dispatchQueue();
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
         return sendJson(res, 200, { ok: true, stopping: true });
