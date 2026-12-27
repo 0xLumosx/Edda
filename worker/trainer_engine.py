@@ -870,6 +870,20 @@ def _execute_strategy_core(
             log(f"[Save] Exporting LoRA adapter weights to {output_dir}...")
             model.save_pretrained(str(output_dir), safe_serialization=True)
             artifact_type = "lora"
+            # Normalize base_model_name_or_path to the canonical logical ID (e.g. 'Qwen/Qwen3-14B')
+            # so other inference hosts do not fail on a training-host-specific local path.
+            adapter_cfg_path = output_dir / "adapter_config.json"
+            if adapter_cfg_path.is_file():
+                try:
+                    cfg_data = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+                    if cfg_data.get("base_model_name_or_path") != base_model:
+                        cfg_data["base_model_name_or_path"] = base_model
+                        adapter_cfg_path.write_text(
+                            json.dumps(cfg_data, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                except Exception as cfg_exc:
+                    log(f"[Save] Kept original adapter_config base path ({cfg_exc}).")
             sf_path = output_dir / "adapter_model.safetensors"
             if sf_path.is_file():
                 try:
@@ -900,6 +914,12 @@ def _execute_strategy_core(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
+        try:
+            import shutil
+
+            shutil.rmtree(work_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 
 @register_training_strategy("sft_lora")

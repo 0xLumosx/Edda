@@ -81,9 +81,10 @@ def _upload_local_chunked(
     data = tar_path.read_bytes()
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    chunk_size = 128 * 1024
+    chunk_size = 4 * 1024 * 1024
     total_chunks = max(1, math.ceil(len(data) / chunk_size))
     started = time.time()
+    log(f"[Storage] Uploading LoRA archive ({size_mb} MB in {total_chunks} chunk(s)) to Control Plane...")
 
     def send_chunk(idx: int) -> Dict[str, Any]:
         chunk = data[idx * chunk_size : (idx + 1) * chunk_size]
@@ -103,7 +104,7 @@ def _upload_local_chunked(
                         "Content-Type": "application/octet-stream",
                     },
                 )
-                with urllib.request.urlopen(req, timeout=45) as resp:
+                with urllib.request.urlopen(req, timeout=120) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception:
                 if attempt == 3:
@@ -115,6 +116,10 @@ def _upload_local_chunked(
     for idx in range(total_chunks):
         last_payload = send_chunk(idx)
         elapsed = time.time() - started
+        if total_chunks > 1 and ((idx + 1) % max(1, total_chunks // 5) == 0 or idx + 1 == total_chunks):
+            sent_mb = min(size_mb, round(((idx + 1) * chunk_size) / (1024 * 1024), 1))
+            speed_mb = sent_mb / max(0.1, elapsed)
+            log(f"[Storage] Upload progress: {sent_mb}/{size_mb} MB ({idx + 1}/{total_chunks}, {speed_mb:.1f} MB/s)")
         if (
             sync_budget_sec is not None
             and idx + 1 < total_chunks
@@ -122,7 +127,7 @@ def _upload_local_chunked(
         ):
             est_sec = int(round((elapsed / max(1, idx + 1)) * (total_chunks - idx - 1)))
             log(
-                f"[Storage] Slow link detected (~{int(round((idx + 1) * 128 / max(0.1, elapsed)))} KB/s, "
+                f"[Storage] Slow link detected (~{int(round((idx + 1) * (chunk_size / 1024) / max(0.1, elapsed)))} KB/s, "
                 f"est {est_sec}s remaining). Continuing archive sync in background..."
             )
             start_next = idx + 1
@@ -258,7 +263,7 @@ def upload_adapter(
         server_http_url,
         worker_token,
         log_fn=log,
-        sync_budget_sec=20.0,
+        sync_budget_sec=None,
         on_complete_bg=on_bg_synced,
     )
 

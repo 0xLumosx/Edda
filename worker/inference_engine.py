@@ -52,17 +52,47 @@ def estimate_param_billions(model_id: str) -> float:
     return float(m.group(1)) if m else 14.0
 
 
+def _is_complete_model_dir(path: Path) -> bool:
+    if not (path / "config.json").is_file():
+        return False
+    index_file = path / "model.safetensors.index.json"
+    if index_file.is_file():
+        try:
+            idx = json.loads(index_file.read_text(encoding="utf-8"))
+            shards = set((idx.get("weight_map") or {}).values())
+            if shards and all((path / s).is_file() for s in shards):
+                return True
+            return False
+        except Exception:
+            return False
+    return any(path.glob("*.safetensors")) or any(path.glob("*.bin"))
+
+
 def resolve_model_source(model_source: str) -> str:
     """
-    Resolves a HuggingFace model ID to a local directory via ModelScope when
-    EDDA_MODEL_SOURCE=modelscope (fast domestic CDN in mainland China), while
-    keeping the logical baseModel ID (e.g. 'Qwen/Qwen3-14B') unchanged.
-    Falls back cleanly to HuggingFace / HF_ENDPOINT if ModelScope is unavailable
-    or does not host the requested repo.
+    Resolves a HuggingFace model ID to a local directory in priority order:
+    1. Already a local filesystem path.
+    2. Pre-mounted cloud model hub (e.g. CompShare /model/ModelScope/<id>, /model/HuggingFace/<id>).
+    3. Local EDDA_MODELS_DIR cache / fast ModelScope download when EDDA_MODEL_SOURCE=modelscope.
+    4. Fallback to HuggingFace / HF_ENDPOINT.
+    Always keeps the logical baseModel ID (e.g. 'Qwen/Qwen3-14B') unchanged.
     """
     src = str(model_source or "").strip()
     if not src or Path(src).exists():
         return src
+
+    # Check pre-mounted shared cloud model hubs first (0 download time, 0 system disk usage)
+    extra_roots = [
+        p.strip()
+        for p in os.environ.get("EDDA_PREMOUNT_MODEL_DIRS", "").split(":")
+        if p.strip()
+    ]
+    premount_roots = extra_roots + ["/model/ModelScope", "/model/HuggingFace", "/model"]
+    for root in premount_roots:
+        candidate = Path(root) / src
+        if candidate.is_dir() and _is_complete_model_dir(candidate):
+            print(f"[Edda Model] Using pre-mounted model hub: {candidate}", flush=True)
+            return str(candidate)
 
     mode = os.environ.get("EDDA_MODEL_SOURCE", "hf").strip().lower()
     if mode not in ("modelscope", "auto"):
@@ -78,7 +108,7 @@ def resolve_model_source(model_source: str) -> str:
 
     # Fast path only after a prior complete download marker is present
     complete_marker = local_dir / ".edda_complete"
-    if complete_marker.is_file() and (local_dir / "config.json").is_file():
+    if complete_marker.is_file() and _is_complete_model_dir(local_dir):
         print(f"[Edda Model] Using cached local weights: {local_dir}", flush=True)
         return str(local_dir)
 

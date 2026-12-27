@@ -20,9 +20,23 @@ BASE_MODEL="${5:-Qwen/Qwen3-14B}"
 ENGINE="${6:-transformers}"
 GPU_INDEX="${7:-}"
 
-# Prefer conda Python when present (common in domestic cloud GPU images)
-if [[ -x "/opt/conda/bin/python3" && ":${PATH}:" != *":/opt/conda/bin:"* ]]; then
-  export PATH="/opt/conda/bin:${PATH}"
+# Prefer conda / PyTorch Python when present (common in AutoDL / CompShare / domestic GPU images)
+if [[ -n "${CONDA_PREFIX:-}" && -x "${CONDA_PREFIX}/bin/python3" ]]; then
+  export PATH="${CONDA_PREFIX}/bin:${PATH}"
+else
+  for candidate in \
+    "/usr/local/miniconda3/envs/py312/bin/python3" \
+    "/opt/conda/bin/python3" \
+    "/root/miniconda3/bin/python3" \
+    "/usr/local/miniconda3/bin/python3"; do
+    if [[ -x "${candidate}" ]]; then
+      cand_dir="$(dirname "${candidate}")"
+      if [[ ":${PATH}:" != *":${cand_dir}:"* ]]; then
+        export PATH="${cand_dir}:${PATH}"
+      fi
+      break
+    fi
+  done
 fi
 PYTHON_BIN="$(command -v python3)"
 
@@ -58,6 +72,10 @@ echo "[Edda Linux Worker] Checking lightweight Python dependencies (${PYTHON_BIN
 import importlib.util, subprocess, sys
 
 required = [
+    ("transformers", "transformers"),
+    ("peft", "peft"),
+    ("accelerate", "accelerate"),
+    ("safetensors", "safetensors"),
     ("websockets", "websockets>=13.0"),
     ("bitsandbytes", "bitsandbytes"),
     ("huggingface_hub", "huggingface_hub"),
