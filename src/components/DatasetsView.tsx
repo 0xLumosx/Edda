@@ -23,8 +23,26 @@ import { api } from '../lib/api';
 import type { DatasetCleaningStats, DatasetContentResponse, DatasetItem } from '../types';
 
 interface DatasetsViewProps {
+  datasetsVersion: number;
   showToast: (msg: string) => void;
   onStartTrainingWithDataset: (datasetId: string) => void;
+}
+
+type BatchSynthItemStatus = {
+  state: 'pending' | 'running' | 'done' | 'error';
+  current?: number;
+  total?: number;
+  error?: string;
+  outputName?: string;
+};
+
+function mergeDatasetsById(incoming: DatasetItem[], existing: DatasetItem[]): DatasetItem[] {
+  const map = new Map<string, DatasetItem>();
+  for (const item of incoming) map.set(item.id, item);
+  for (const item of existing) {
+    if (!map.has(item.id)) map.set(item.id, item);
+  }
+  return [...map.values()].sort((a, b) => b.createdAt - a.createdAt);
 }
 
 type EncodingStatus = 'utf8' | 'converted' | 'non-utf8';
@@ -222,6 +240,7 @@ function summarizeCleaningStats(list: DatasetCleaningStats[]): string | null {
 }
 
 export const DatasetsView: React.FC<DatasetsViewProps> = ({
+  datasetsVersion,
   showToast,
   onStartTrainingWithDataset,
 }) => {
@@ -256,9 +275,20 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [viewerOffset, setViewerOffset] = useState(0);
   const VIEWER_LIMIT = 25;
 
-  // Reverse-outline SFT synthesizer state
-  const [synthDs, setSynthDs] = useState<DatasetItem | null>(null);
+  // Batch selection & batch actions on uploaded datasets
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [batchTagOpen, setBatchTagOpen] = useState(false);
+  const [batchTagInput, setBatchTagInput] = useState('');
+  const [batchTagMode, setBatchTagMode] = useState<'append' | 'replace'>('append');
+  const [batchTagSaving, setBatchTagSaving] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+
+  // Reverse-outline SFT synthesizer state (supports single & batch)
+  const [synthTargets, setSynthTargets] = useState<DatasetItem[]>([]);
   const [synthOutputName, setSynthOutputName] = useState('');
+  const [synthNameSuffix, setSynthNameSuffix] = useState('-记忆对齐SFT');
+  const [synthExtraTagsInput, setSynthExtraTagsInput] = useState('');
   const [synthTheme, setSynthTheme] = useState('');
   const [synthStyleHint, setSynthStyleHint] = useState('白描冷峻，克制精准，靠动作与景物推进张力');
   const [synthMaxSamples, setSynthMaxSamples] = useState(30);
@@ -267,23 +297,33 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [extModel, setExtModel] = useState('deepseek-chat');
   const [extApiKey, setExtApiKey] = useState('');
   const [synthRunning, setSynthRunning] = useState(false);
-  const [synthProgress, setSynthProgress] = useState<{ current: number; total: number } | null>(null);
+  const [synthProgress, setSynthProgress] = useState<{
+    fileIndex: number;
+    fileTotal: number;
+    fileName: string;
+    current: number;
+    total: number;
+  } | null>(null);
+  const [synthItemStatuses, setSynthItemStatuses] = useState<Record<string, BatchSynthItemStatus>>({});
   const [synthError, setSynthError] = useState<string | null>(null);
+  const synthStopRef = useRef(false);
 
-  const loadDatasets = async () => {
+  const loadDatasets = async (silent = false) => {
     try {
       const res = await api.datasets();
       setDatasets(res.datasets);
+      const validIds = new Set(res.datasets.map((d) => d.id));
+      setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err: any) {
-      setError(err?.message || '读取数据集列表失败');
+      if (!silent) setError(err?.message || '读取数据集列表失败');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadDatasets();
-  }, []);
+    loadDatasets(datasetsVersion > 0);
+  }, [datasetsVersion]);
 
   const parsedTags = useMemo(() => parseTagsInput(tagsInput), [tagsInput]);
 
@@ -344,52 +384,232 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     loadViewerPage(ds, 0, '');
   };
 
-  const openSynthesizer = (ds: DatasetItem) => {
-    setSynthDs(ds);
-    setSynthOutputName(`${ds.name}-记忆对齐SFT`);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedDatasets = useMemo(
+    () => datasets.filter((d) => selectedIdSet.has(d.id)),
+    [datasets, selectedIdSet]
+  );
+  const selectedOwnedDatasets = useMemo(
+    () => selectedDatasets.filter((d) => d.isOwner),
+    [selectedDatasets]
+  );
+  const selectedTextCptDatasets = useMemo(
+    () => selectedDatasets.filter((d) => d.format === 'text_cpt'),
+    [selectedDatasets]
+  );
+  const allFilteredSelected =
+    filteredDatasets.length > 0 && filteredDatasets.every((d) => selectedIdSet.has(d.id));
+  const someFilteredSelected =
+    filteredDatasets.some((d) => selectedIdSet.has(d.id)) && !allFilteredSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected]);
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAllFiltered = () => {
+    const filteredIds = filteredDatasets.map((d) => d.id);
+    if (allFilteredSelected) {
+      const drop = new Set(filteredIds);
+      setSelectedIds((prev) => prev.filter((id) => !drop.has(id)));
+    } else {
+      setSelectedIds((prev) => [...new Set([...prev, ...filteredIds])]);
+    }
+  };
+
+  const openSynthesizer = (targets: DatasetItem | DatasetItem[]) => {
+    const list = Array.isArray(targets) ? targets : [targets];
+    const eligible = list.filter((d) => d.format === 'text_cpt');
+    if (eligible.length === 0) {
+      showToast('仅纯文本（text_cpt）数据集支持 AI 反向提炼 SFT');
+      return;
+    }
+    setSynthTargets(eligible);
+    if (eligible.length === 1) {
+      setSynthOutputName(`${eligible[0].name}-记忆对齐SFT`);
+    }
+    setSynthNameSuffix('-记忆对齐SFT');
     setSynthError(null);
     setSynthProgress(null);
+    const initStatuses: Record<string, BatchSynthItemStatus> = {};
+    for (const item of eligible) {
+      initStatuses[item.id] = { state: 'pending' };
+    }
+    setSynthItemStatuses(initStatuses);
+    synthStopRef.current = false;
   };
 
   const handleRunSynthesize = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!synthDs || synthRunning) return;
+    if (synthTargets.length === 0 || synthRunning) return;
     setSynthRunning(true);
     setSynthError(null);
-    setSynthProgress({ current: 0, total: Math.min(synthMaxSamples, synthDs.sampleCount) });
+    synthStopRef.current = false;
 
-    try {
-      await api.synthesizeSftStream(
-        synthDs.id,
-        {
-          outputName: synthOutputName.trim() || `${synthDs.name}-记忆对齐SFT`,
-          bookTheme: synthTheme.trim(),
-          styleHint: synthStyleHint.trim(),
-          maxSamples: synthMaxSamples,
-          provider: synthProvider,
-          externalConfig:
-            synthProvider === 'external'
-              ? {
-                  baseUrl: extBaseUrl.trim(),
-                  apiKey: extApiKey.trim(),
-                  model: extModel.trim(),
-                }
-              : undefined,
-        },
-        (evt) => {
-          if (evt.type === 'progress') {
-            setSynthProgress({ current: evt.current || 0, total: evt.total || synthMaxSamples });
-          } else if (evt.type === 'done' && evt.dataset) {
-            setDatasets((prev) => [evt.dataset!, ...prev]);
-            showToast(`反向提炼完成：已生成「${evt.dataset.name}」（${evt.dataset.sampleCount} 条记忆对齐 SFT）`);
-            setSynthDs(null);
+    const extraTags = parseTagsInput(synthExtraTagsInput);
+    const suffix = synthNameSuffix.trim() || '-记忆对齐SFT';
+    const created: DatasetItem[] = [];
+    const failed: string[] = [];
+
+    for (let idx = 0; idx < synthTargets.length; idx++) {
+      if (synthStopRef.current) break;
+      const ds = synthTargets[idx];
+      const outName =
+        synthTargets.length === 1
+          ? synthOutputName.trim() || `${ds.name}-记忆对齐SFT`
+          : `${ds.name}${suffix}`;
+      const targetCount = Math.min(synthMaxSamples, ds.sampleCount);
+
+      setSynthProgress({
+        fileIndex: idx + 1,
+        fileTotal: synthTargets.length,
+        fileName: ds.name,
+        current: 0,
+        total: targetCount,
+      });
+      setSynthItemStatuses((prev) => ({
+        ...prev,
+        [ds.id]: { state: 'running', current: 0, total: targetCount, outputName: outName },
+      }));
+
+      try {
+        await api.synthesizeSftStream(
+          ds.id,
+          {
+            outputName: outName,
+            bookTheme: synthTheme.trim(),
+            styleHint: synthStyleHint.trim(),
+            maxSamples: synthMaxSamples,
+            extraTags,
+            provider: synthProvider,
+            externalConfig:
+              synthProvider === 'external'
+                ? {
+                    baseUrl: extBaseUrl.trim(),
+                    apiKey: extApiKey.trim(),
+                    model: extModel.trim(),
+                  }
+                : undefined,
+          },
+          (evt) => {
+            if (evt.type === 'progress') {
+              const cur = evt.current || 0;
+              const tot = evt.total || targetCount;
+              setSynthProgress({
+                fileIndex: idx + 1,
+                fileTotal: synthTargets.length,
+                fileName: ds.name,
+                current: cur,
+                total: tot,
+              });
+              setSynthItemStatuses((prev) => ({
+                ...prev,
+                [ds.id]: { state: 'running', current: cur, total: tot, outputName: outName },
+              }));
+            } else if (evt.type === 'done' && evt.dataset) {
+              created.push(evt.dataset);
+              setDatasets((prev) => mergeDatasetsById([evt.dataset!], prev));
+              setSynthItemStatuses((prev) => ({
+                ...prev,
+                [ds.id]: {
+                  state: 'done',
+                  current: evt.dataset!.sampleCount,
+                  total: evt.dataset!.sampleCount,
+                  outputName: evt.dataset!.name,
+                },
+              }));
+            }
           }
-        }
+        );
+      } catch (err: any) {
+        const msg = err?.message || '反向提炼失败';
+        failed.push(`${ds.name}：${msg}`);
+        setSynthItemStatuses((prev) => ({
+          ...prev,
+          [ds.id]: { state: 'error', error: msg, outputName: outName },
+        }));
+      }
+    }
+
+    setSynthRunning(false);
+    if (created.length > 0) {
+      if (synthTargets.length === 1) {
+        showToast(`反向提炼完成：已生成「${created[0].name}」（${created[0].sampleCount} 条记忆对齐 SFT）`);
+      } else {
+        const totalSamples = created.reduce((acc, d) => acc + d.sampleCount, 0);
+        showToast(
+          `批量提炼完成：成功 ${created.length} / ${synthTargets.length} 份（共 ${totalSamples} 条 SFT）`
+        );
+      }
+    }
+    if (failed.length > 0) {
+      setSynthError(failed.join('；'));
+    } else if (!synthStopRef.current) {
+      setSynthTargets([]);
+      setSelectedIds([]);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (selectedOwnedDatasets.length === 0 || batchDeleting) return;
+    const skippedCount = selectedDatasets.length - selectedOwnedDatasets.length;
+    const msg =
+      skippedCount > 0
+        ? `确定批量删除你上传的 ${selectedOwnedDatasets.length} 份数据集吗？（其余 ${skippedCount} 份为其他协作者上传，将自动跳过；已训练完成的模型不受影响）`
+        : `确定批量删除选中的 ${selectedOwnedDatasets.length} 份数据集吗？已训练完成的模型不受影响。`;
+    if (!window.confirm(msg)) return;
+
+    setBatchDeleting(true);
+    try {
+      const res = await api.batchDeleteDatasets(selectedOwnedDatasets.map((d) => d.id));
+      const delSet = new Set(res.deletedIds || []);
+      setDatasets((prev) => prev.filter((d) => !delSet.has(d.id)));
+      setSelectedIds((prev) => prev.filter((id) => !delSet.has(id)));
+      if (viewerDs && delSet.has(viewerDs.id)) setViewerDs(null);
+      showToast(
+        res.skippedIds?.length
+          ? `已批量删除 ${delSet.size} 份数据集（跳过 ${res.skippedIds.length} 份他人数据集）`
+          : `已批量删除 ${delSet.size} 份数据集`
       );
     } catch (err: any) {
-      setSynthError(err?.message || '反向提炼失败');
+      showToast(err?.message || '批量删除失败');
     } finally {
-      setSynthRunning(false);
+      setBatchDeleting(false);
+    }
+  };
+
+  const handleBatchTagSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedIds.length === 0 || batchTagSaving) return;
+    const tags = parseTagsInput(batchTagInput);
+    if (batchTagMode === 'append' && tags.length === 0) {
+      showToast('请先输入至少一个标签');
+      return;
+    }
+    setBatchTagSaving(true);
+    try {
+      const res = await api.batchTagDatasets({
+        ids: selectedIds,
+        tags,
+        mode: batchTagMode,
+      });
+      await loadDatasets(true);
+      setBatchTagInput('');
+      setBatchTagOpen(false);
+      showToast(
+        res.skippedIds?.length
+          ? `已更新 ${res.updatedIds.length} 份数据集标签（跳过 ${res.skippedIds.length} 份无权限条目）`
+          : `已为 ${res.updatedIds.length} 份数据集更新标签`
+      );
+    } catch (err: any) {
+      showToast(err?.message || '批量更新标签失败');
+    } finally {
+      setBatchTagSaving(false);
     }
   };
 
@@ -614,7 +834,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
       if (createdList.length > 0) {
         const newestFirst = [...createdList].reverse();
-        setDatasets((prev) => [...newestFirst, ...prev]);
+        setDatasets((prev) => mergeDatasetsById(newestFirst, prev));
         setExpandedId(newestFirst[0].id);
         const notice = summarizeCleaningStats(cleanStatsList);
         if (notice) setLastCleanNotice(notice);
@@ -655,6 +875,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     try {
       await api.deleteDataset(ds.id);
       setDatasets((prev) => prev.filter((item) => item.id !== ds.id));
+      setSelectedIds((prev) => prev.filter((id) => id !== ds.id));
       if (viewerDs?.id === ds.id) setViewerDs(null);
       showToast(`已删除「${ds.name}」`);
     } catch (err: any) {
@@ -1086,6 +1307,114 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </div>
             )}
 
+            {filteredDatasets.length > 0 && !loading && (
+              <div className="ds-batch-wrap">
+                <div className="ds-batch-bar">
+                  <label className="ds-select-all">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      className="ds-row-check"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                    />
+                    <span>
+                      {selectedIds.length > 0
+                        ? `已选 ${selectedIds.length} 份`
+                        : `全选当前列表 (${filteredDatasets.length})`}
+                    </span>
+                  </label>
+
+                  {selectedIds.length > 0 && (
+                    <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={selectedTextCptDatasets.length === 0}
+                        onClick={() => openSynthesizer(selectedTextCptDatasets)}
+                        title={
+                          selectedTextCptDatasets.length > 0
+                            ? `批量对 ${selectedTextCptDatasets.length} 份纯文本语料反推记忆对齐 SFT`
+                            : '所选语料中没有纯文本（text_cpt）条目'
+                        }
+                      >
+                        <MagicWand size={13} />
+                        <span>批量提炼 SFT ({selectedTextCptDatasets.length})</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn--ghost"
+                        onClick={() => setBatchTagOpen((v) => !v)}
+                      >
+                        <Tag size={13} />
+                        <span>批量标签</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn--ghost ds-danger-btn"
+                        disabled={selectedOwnedDatasets.length === 0 || batchDeleting}
+                        onClick={handleBatchDelete}
+                        title={
+                          selectedOwnedDatasets.length > 0
+                            ? `批量删除本人上传的 ${selectedOwnedDatasets.length} 份数据集`
+                            : '所选数据集均非本人上传，无法删除'
+                        }
+                      >
+                        <Trash size={13} />
+                        <span>
+                          {batchDeleting ? '删除中…' : `批量删除 (${selectedOwnedDatasets.length})`}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => {
+                          setSelectedIds([]);
+                          setBatchTagOpen(false);
+                        }}
+                      >
+                        取消选择
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {batchTagOpen && selectedIds.length > 0 && (
+                  <form className="ds-batch-tag-form" onSubmit={handleBatchTagSubmit}>
+                    <input
+                      className="minimal-input"
+                      style={{ flex: 1, minWidth: 160, height: 30 }}
+                      value={batchTagInput}
+                      onChange={(e) => setBatchTagInput(e.target.value)}
+                      placeholder="输入标签，逗号分隔（如：白描长篇, 第一卷）"
+                    />
+                    <div className="segmented" style={{ width: 'auto' }}>
+                      <button
+                        type="button"
+                        className={`segmented-item ${batchTagMode === 'append' ? 'is-active' : ''}`}
+                        onClick={() => setBatchTagMode('append')}
+                      >
+                        追加
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-item ${batchTagMode === 'replace' ? 'is-active' : ''}`}
+                        onClick={() => setBatchTagMode('replace')}
+                      >
+                        覆盖
+                      </button>
+                    </div>
+                    <button type="submit" className="btn btn--primary" style={{ height: 30 }} disabled={batchTagSaving}>
+                      {batchTagSaving ? '保存中…' : '应用'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
             {loading ? (
               <div className="empty-inline">正在读取…</div>
             ) : filteredDatasets.length === 0 ? (
@@ -1098,9 +1427,23 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               <div className="row-list">
                 {filteredDatasets.map((ds) => {
                   const isOpen = expandedId === ds.id;
+                  const isSelected = selectedIdSet.has(ds.id);
                   return (
-                    <div key={ds.id} className="row-item">
+                    <div key={ds.id} className={`row-item ${isSelected ? 'is-selected' : ''}`}>
                       <div className="row-item-main">
+                        <label
+                          className="ds-row-check-wrap"
+                          onClick={(e) => e.stopPropagation()}
+                          title="选中以批量处理"
+                        >
+                          <input
+                            type="checkbox"
+                            className="ds-row-check"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(ds.id)}
+                            aria-label={`选择 ${ds.name}`}
+                          />
+                        </label>
                         <button
                           type="button"
                           className="row-expand-btn"
@@ -1306,27 +1649,35 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
         </>
       )}
 
-      {/* Slide-over Reverse-Outline Memory-Aligned SFT Synthesizer Drawer */}
-      {synthDs && (
+      {/* Slide-over Reverse-Outline Memory-Aligned SFT Synthesizer Drawer (Single & Batch) */}
+      {synthTargets.length > 0 && (
         <>
           <div
             className="inspector-backdrop"
-            onClick={() => !synthRunning && setSynthDs(null)}
+            onClick={() => !synthRunning && setSynthTargets([])}
             aria-hidden="true"
           />
           <aside className="inspector-drawer inspector-drawer--wide" aria-label="AI 反向提炼记忆对齐 SFT">
             <div className="drawer-header">
               <div>
-                <h2 className="drawer-title">AI 反向提炼为记忆对齐 SFT</h2>
+                <h2 className="drawer-title">
+                  {synthTargets.length > 1
+                    ? `批量 AI 反向提炼记忆对齐 SFT（${synthTargets.length} 份）`
+                    : 'AI 反向提炼为记忆对齐 SFT'}
+                </h2>
                 <span className="panel-meta">
-                  源语料：{synthDs.name}（{synthDs.sampleCount} 段纯文本）
+                  {synthTargets.length > 1
+                    ? `已选 ${synthTargets.length} 份纯文本语料 · 共 ${synthTargets
+                        .reduce((acc, d) => acc + d.sampleCount, 0)
+                        .toLocaleString()} 段`
+                    : `源语料：${synthTargets[0].name}（${synthTargets[0].sampleCount} 段纯文本）`}
                 </span>
               </div>
               <button
                 type="button"
                 className="icon-btn"
                 disabled={synthRunning}
-                onClick={() => setSynthDs(null)}
+                onClick={() => setSynthTargets([])}
                 aria-label="关闭"
               >
                 <X size={15} />
@@ -1334,8 +1685,35 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             </div>
 
             <p className="field-hint">
-              自动逐段反推出【全书主旨 + 角色状态卡 + 前序账本 + 本场细纲】，与原文正文配对生成与写作台完全同构的 Messages SFT 数据集。
+              自动逐段反推出【全书主旨 + 角色状态卡 + 前序账本 + 本场细纲】，与原文正文配对生成与写作台完全同构的 Messages SFT 数据集。每完成一份会自动入库并实时刷新列表。
             </p>
+
+            {synthTargets.length > 1 && (
+              <div className="ds-synth-queue">
+                {synthTargets.map((item, idx) => {
+                  const st = synthItemStatuses[item.id] || { state: 'pending' };
+                  return (
+                    <div key={item.id} className="ds-synth-queue-row">
+                      <span className="ds-synth-queue-name">
+                        {idx + 1}. {item.name}
+                      </span>
+                      <span
+                        className={`ds-synth-status ds-synth-status--${st.state} mono`}
+                        title={st.error || ''}
+                      >
+                        {st.state === 'pending'
+                          ? `等待中 (${Math.min(synthMaxSamples, item.sampleCount)} 段)`
+                          : st.state === 'running'
+                            ? `提炼中 ${st.current || 0}/${st.total || 0}`
+                            : st.state === 'done'
+                              ? `已完成 (${st.current || 0} 条)`
+                              : '失败'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {synthError && (
               <div className="error-card" role="alert">
@@ -1347,15 +1725,45 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             )}
 
             <form className="form-stack" onSubmit={handleRunSynthesize}>
+              {synthTargets.length === 1 ? (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="sy-name">
+                    输出新数据集名称
+                  </label>
+                  <input
+                    id="sy-name"
+                    className="minimal-input"
+                    value={synthOutputName}
+                    onChange={(e) => setSynthOutputName(e.target.value)}
+                    disabled={synthRunning}
+                  />
+                </div>
+              ) : (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="sy-suffix">
+                    批量输出名称后缀（每份自动命名为「原名称 + 后缀」）
+                  </label>
+                  <input
+                    id="sy-suffix"
+                    className="minimal-input"
+                    value={synthNameSuffix}
+                    onChange={(e) => setSynthNameSuffix(e.target.value)}
+                    placeholder="-记忆对齐SFT"
+                    disabled={synthRunning}
+                  />
+                </div>
+              )}
+
               <div className="field-group">
-                <label className="field-label" htmlFor="sy-name">
-                  输出新数据集名称
+                <label className="field-label" htmlFor="sy-tags">
+                  为新生成的 SFT 统一追加标签（可选，自动继承原语料标签）
                 </label>
                 <input
-                  id="sy-name"
+                  id="sy-tags"
                   className="minimal-input"
-                  value={synthOutputName}
-                  onChange={(e) => setSynthOutputName(e.target.value)}
+                  value={synthExtraTagsInput}
+                  onChange={(e) => setSynthExtraTagsInput(e.target.value)}
+                  placeholder="例如：记忆对齐SFT, 第一批"
                   disabled={synthRunning}
                 />
               </div>
@@ -1389,7 +1797,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor="sy-max">
-                    本次最多提炼段数（1–200）
+                    {synthTargets.length > 1 ? '每份最多提炼段数（1–200）' : '本次最多提炼段数（1–200）'}
                   </label>
                   <input
                     id="sy-max"
@@ -1476,7 +1884,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               {synthProgress && (
                 <div className="progress-block">
                   <div className="progress-meta">
-                    <span>正在反向提炼…</span>
+                    <span>
+                      {synthProgress.fileTotal > 1
+                        ? `第 ${synthProgress.fileIndex}/${synthProgress.fileTotal} 份 · ${synthProgress.fileName}`
+                        : '正在反向提炼…'}
+                    </span>
                     <span className="mono">
                       {synthProgress.current} / {synthProgress.total}
                     </span>
@@ -1495,10 +1907,30 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
               )}
 
-              <button type="submit" className="btn btn--primary" disabled={synthRunning}>
-                <MagicWand size={14} />
-                <span>{synthRunning ? '正在批量提炼…' : '开始反向提炼并入库'}</span>
-              </button>
+              <div className="toolbar-group">
+                <button type="submit" className="btn btn--primary" style={{ flex: 1 }} disabled={synthRunning}>
+                  <MagicWand size={14} />
+                  <span>
+                    {synthRunning
+                      ? '正在提炼…'
+                      : synthTargets.length > 1
+                        ? `开始批量提炼 ${synthTargets.length} 份并入库`
+                        : '开始反向提炼并入库'}
+                  </span>
+                </button>
+                {synthRunning && synthTargets.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost"
+                    onClick={() => {
+                      synthStopRef.current = true;
+                      showToast('将在当前这份提炼完成后停止剩余队列');
+                    }}
+                  >
+                    停止后续
+                  </button>
+                )}
+              </div>
             </form>
           </aside>
         </>

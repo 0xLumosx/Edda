@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  DATASETS_DIR,
   DEFAULT_BASE_MODEL,
   db,
   LORAS_DIR,
@@ -138,6 +139,7 @@ function mapChapterRow(row) {
     content: row.content,
     summary: row.summary || '',
     foreshadowing: row.foreshadowing || '',
+    archivedContentLen: Number(row.archived_content_len || 0),
     thinking: row.thinking,
     modelId: row.model_id,
     modelLabel: row.model_label,
@@ -214,7 +216,14 @@ const server = http.createServer(async (req, res) => {
     const workerDsMatch = pathname.match(/^\/api\/worker\/datasets\/([^/]+)$/);
     if (workerDsMatch && method === 'GET') {
       if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
-      const ds = db.prepare('SELECT file_path, filename FROM datasets WHERE id = ?').get(workerDsMatch[1]);
+      const dsKey = workerDsMatch[1];
+      let ds = db.prepare('SELECT file_path, filename FROM datasets WHERE id = ?').get(dsKey);
+      if (!ds) {
+        const runRow = db
+          .prepare("SELECT dataset_file_path AS file_path, dataset_name AS filename FROM training_runs WHERE dataset_id = ? AND dataset_file_path != '' ORDER BY created_at DESC LIMIT 1")
+          .get(dsKey);
+        if (runRow) ds = runRow;
+      }
       if (!ds || !fs.existsSync(ds.file_path)) {
         return sendJson(res, 404, { error: 'Dataset file not found' });
       }
@@ -489,6 +498,10 @@ const server = http.createServer(async (req, res) => {
             worldSetting: novel.world_setting,
             characters: '',
             characterCards: safeParseJson(novel.character_cards_json || '[]', []),
+            roadmap: safeParseJson(novel.roadmap_json || '[]', []),
+            foreshadowingItems: safeParseJson(novel.foreshadowing_json || '[]', []),
+            autoArchive: novel.auto_archive === undefined ? true : Boolean(novel.auto_archive),
+            autoCritic: Boolean(novel.auto_critic),
             recap: '',
             injectIntoPrompt: Boolean(novel.inject_into_prompt),
             updatedAt: novel.updated_at,
@@ -508,10 +521,18 @@ const server = http.createServer(async (req, res) => {
         const cardsJson = Array.isArray(body.characterCards)
           ? JSON.stringify(body.characterCards)
           : existing.character_cards_json || '[]';
+        const roadmapJson = Array.isArray(body.roadmap)
+          ? JSON.stringify(body.roadmap)
+          : existing.roadmap_json || '[]';
+        const foreshadowingJson = Array.isArray(body.foreshadowingItems)
+          ? JSON.stringify(body.foreshadowingItems)
+          : existing.foreshadowing_json || '[]';
 
         db.prepare(
           `UPDATE novels
-           SET title = ?, theme = ?, world_setting = ?, characters = ?, character_cards_json = ?, recap = ?, inject_into_prompt = ?, updated_at = ?
+           SET title = ?, theme = ?, world_setting = ?, characters = ?, character_cards_json = ?,
+               roadmap_json = ?, foreshadowing_json = ?, auto_archive = ?, auto_critic = ?,
+               recap = ?, inject_into_prompt = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
           String(body.title ?? existing.title ?? '未命名长篇'),
@@ -519,6 +540,10 @@ const server = http.createServer(async (req, res) => {
           String(body.worldSetting ?? existing.world_setting ?? ''),
           '',
           cardsJson,
+          roadmapJson,
+          foreshadowingJson,
+          body.autoArchive === undefined ? (existing.auto_archive ?? 1) : body.autoArchive ? 1 : 0,
+          body.autoCritic === undefined ? (existing.auto_critic ?? 0) : body.autoCritic ? 1 : 0,
           '',
           body.injectIntoPrompt === undefined
             ? existing.inject_into_prompt
@@ -602,7 +627,7 @@ const server = http.createServer(async (req, res) => {
 
         db.prepare(
           `UPDATE chapters
-           SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, thinking = ?,
+           SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, archived_content_len = ?, thinking = ?,
                model_id = ?, model_label = ?, style_id = ?, style_label = ?, target_words = ?,
                thinking_enabled = ?, tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
@@ -612,6 +637,9 @@ const server = http.createServer(async (req, res) => {
           String(body.content ?? existing.content),
           String(body.summary ?? existing.summary ?? ''),
           String(body.foreshadowing ?? existing.foreshadowing ?? ''),
+          body.archivedContentLen !== undefined
+            ? Number(body.archivedContentLen)
+            : Number(existing.archived_content_len || 0),
           String(body.thinking ?? existing.thinking),
           String(body.modelId ?? existing.model_id),
           String(body.modelLabel ?? existing.model_label),
@@ -725,6 +753,12 @@ const server = http.createServer(async (req, res) => {
           JSON.stringify(result.tags || []),
           now
         );
+        workerHub.broadcastToAll('datasets_changed', {
+          action: 'created',
+          datasetIds: [result.id],
+          ownerName: user.displayName,
+          ts: now,
+        });
         return sendJson(res, 200, {
           dataset: {
             id: result.id,
@@ -831,6 +865,18 @@ const server = http.createServer(async (req, res) => {
 
           const now = Date.now();
           const inheritedTags = safeParseJson(row.tags_json || '[]', []);
+          const extraTags = Array.isArray(body.extraTags)
+            ? body.extraTags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean)
+            : [];
+          const mergedTags = [];
+          const seenTag = new Set();
+          for (const t of [...inheritedTags, ...extraTags]) {
+            const k = t.toLowerCase();
+            if (!seenTag.has(k)) {
+              seenTag.add(k);
+              mergedTags.push(t);
+            }
+          }
           db.prepare(
             `INSERT INTO datasets
              (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, tags_json, created_at)
@@ -846,9 +892,16 @@ const server = http.createServer(async (req, res) => {
             saved.totalChars,
             saved.avgChars,
             JSON.stringify(saved.preview),
-            JSON.stringify(inheritedTags),
+            JSON.stringify(mergedTags),
             now
           );
+
+          workerHub.broadcastToAll('datasets_changed', {
+            action: 'created',
+            datasetIds: [saved.id],
+            ownerName: user.displayName,
+            ts: now,
+          });
 
           sendEvt({
             type: 'done',
@@ -864,7 +917,7 @@ const server = http.createServer(async (req, res) => {
               totalChars: saved.totalChars,
               avgChars: saved.avgChars,
               preview: saved.preview,
-              tags: inheritedTags,
+              tags: mergedTags,
               createdAt: now,
             },
           });
@@ -874,6 +927,100 @@ const server = http.createServer(async (req, res) => {
           if (!res.writableEnded) res.end();
         }
         return;
+      }
+
+      if (pathname === '/api/datasets/batch-delete' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids)
+          ? [...new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))]
+          : [];
+        if (ids.length === 0) return sendJson(res, 400, { error: '请选择至少一个数据集' });
+
+        const deletedIds = [];
+        const skippedIds = [];
+        for (const id of ids) {
+          const existing = db.prepare('SELECT id, user_id, file_path FROM datasets WHERE id = ?').get(id);
+          if (!existing) continue;
+          if (existing.user_id !== user.id) {
+            skippedIds.push(id);
+            continue;
+          }
+          db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+          if (existing.file_path && fs.existsSync(existing.file_path)) {
+            try {
+              fs.unlinkSync(existing.file_path);
+            } catch {
+              // ignore unlink error
+            }
+          }
+          deletedIds.push(existing.id);
+        }
+
+        if (deletedIds.length === 0 && skippedIds.length > 0) {
+          return sendJson(res, 403, { error: '所选数据集均为其他协作者上传，仅上传者本人可删除' });
+        }
+
+        if (deletedIds.length > 0) {
+          workerHub.broadcastToAll('datasets_changed', {
+            action: 'deleted',
+            datasetIds: deletedIds,
+            ownerName: user.displayName,
+            ts: Date.now(),
+          });
+        }
+        return sendJson(res, 200, { ok: true, deletedIds, skippedIds });
+      }
+
+      if (pathname === '/api/datasets/batch-tags' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids)
+          ? [...new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))]
+          : [];
+        const mode = body.mode === 'replace' ? 'replace' : 'append';
+        const inputTags = Array.isArray(body.tags)
+          ? body.tags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean)
+          : [];
+        if (ids.length === 0) return sendJson(res, 400, { error: '请选择至少一个数据集' });
+        if (mode === 'append' && inputTags.length === 0) {
+          return sendJson(res, 400, { error: '请输入至少一个标签' });
+        }
+
+        const updatedIds = [];
+        const skippedIds = [];
+        for (const id of ids) {
+          const existing = db.prepare('SELECT id, user_id, tags_json FROM datasets WHERE id = ?').get(id);
+          if (!existing) continue;
+          if (existing.user_id !== user.id && user.role !== 'admin') {
+            skippedIds.push(id);
+            continue;
+          }
+          const prevTags = safeParseJson(existing.tags_json || '[]', []);
+          const rawNext = mode === 'replace' ? inputTags : [...prevTags, ...inputTags];
+          const deduped = [];
+          const seen = new Set();
+          for (const t of rawNext) {
+            const k = t.toLowerCase();
+            if (!seen.has(k)) {
+              seen.add(k);
+              deduped.push(t);
+            }
+          }
+          db.prepare('UPDATE datasets SET tags_json = ? WHERE id = ?').run(
+            JSON.stringify(deduped.slice(0, 12)),
+            existing.id
+          );
+          updatedIds.push(existing.id);
+        }
+
+        if (updatedIds.length > 0) {
+          workerHub.broadcastToAll('datasets_changed', {
+            action: 'updated',
+            datasetIds: updatedIds,
+            ownerName: user.displayName,
+            ts: Date.now(),
+          });
+        }
+        return sendJson(res, 200, { ok: true, updatedIds, skippedIds });
       }
 
       const dsMatch = pathname.match(/^\/api\/datasets\/([^/]+)$/);
@@ -887,6 +1034,12 @@ const server = http.createServer(async (req, res) => {
         if (existing.file_path && fs.existsSync(existing.file_path)) {
           fs.unlinkSync(existing.file_path);
         }
+        workerHub.broadcastToAll('datasets_changed', {
+          action: 'deleted',
+          datasetIds: [existing.id],
+          ownerName: user.displayName,
+          ts: Date.now(),
+        });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -905,18 +1058,53 @@ const server = http.createServer(async (req, res) => {
 
       if (pathname === '/api/runs' && method === 'POST') {
         const body = await readJsonBody(req);
-        const ds = db.prepare('SELECT * FROM datasets WHERE id = ?').get(body.datasetId);
-        if (!ds) return sendJson(res, 400, { error: '请选择一个有效的数据集' });
+        const datasetTag = String(body.datasetTag || '').trim();
+        const rawIds = Array.isArray(body.datasetIds)
+          ? [...new Set(body.datasetIds.map((x) => String(x || '').trim()).filter(Boolean))]
+          : [];
+
+        let selectedRows = [];
+        if (rawIds.length > 0) {
+          for (const id of rawIds) {
+            const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(id);
+            if (row && row.file_path && fs.existsSync(row.file_path)) selectedRows.push(row);
+          }
+        } else if (datasetTag) {
+          const tagLower = datasetTag.toLowerCase();
+          const allRows = db.prepare('SELECT * FROM datasets ORDER BY created_at ASC').all();
+          selectedRows = allRows.filter((row) => {
+            if (!row.file_path || !fs.existsSync(row.file_path)) return false;
+            const tags = safeParseJson(row.tags_json || '[]', []);
+            return tags.some((t) => String(t).trim().toLowerCase() === tagLower);
+          });
+        } else if (body.datasetId) {
+          const single = db.prepare('SELECT * FROM datasets WHERE id = ?').get(body.datasetId);
+          if (single && single.file_path && fs.existsSync(single.file_path)) {
+            selectedRows = [single];
+          }
+        }
+
+        if (selectedRows.length === 0) {
+          return sendJson(res, 400, {
+            error: datasetTag ? `标签「${datasetTag}」下没有可用数据集` : '请选择一个有效的数据集',
+          });
+        }
 
         const cfg = body.config && typeof body.config === 'object' ? { ...body.config } : {};
         const rawMethod = String(body.trainMethod || cfg.trainMethod || 'sft_lora').trim();
         const trainMethod = ALLOWED_TRAIN_METHODS.has(rawMethod) ? rawMethod : 'sft_lora';
         cfg.trainMethod = trainMethod;
 
-        if (trainMethod === 'dpo_lora' && ds.format !== 'dpo_preference') {
-          return sendJson(res, 400, {
-            error: 'DPO 偏好对齐训练要求数据集包含 prompt / chosen / rejected 字段（dpo_preference 格式）',
-          });
+        if (trainMethod === 'dpo_lora') {
+          const nonDpo = selectedRows.filter((r) => r.format !== 'dpo_preference');
+          if (nonDpo.length > 0) {
+            return sendJson(res, 400, {
+              error: `DPO 偏好对齐训练要求所选数据集均为 dpo_preference 格式（发现不匹配：${nonDpo
+                .slice(0, 3)
+                .map((r) => r.name)
+                .join('、')}）`,
+            });
+          }
         }
 
         if (trainMethod === 'full_ft') {
@@ -931,15 +1119,57 @@ const server = http.createServer(async (req, res) => {
         }
 
         const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-        const runName = String(body.name || `${ds.name}-${trainMethod}`).trim().slice(0, 80);
         const baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
         const now = Date.now();
 
+        let effectiveDatasetId = selectedRows[0].id;
+        let effectiveDatasetName = selectedRows[0].name;
+        let effectiveDatasetPath = '';
+        let effectiveDatasetFormat = selectedRows[0].format;
+
+        if (selectedRows.length > 1) {
+          const mergedLines = [];
+          for (const row of selectedRows) {
+            const raw = fs.readFileSync(row.file_path, 'utf8');
+            for (const line of raw.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (trimmed) mergedLines.push(trimmed);
+            }
+          }
+          if (mergedLines.length === 0) {
+            return sendJson(res, 400, { error: '合并后的数据集为空，无法发起训练' });
+          }
+          const mergedPath = path.join(DATASETS_DIR, `run_merged_${runId}.jsonl`);
+          fs.writeFileSync(mergedPath, mergedLines.join('\n') + '\n', 'utf8');
+
+          const distinctFormats = new Set(selectedRows.map((r) => r.format));
+          effectiveDatasetId = `merged_${runId}`;
+          effectiveDatasetPath = mergedPath;
+          effectiveDatasetFormat = distinctFormats.size === 1 ? [...distinctFormats][0] : 'mixed';
+          effectiveDatasetName = datasetTag
+            ? `#${datasetTag}（${selectedRows.length} 份合并 · ${mergedLines.length} 条）`
+            : `${selectedRows[0].name} 等 ${selectedRows.length} 份合并（${mergedLines.length} 条）`;
+        }
+
+        const runName = String(body.name || `${effectiveDatasetName}-${trainMethod}`).trim().slice(0, 80);
+
         db.prepare(
           `INSERT INTO training_runs
-           (id, user_id, dataset_id, dataset_name, name, base_model, train_method, status, config_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
-        ).run(runId, user.id, ds.id, ds.name, runName, baseModel, trainMethod, JSON.stringify(cfg), now);
+           (id, user_id, dataset_id, dataset_name, dataset_file_path, dataset_format, name, base_model, train_method, status, config_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
+        ).run(
+          runId,
+          user.id,
+          effectiveDatasetId,
+          effectiveDatasetName,
+          effectiveDatasetPath,
+          effectiveDatasetFormat,
+          runName,
+          baseModel,
+          trainMethod,
+          JSON.stringify(cfg),
+          now
+        );
 
         workerHub.dispatchQueue();
         const row = db
@@ -1022,7 +1252,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (runDetailMatch && method === 'DELETE') {
-        const row = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(runDetailMatch[1]);
+        const row = db
+          .prepare('SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE id = ?')
+          .get(runDetailMatch[1]);
         if (!row) return sendJson(res, 404, { error: '训练任务不存在' });
         if (row.user_id !== user.id) {
           return sendJson(res, 403, { error: '仅任务发起人本人可删除训练记录' });
@@ -1031,6 +1263,13 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: '请先停止正在运行的训练任务后再删除' });
         }
         db.prepare('DELETE FROM training_runs WHERE id = ? AND user_id = ?').run(row.id, user.id);
+        if (row.dataset_file_path && fs.existsSync(row.dataset_file_path)) {
+          try {
+            fs.unlinkSync(row.dataset_file_path);
+          } catch {
+            // ignore cleanup error
+          }
+        }
         return sendJson(res, 200, { ok: true });
       }
 

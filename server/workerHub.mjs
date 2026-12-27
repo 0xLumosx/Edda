@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
 import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker } from './db.mjs';
 
@@ -558,7 +559,15 @@ class WorkerHub {
       .get();
     if (!nextRun) return;
 
-    const dataset = db.prepare('SELECT * FROM datasets WHERE id = ?').get(nextRun.dataset_id);
+    let dataset = null;
+    if (nextRun.dataset_file_path && fs.existsSync(nextRun.dataset_file_path)) {
+      dataset = {
+        id: nextRun.dataset_id,
+        format: nextRun.dataset_format || 'mixed',
+      };
+    } else {
+      dataset = db.prepare('SELECT * FROM datasets WHERE id = ?').get(nextRun.dataset_id);
+    }
     if (!dataset) {
       db.prepare("UPDATE training_runs SET status = 'failed', error_msg = 'Dataset not found', finished_at = ? WHERE id = ?").run(
         Date.now(),

@@ -10,7 +10,9 @@ import {
   ClockCounterClockwise,
   Copy,
   DownloadSimple,
+  MagicWand,
   Plus,
+  ShieldCheck,
   SidebarSimple,
   SlidersHorizontal,
   Sparkle,
@@ -29,14 +31,35 @@ import { api } from '../lib/api';
 import { streamNovelCompletion } from '../lib/stream';
 import type {
   Chapter,
+  ChapterRoadmapItem,
   CharacterCard,
+  ConsistencyIssue,
   DraftSnapshot,
+  ForeshadowingItem,
+  ForeshadowingStatus,
   LoraAdapter,
   ModelsResponse,
   NovelWorkspace,
   RetrievedSnippet,
   WritingParams,
 } from '../types';
+
+const FORESHADOW_STATUS_LABEL: Record<ForeshadowingStatus, string> = {
+  open: '已埋未收',
+  reinforced: '中段呼应',
+  resolved: '已回收',
+  dropped: '已放弃',
+};
+
+const FORESHADOW_STATUS_CYCLE: ForeshadowingStatus[] = ['open', 'reinforced', 'resolved', 'dropped'];
+
+const CRITIC_CATEGORY_LABEL: Record<ConsistencyIssue['category'], string> = {
+  theme_forbidden: '主旨 / 禁区',
+  ooc: '人设 OOC',
+  fact_state: '事实 / 状态穿帮',
+  foreshadowing: '伏笔冲突',
+  timeline_repeat: '时间线 / 复读',
+};
 
 interface WriteViewProps {
   modelsData: ModelsResponse | null;
@@ -98,6 +121,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState(false);
+  const [isCritiquing, setIsCritiquing] = useState(false);
+  const [fixingIssueId, setFixingIssueId] = useState<string | null>(null);
+  const [criticResult, setCriticResult] = useState<{
+    chapterId: string;
+    ok: boolean;
+    summary: string;
+    issues: ConsistencyIssue[];
+    checkedAt: number;
+  } | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [liveTokens, setLiveTokens] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -106,7 +139,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [memoryTab, setMemoryTab] = useState<'theme' | 'chars' | 'ledger'>('theme');
+  const [memoryTab, setMemoryTab] = useState<'theme' | 'roadmap' | 'chars' | 'foreshadow' | 'ledger'>('theme');
+  const [expandedRoadmapNum, setExpandedRoadmapNum] = useState<number | null>(1);
   const [thinkingOpen, setThinkingOpen] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -117,6 +151,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [copied, setCopied] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const archivingChapterIdsRef = useRef<Set<string>>(new Set());
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
@@ -357,18 +392,240 @@ export const WriteView: React.FC<WriteViewProps> = ({
     });
   };
 
+  // 10-Chapter Roadmap CRUD & AI Generator
+  const handleInitTenChapterRoadmap = () => {
+    if (!novel) return;
+    const existing = new Map((novel.roadmap || []).map((r) => [r.chapterNumber, r]));
+    const next: ChapterRoadmapItem[] = [];
+    for (let n = 1; n <= 10; n++) {
+      next.push(
+        existing.get(n) || {
+          chapterNumber: n,
+          title: '',
+          goal: '',
+          forbidden: '',
+          cast: [],
+          status: 'planned',
+        }
+      );
+    }
+    updateNovelField({ roadmap: next });
+    setExpandedRoadmapNum(activeChapter?.number || 1);
+    showToast('已初始化 10 章分章路线图框架');
+  };
+
+  const handleUpdateRoadmapItem = (chapterNumber: number, patch: Partial<ChapterRoadmapItem>) => {
+    if (!novel) return;
+    const list = [...(novel.roadmap || [])];
+    const idx = list.findIndex((r) => r.chapterNumber === chapterNumber);
+    if (idx !== -1) {
+      list[idx] = { ...list[idx], ...patch };
+    } else {
+      list.push({
+        chapterNumber,
+        title: '',
+        goal: '',
+        forbidden: '',
+        cast: [],
+        status: 'planned',
+        ...patch,
+      });
+      list.sort((a, b) => a.chapterNumber - b.chapterNumber);
+    }
+    updateNovelField({ roadmap: list });
+  };
+
+  const handleAddRoadmapSlot = () => {
+    if (!novel) return;
+    const list = novel.roadmap || [];
+    const nextNum = list.length > 0 ? Math.max(...list.map((r) => r.chapterNumber)) + 1 : 1;
+    updateNovelField({
+      roadmap: [
+        ...list,
+        { chapterNumber: nextNum, title: '', goal: '', forbidden: '', cast: [], status: 'planned' },
+      ],
+    });
+    setExpandedRoadmapNum(nextNum);
+  };
+
+  const handleGenerateRoadmapAI = async () => {
+    if (!novel || isStreaming || isGeneratingRoadmap) return;
+    if (!novel.theme?.trim() && !novel.worldSetting?.trim() && !(novel.characterCards || []).some((c) => c.name.trim())) {
+      showToast('请先在「主旨」或「角色」里填写一些全书构想，再让 AI 生成 10 章路线图');
+      return;
+    }
+    setIsGeneratingRoadmap(true);
+    try {
+      const charBrief = (novel.characterCards || [])
+        .filter((c) => c.name.trim())
+        .map((c) => `${c.name}（${c.coreTraits || c.currentState || '主角'}）`)
+        .join('；');
+      const res = await streamNovelCompletion({
+        model: activeBaseModel,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是中文长篇小说策划编辑。请根据给定的作品主旨、世界观与角色卡，规划一份紧凑连贯的 10 章分章路线图和 3-5 条跨章伏笔。严格输出合法 JSON（不要 Markdown 解释），结构如下：\n' +
+              '{\n' +
+              '  "roadmap": [\n' +
+              '    {"chapterNumber": 1, "title": "短章名", "goal": "本章核心剧情推进目标(35-65字)", "forbidden": "本章暂不揭露/禁止提前剧透的内容(15-35字)", "cast": ["出场角色名"]}\n' +
+              '  ],\n' +
+              '  "foreshadowing": [\n' +
+              '    {"title": "伏笔短标题", "detail": "埋设细节", "plantedChapter": 1, "targetChapter": 7}\n' +
+              '  ]\n' +
+              '}',
+          },
+          {
+            role: 'user',
+            content:
+              `作品名：${novel.title || '未命名长篇'}\n` +
+              (novel.theme?.trim() ? `全书主旨与底线：${novel.theme.trim()}\n` : '') +
+              (novel.worldSetting?.trim() ? `世界观与基调：${novel.worldSetting.trim()}\n` : '') +
+              (charBrief ? `角色名录：${charBrief}\n` : '') +
+              '请输出恰好 10 章（chapterNumber 1 到 10），保证前后因果递进、第 10 章呼应主旨完成收束。',
+          },
+        ],
+        temperature: 0.45,
+        topP: 0.9,
+        repetitionPenalty: 1.02,
+        maxTokens: 2400,
+        enableThinking: false,
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      });
+
+      const parsed = JSON.parse(stripJsonFence(res.content));
+      const rawRoadmap: any[] = Array.isArray(parsed?.roadmap) ? parsed.roadmap : [];
+      if (rawRoadmap.length === 0) throw new Error('模型未返回有效路线图数组');
+
+      const existingStatus = new Map((novel.roadmap || []).map((r) => [r.chapterNumber, r.status]));
+      const nextRoadmap: ChapterRoadmapItem[] = rawRoadmap
+        .slice(0, 12)
+        .map((item, idx) => {
+          const num = Number(item?.chapterNumber) || idx + 1;
+          return {
+            chapterNumber: num,
+            title: String(item?.title || '').trim(),
+            goal: String(item?.goal || '').trim(),
+            forbidden: String(item?.forbidden || '').trim(),
+            cast: Array.isArray(item?.cast) ? item.cast.map((x: any) => String(x || '').trim()).filter(Boolean) : [],
+            status: existingStatus.get(num) || 'planned',
+          };
+        })
+        .sort((a, b) => a.chapterNumber - b.chapterNumber);
+
+      const nextFs = [...(novel.foreshadowingItems || [])];
+      const existingTitles = new Set(nextFs.map((f) => f.title.trim()));
+      const rawFs: any[] = Array.isArray(parsed?.foreshadowing) ? parsed.foreshadowing : [];
+      for (const f of rawFs) {
+        const title = String(f?.title || '').trim();
+        if (!title || existingTitles.has(title)) continue;
+        existingTitles.add(title);
+        nextFs.push({
+          id: `fs_${Date.now().toString(36)}_${nextFs.length}`,
+          title,
+          detail: String(f?.detail || '').trim(),
+          plantedChapter: Math.max(1, Number(f?.plantedChapter) || 1),
+          targetChapter: f?.targetChapter ? Math.max(1, Number(f.targetChapter)) : null,
+          status: 'open',
+          resolvedChapter: null,
+          resolutionNote: '',
+        });
+      }
+
+      updateNovelField({ roadmap: nextRoadmap, foreshadowingItems: nextFs });
+      setExpandedRoadmapNum(activeChapter?.number || 1);
+      showToast(`已生成 ${nextRoadmap.length} 章路线图并同步 ${rawFs.length} 条伏笔`);
+    } catch (err: any) {
+      showToast(`生成路线图失败：${err?.message || '请检查推理节点状态'}`);
+    } finally {
+      setIsGeneratingRoadmap(false);
+    }
+  };
+
+  // Foreshadowing State Machine CRUD
+  const handleAddForeshadowing = () => {
+    if (!novel) return;
+    const curNum = activeChapter?.number || 1;
+    const item: ForeshadowingItem = {
+      id: `fs_${Date.now().toString(36)}`,
+      title: '',
+      detail: '',
+      plantedChapter: curNum,
+      targetChapter: Math.min(10, curNum + 3),
+      status: 'open',
+      resolvedChapter: null,
+      resolutionNote: '',
+    };
+    updateNovelField({ foreshadowingItems: [item, ...(novel.foreshadowingItems || [])] });
+  };
+
+  const handleUpdateForeshadowing = (id: string, patch: Partial<ForeshadowingItem>) => {
+    if (!novel) return;
+    updateNovelField({
+      foreshadowingItems: (novel.foreshadowingItems || []).map((f) => (f.id === id ? { ...f, ...patch } : f)),
+    });
+  };
+
+  const handleCycleForeshadowingStatus = (item: ForeshadowingItem) => {
+    const idx = FORESHADOW_STATUS_CYCLE.indexOf(item.status);
+    const nextStatus = FORESHADOW_STATUS_CYCLE[(idx + 1) % FORESHADOW_STATUS_CYCLE.length];
+    handleUpdateForeshadowing(item.id, {
+      status: nextStatus,
+      resolvedChapter: nextStatus === 'resolved' ? item.resolvedChapter || activeChapter?.number || 1 : null,
+    });
+  };
+
+  const handleDeleteForeshadowing = (id: string) => {
+    if (!novel) return;
+    updateNovelField({
+      foreshadowingItems: (novel.foreshadowingItems || []).filter((f) => f.id !== id),
+    });
+  };
+
+  const maybeAutoArchiveChapter = (ch: Chapter | null, minDeltaChars: number) => {
+    if (!novel?.autoArchive || !ch || isStreaming) return;
+    const len = countProseChars(ch.content);
+    const prevLen = Number(ch.archivedContentLen || 0);
+    if (len >= minDeltaChars && len - prevLen >= minDeltaChars) {
+      void extractChapterMemory(ch, { silent: true });
+    }
+  };
+
+  const handleSelectChapter = (nextId: string) => {
+    if (activeChapter && activeChapter.id !== nextId) {
+      maybeAutoArchiveChapter(activeChapter, 800);
+    }
+    setActiveChapterId(nextId);
+    const nextCh = chapters.find((c) => c.id === nextId);
+    if (nextCh) setExpandedRoadmapNum(nextCh.number);
+    setMobileSidebarOpen(false);
+  };
+
   const handleAddChapter = async () => {
     if (!novel) return;
+    if (activeChapter) {
+      maybeAutoArchiveChapter(activeChapter, 800);
+    }
     try {
+      const nextNum = chapters.length > 0 ? Math.max(...chapters.map((c) => c.number)) + 1 : 1;
+      const road = (novel.roadmap || []).find((r) => r.chapterNumber === nextNum);
       const res = await api.createChapter(novel.id, {
+        title: road?.title ? `第${nextNum}章　${road.title}` : `第${nextNum}章`,
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
         targetWords: params.targetWords,
       });
+      if (road?.goal) {
+        res.chapter.prompt = road.goal;
+        api.updateChapter(res.chapter.id, { prompt: road.goal }).catch(() => {});
+      }
       setChapters((prev) => [...prev, res.chapter]);
       setActiveChapterId(res.chapter.id);
+      setExpandedRoadmapNum(res.chapter.number);
       setMobileSidebarOpen(false);
-      showToast(`已新建第 ${res.chapter.number} 章`);
+      showToast(`已新建第 ${res.chapter.number} 章${road?.goal ? '（已自动带入路线图目标）' : ''}`);
     } catch (err: any) {
       showToast(err?.message || '新建章节失败');
     }
@@ -431,13 +688,43 @@ export const WriteView: React.FC<WriteViewProps> = ({
       if (novel.title.trim() && novel.title !== '未命名长篇') {
         loreBlocks.push(`【作品名】${novel.title.trim()}`);
       }
-      // Layer 1: Immutable Theme Anchor
+      // Layer 1: Immutable Theme Anchor & Finale Convergence
+      const roadmapList = [...(novel.roadmap || [])].sort((a, b) => a.chapterNumber - b.chapterNumber);
+      const curNum = activeChapter?.number || 1;
+      const curRoad = roadmapList.find((r) => r.chapterNumber === curNum);
+      const nextRoad = roadmapList.find((r) => r.chapterNumber === curNum + 1);
+      const finalRoad = roadmapList.length > 1 ? roadmapList[roadmapList.length - 1] : null;
+
       if (novel.theme?.trim()) {
-        loreBlocks.push(`【全书主旨与不可违背底线】\n${novel.theme.trim()}`);
+        const finaleHint =
+          finalRoad && finalRoad.chapterNumber > curNum && finalRoad.goal.trim()
+            ? `\n全书终局锚点（第${finalRoad.chapterNumber}章）：${finalRoad.goal.trim()}`
+            : '';
+        loreBlocks.push(`【全书主旨与不可违背底线】\n${novel.theme.trim()}${finaleHint}`);
       }
       if (novel.worldSetting.trim()) {
         loreBlocks.push(`【世界观与时代基调】\n${novel.worldSetting.trim()}`);
       }
+
+      // Layer 1.5: Current Chapter Roadmap Goal, Forbidden Zone & Next-Chapter Handoff
+      if (curRoad || nextRoad) {
+        const roadLines: string[] = [];
+        if (curRoad?.goal?.trim()) {
+          roadLines.push(`本章（第${curNum}章）推进目标：${curRoad.goal.trim()}`);
+        }
+        if (curRoad?.forbidden?.trim()) {
+          roadLines.push(`本章禁区（严禁提前揭露或违背）：${curRoad.forbidden.trim()}`);
+        }
+        if (nextRoad?.goal?.trim()) {
+          roadLines.push(
+            `下一章（第${curNum + 1}章）预告：${nextRoad.goal.trim()}（请为下一章留出接口，不要在本章提前把下一章的冲突演完）`
+          );
+        }
+        if (roadLines.length > 0) {
+          loreBlocks.push(`【本章路线目标与禁区】\n${roadLines.join('\n')}`);
+        }
+      }
+
       // Layer 2: Structured Character State Cards (only visible cards)
       const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
       if (validCards.length > 0) {
@@ -454,14 +741,69 @@ export const WriteView: React.FC<WriteViewProps> = ({
         loreBlocks.push(`【角色状态卡】\n${cardLines.join('\n')}`);
       }
 
-      // Layer 3: Per-chapter Chronological Event Ledger & Foreshadowing (archived chapters only)
+      // Layer 2.5: Foreshadowing State Machine (due now / overdue / open pool / resolved do-not-repeat)
+      const fsItems = (novel.foreshadowingItems || []).filter((f) => f.title.trim());
+      if (fsItems.length > 0) {
+        const fsLines: string[] = [];
+        const dueNow = fsItems.filter(
+          (f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter === curNum
+        );
+        const overdue = fsItems.filter(
+          (f) =>
+            (f.status === 'open' || f.status === 'reinforced') &&
+            f.targetChapter !== null &&
+            f.targetChapter < curNum
+        );
+        const openPool = fsItems.filter(
+          (f) =>
+            (f.status === 'open' || f.status === 'reinforced') &&
+            (f.targetChapter === null || f.targetChapter > curNum)
+        );
+        const resolved = fsItems.filter((f) => f.status === 'resolved');
+
+        if (dueNow.length > 0) {
+          fsLines.push(
+            `本章必须推进/回收：\n${dueNow
+              .map((f) => `- ${f.title}（第${f.plantedChapter}章埋设${f.detail ? `：${f.detail}` : ''}）`)
+              .join('\n')}`
+          );
+        }
+        if (overdue.length > 0) {
+          fsLines.push(
+            `超期未收提醒：\n${overdue
+              .map((f) => `- ${f.title}（原定第${f.targetChapter}章回收${f.detail ? `：${f.detail}` : ''}）`)
+              .join('\n')}`
+          );
+        }
+        if (openPool.length > 0) {
+          fsLines.push(
+            `在手未收伏笔池：${openPool
+              .slice(0, 8)
+              .map((f) => `${f.title}(第${f.plantedChapter}章埋)`)
+              .join('；')}`
+          );
+        }
+        if (resolved.length > 0) {
+          fsLines.push(
+            `已回收伏笔（剧情已揭晓，严禁当作新秘密重复揭秘）：${resolved
+              .slice(-8)
+              .map((f) => `${f.title}(第${f.resolvedChapter || '?'}章已收)`)
+              .join('；')}`
+          );
+        }
+        if (fsLines.length > 0) {
+          loreBlocks.push(`【伏笔状态机】\n${fsLines.join('\n')}`);
+        }
+      }
+
+      // Layer 3: Per-chapter Chronological Event Ledger (archived chapters only)
       if (earlierChaptersWithLedger.length > 0) {
         const ledgerLines = earlierChaptersWithLedger.map((c) => {
           const sum = c.summary?.trim() ? c.summary.trim() : '';
-          const fore = c.foreshadowing?.trim() ? `（伏笔：${c.foreshadowing.trim()}）` : '';
+          const fore = c.foreshadowing?.trim() ? `（线索：${c.foreshadowing.trim()}）` : '';
           return `[第${c.number}章 ${c.title}] ${sum}${fore}`;
         });
-        loreBlocks.push(`【前序事件账本与伏笔】\n${ledgerLines.join('\n')}`);
+        loreBlocks.push(`【前序事件账本】\n${ledgerLines.join('\n')}`);
       }
 
       // Layer 4: Cross-chapter retrieved historical prose snippets
@@ -621,8 +963,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
         },
       });
 
+      const completedContent = baseContent + result.content;
       const finalPatch: Partial<Chapter> = {
-        content: baseContent + result.content,
+        content: completedContent,
         thinking: result.thinking,
         tokensPerSec: result.tokensPerSec,
         durationSec: result.durationSec,
@@ -634,15 +977,30 @@ export const WriteView: React.FC<WriteViewProps> = ({
         thinkingEnabled: params.enableThinking,
         snapshots: nextSnapshots,
       };
+      let updatedChSnapshot: Chapter | null = null;
       setChapters((prev) =>
         prev.map((ch) => {
           if (ch.id !== chapterId) return ch;
           const next = { ...ch, ...finalPatch, updatedAt: Date.now() };
+          updatedChSnapshot = next;
           scheduleChapterSave(next, true);
           return next;
         })
       );
       onRefreshModels();
+
+      // Post-generation hooks: auto-archive and/or auto consistency critic
+      if (updatedChSnapshot) {
+        const finishedCh: Chapter = updatedChSnapshot;
+        const newLen = countProseChars(finishedCh.content);
+        const prevArchivedLen = Number(finishedCh.archivedContentLen || 0);
+        if (novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
+          void extractChapterMemory(finishedCh, { silent: true });
+        }
+        if (novel?.autoCritic && newLen >= 300) {
+          void runConsistencyCritic(finishedCh, { silent: true });
+        }
+      }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
         showToast('已停止生成，已输出内容已保存');
@@ -664,12 +1022,17 @@ export const WriteView: React.FC<WriteViewProps> = ({
     }
   };
 
-  // Extract chapter summary + foreshadowing + character state updates in one pass
-  const handleExtractChapterMemory = async () => {
-    if (!activeChapter?.content.trim() || !novel || isStreaming || isSummarizing) return;
-    setIsSummarizing(true);
+  // Extract chapter ledger + character state diff (locking coreTraits/speechStyle) + foreshadowing state machine transitions
+  const extractChapterMemory = async (targetChapter: Chapter | null, opts: { silent?: boolean } = {}) => {
+    const ch = targetChapter || activeChapter;
+    if (!ch?.content.trim() || !novel) return;
+    if (archivingChapterIdsRef.current.has(ch.id)) return;
+    archivingChapterIdsRef.current.add(ch.id);
+    if (!opts.silent) setIsSummarizing(true);
+
     const controller = new AbortController();
     const existingCardNames = (novel.characterCards || []).map((c) => c.name).filter(Boolean);
+    const activeFs = (novel.foreshadowingItems || []).filter((f) => f.status !== 'dropped');
 
     try {
       const res = await streamNovelCompletion({
@@ -678,24 +1041,32 @@ export const WriteView: React.FC<WriteViewProps> = ({
           {
             role: 'system',
             content:
-              '你是长篇小说记忆整理编辑。请阅读本章正文，严格输出一个合法 JSON 对象（不要额外说明文字），格式如下：\n' +
+              '你是长篇小说记忆归档编辑。请客观阅读本章正文，严格输出一个合法 JSON 对象（不要额外说明文字），格式如下：\n' +
               '{\n' +
-              '  "summary": "200-320字紧凑事件账本，按时间顺序保留关键行动、信息披露与关系变化",\n' +
-              '  "foreshadowing": "本章埋设或回收的伏笔/悬念清单（50-120字，无则留空字符串）",\n' +
-              '  "characterUpdates": [{"name": "角色名", "currentState": "本章结束时的处境与情绪", "relationships": "最新人物关系变动（无变动留空）"}]\n' +
-              '}',
+              '  "summary": "150-240字客观事实账本，按时间先后记录关键事件、物品变动、伤势与信息差，不写抒情评价",\n' +
+              '  "foreshadowing": "本章线索一句话概括（无则空）",\n' +
+              '  "characterUpdates": [{"name": "角色名", "currentState": "本章结束时的处境、伤势与心理", "relationships": "本章新发生的人物关系变动（无则空）"}],\n' +
+              '  "foreshadowingUpdates": [{"title": "已有伏笔标题", "status": "reinforced 或 resolved", "resolutionNote": "本章如何呼应或回收"}],\n' +
+              '  "newForeshadowing": [{"title": "新埋设伏笔短标题", "detail": "埋设细节", "targetChapter": null}]\n' +
+              '}\n' +
+              '注意：characterUpdates 只能更新动态处境与关系，绝不要改变角色原有性格底线。',
           },
           {
             role: 'user',
             content:
               (existingCardNames.length > 0 ? `【已有角色卡名录】${existingCardNames.join('、')}\n` : '') +
-              `【章节】第${activeChapter.number}章 ${activeChapter.title}\n\n${activeChapter.content.slice(0, 9000)}`,
+              (activeFs.length > 0
+                ? `【已有伏笔清单】\n${activeFs
+                    .map((f) => `- ${f.title}（${FORESHADOW_STATUS_LABEL[f.status]}，第${f.plantedChapter}章埋${f.detail ? `：${f.detail}` : ''}）`)
+                    .join('\n')}\n`
+                : '') +
+              `【章节】第${ch.number}章 ${ch.title}\n\n${ch.content.slice(0, 9500)}`,
           },
         ],
-        temperature: 0.25,
+        temperature: 0.2,
         topP: 0.85,
         repetitionPenalty: 1.0,
-        maxTokens: 900,
+        maxTokens: 1100,
         enableThinking: false,
         signal: controller.signal,
         onDelta: () => {},
@@ -704,16 +1075,26 @@ export const WriteView: React.FC<WriteViewProps> = ({
       const parsed = JSON.parse(stripJsonFence(res.content));
       const nextSummary = String(parsed?.summary || '').trim();
       const nextForeshadow = String(parsed?.foreshadowing || '').trim();
-      if (nextSummary || nextForeshadow) {
-        updateActiveChapter(
-          {
-            summary: nextSummary || activeChapter.summary,
-            foreshadowing: nextForeshadow,
-          },
-          true
-        );
-      }
+      const archivedLen = countProseChars(ch.content);
 
+      setChapters((prev) =>
+        prev.map((item) => {
+          if (item.id !== ch.id) return item;
+          const nextCh: Chapter = {
+            ...item,
+            summary: nextSummary || item.summary,
+            foreshadowing: nextForeshadow || item.foreshadowing,
+            archivedContentLen: archivedLen,
+            updatedAt: Date.now(),
+          };
+          scheduleChapterSave(nextCh, true);
+          return nextCh;
+        })
+      );
+
+      const novelPatch: Partial<NovelWorkspace> = {};
+
+      // Lock coreTraits & speechStyle: ONLY update currentState & relationships on existing cards
       const updates: Array<{ name?: string; currentState?: string; relationships?: string }> =
         Array.isArray(parsed?.characterUpdates) ? parsed.characterUpdates : [];
       if (updates.length > 0) {
@@ -739,15 +1120,279 @@ export const WriteView: React.FC<WriteViewProps> = ({
             });
           }
         }
-        updateNovelField({ characterCards: nextCards });
+        novelPatch.characterCards = nextCards;
       }
 
-      setMemoryTab('ledger');
-      showToast('已提炼本章事件账本、伏笔并同步更新角色状态卡');
+      // Apply Foreshadowing State Machine deltas
+      const fsUpdates: Array<{ title?: string; status?: string; resolutionNote?: string }> =
+        Array.isArray(parsed?.foreshadowingUpdates) ? parsed.foreshadowingUpdates : [];
+      const newFsList: Array<{ title?: string; detail?: string; targetChapter?: number | null }> =
+        Array.isArray(parsed?.newForeshadowing) ? parsed.newForeshadowing : [];
+      if (fsUpdates.length > 0 || newFsList.length > 0) {
+        const nextFs = [...(novel.foreshadowingItems || [])];
+        for (const upd of fsUpdates) {
+          const utitle = String(upd?.title || '').trim();
+          if (!utitle) continue;
+          const idx = nextFs.findIndex(
+            (f) => f.title.trim() === utitle || f.title.includes(utitle) || utitle.includes(f.title.trim())
+          );
+          if (idx !== -1) {
+            const st = upd.status === 'resolved' ? 'resolved' : upd.status === 'reinforced' ? 'reinforced' : nextFs[idx].status;
+            nextFs[idx] = {
+              ...nextFs[idx],
+              status: st,
+              resolvedChapter: st === 'resolved' ? ch.number : nextFs[idx].resolvedChapter,
+              resolutionNote: String(upd.resolutionNote || '').trim() || nextFs[idx].resolutionNote,
+            };
+          }
+        }
+        const existingTitles = new Set(nextFs.map((f) => f.title.trim()));
+        for (const nf of newFsList) {
+          const ntitle = String(nf?.title || '').trim();
+          if (!ntitle || existingTitles.has(ntitle)) continue;
+          existingTitles.add(ntitle);
+          nextFs.unshift({
+            id: `fs_${Date.now().toString(36)}_${nextFs.length}`,
+            title: ntitle,
+            detail: String(nf?.detail || '').trim(),
+            plantedChapter: ch.number,
+            targetChapter: nf?.targetChapter ? Math.max(ch.number + 1, Number(nf.targetChapter)) : null,
+            status: 'open',
+            resolvedChapter: null,
+            resolutionNote: '',
+          });
+        }
+        novelPatch.foreshadowingItems = nextFs;
+      }
+
+      // Auto-advance matching roadmap chapter status
+      if ((novel.roadmap || []).some((r) => r.chapterNumber === ch.number)) {
+        novelPatch.roadmap = (novel.roadmap || []).map((r) =>
+          r.chapterNumber === ch.number
+            ? { ...r, status: archivedLen >= 4000 ? 'done' : 'drafting' }
+            : r
+        );
+      }
+
+      if (Object.keys(novelPatch).length > 0) {
+        updateNovelField(novelPatch);
+      }
+
+      if (opts.silent) {
+        showToast(`已自动归档第 ${ch.number} 章账本、角色动态与伏笔状态`);
+      } else {
+        setMemoryTab('ledger');
+        showToast('已归档本章事件账本，并同步更新角色动态与伏笔状态');
+      }
     } catch (err: any) {
-      showToast(`提炼失败：${err?.message || '模型返回格式异常'}`);
+      if (!opts.silent) {
+        showToast(`归档失败：${err?.message || '模型返回格式异常'}`);
+      }
     } finally {
-      setIsSummarizing(false);
+      archivingChapterIdsRef.current.delete(ch.id);
+      if (!opts.silent) setIsSummarizing(false);
+    }
+  };
+
+  const handleExtractChapterMemory = () => {
+    if (isStreaming || isSummarizing) return;
+    void extractChapterMemory(activeChapter, { silent: false });
+  };
+
+  // Post-Write 5-Category Consistency Critic
+  const runConsistencyCritic = async (targetChapter?: Chapter | null, opts: { silent?: boolean } = {}) => {
+    const ch = targetChapter || activeChapter;
+    if (!ch?.content.trim() || !novel || isCritiquing) return;
+    setIsCritiquing(true);
+    try {
+      const curNum = ch.number;
+      const curRoad = (novel.roadmap || []).find((r) => r.chapterNumber === curNum);
+      const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
+      const fsItems = (novel.foreshadowingItems || []).filter((f) => f.title.trim());
+      const dueFs = fsItems.filter(
+        (f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter !== null && f.targetChapter <= curNum
+      );
+      const resolvedFs = fsItems.filter((f) => f.status === 'resolved');
+      const priorLedger = chapters
+        .filter((c) => c.number < curNum && c.summary?.trim())
+        .map((c) => `[第${c.number}章] ${c.summary.trim()}`)
+        .join('\n');
+
+      const anchorText = [
+        novel.theme?.trim() ? `【全书主旨与底线】${novel.theme.trim()}` : '',
+        novel.worldSetting?.trim() ? `【世界观】${novel.worldSetting.trim()}` : '',
+        curRoad?.goal?.trim() ? `【第${curNum}章目标】${curRoad.goal.trim()}` : '',
+        curRoad?.forbidden?.trim() ? `【第${curNum}章禁区（严禁违背或剧透）】${curRoad.forbidden.trim()}` : '',
+        validCards.length > 0
+          ? `【角色状态卡】\n${validCards
+              .map((c) => `- ${c.name}｜底线:${c.coreTraits}｜口癖:${c.speechStyle}｜现状:${c.currentState}｜关系:${c.relationships}`)
+              .join('\n')}`
+          : '',
+        dueFs.length > 0 ? `【本章待收伏笔】${dueFs.map((f) => `${f.title}(${f.detail})`).join('；')}` : '',
+        resolvedFs.length > 0 ? `【已回收伏笔（勿重复揭秘）】${resolvedFs.map((f) => f.title).join('；')}` : '',
+        priorLedger ? `【前序事件账本】\n${priorLedger}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const proseSlice = ch.content.trim().slice(-5000);
+      const res = await streamNovelCompletion({
+        model: activeBaseModel,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是严格的长篇小说防穿帮审校编辑。只检查 5 类客观硬伤，不点评文采：\n' +
+              '1. theme_forbidden: 违背全书底线或踩了本章禁区（提前剧透）\n' +
+              '2. ooc: 角色言行明显违背角色卡性格底线或说话口癖\n' +
+              '3. fact_state: 物品、伤势、地点、人物关系或信息差与前序账本冲突\n' +
+              '4. foreshadowing: 漏掉本章指定必收伏笔，或把已回收伏笔当新秘密重演\n' +
+              '5. timeline_repeat: 时间线错乱或与前文大段重复复读\n' +
+              '严格输出合法 JSON（不要 Markdown 解释）：\n' +
+              '{"ok": true或false, "summary": "一句话总评", "issues": [{"category": "上述5个枚举之一", "severity": "high或medium", "quote": "正文中出问题的原句摘录(15-60字)", "conflictSource": "冲突依据(如第2章账本/某角色卡/本章禁区)", "reason": "简明指出矛盾点", "suggestion": "具体修改方向"}]}\n' +
+              '若无明显硬伤，返回 {"ok": true, "summary": "未发现主旨违背、人设 OOC、设定冲突或伏笔穿帮。", "issues": []}，切勿吹毛求疵编造问题。',
+          },
+          {
+            role: 'user',
+            content: `${anchorText || '（暂无额外设定锚点，请重点检查段落内部前后一致性与重复复读）'}\n\n【待审校正文（第${curNum}章）】\n${proseSlice}`,
+          },
+        ],
+        temperature: 0.1,
+        topP: 0.85,
+        repetitionPenalty: 1.0,
+        maxTokens: 1100,
+        enableThinking: false,
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      });
+
+      const parsed = JSON.parse(stripJsonFence(res.content));
+      const rawIssues: any[] = Array.isArray(parsed?.issues) ? parsed.issues : [];
+      const issues: ConsistencyIssue[] = rawIssues.slice(0, 8).map((it, idx) => ({
+        id: `iss_${Date.now().toString(36)}_${idx}`,
+        category: (
+          ['theme_forbidden', 'ooc', 'fact_state', 'foreshadowing', 'timeline_repeat'].includes(it?.category)
+            ? it.category
+            : 'fact_state'
+        ) as ConsistencyIssue['category'],
+        severity: it?.severity === 'high' ? 'high' : 'medium',
+        quote: String(it?.quote || '').trim(),
+        conflictSource: String(it?.conflictSource || '设定锚点').trim(),
+        reason: String(it?.reason || '').trim(),
+        suggestion: String(it?.suggestion || '').trim(),
+      }));
+
+      setCriticResult({
+        chapterId: ch.id,
+        ok: issues.length === 0,
+        summary:
+          String(parsed?.summary || '').trim() ||
+          (issues.length === 0 ? '未发现明显主旨、人设或设定穿帮。' : `发现 ${issues.length} 处潜在穿帮点`),
+        issues,
+        checkedAt: Date.now(),
+      });
+      if (!opts.silent) {
+        showToast(
+          issues.length === 0
+            ? '防穿帮审校通过：未发现设定冲突'
+            : `防穿帮审校完成：发现 ${issues.length} 处潜在穿帮，请查看正文下方卡片`
+        );
+      }
+    } catch (err: any) {
+      if (!opts.silent) {
+        showToast(`防穿帮审校失败：${err?.message || '请检查推理节点状态'}`);
+      }
+    } finally {
+      setIsCritiquing(false);
+    }
+  };
+
+  // Targeted single-paragraph patch for a detected consistency issue (auto-saves snapshot for undo)
+  const handleFixConsistencyIssue = async (issue: ConsistencyIssue) => {
+    if (!activeChapter?.content.trim() || !novel || isStreaming || fixingIssueId) return;
+    setFixingIssueId(issue.id);
+    try {
+      const paras = activeChapter.content.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+      const quoteCore = issue.quote.replace(/[“”"'《》…]/g, '').trim();
+      let targetIdx = paras.findIndex((p) => quoteCore && p.includes(quoteCore.slice(0, Math.min(18, quoteCore.length))));
+      if (targetIdx === -1 && quoteCore.length >= 8) {
+        targetIdx = paras.findIndex((p) => p.includes(quoteCore.slice(0, 8)));
+      }
+      if (targetIdx === -1) targetIdx = paras.length - 1;
+
+      const beforePara = targetIdx > 0 ? paras[targetIdx - 1] : '';
+      const targetPara = paras[targetIdx];
+      const afterPara = targetIdx < paras.length - 1 ? paras[targetIdx + 1] : '';
+
+      const res = await streamNovelCompletion({
+        model: currentModelDisplay.id,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是长篇小说文字修订编辑。请只重写给定的「待修段落」以消除穿帮矛盾，严格保持原有文风、视角与前后文衔接，只输出修改后的这一段正文（不要解释、不要引号包裹）。',
+          },
+          {
+            role: 'user',
+            content:
+              `【冲突依据】${issue.conflictSource}\n` +
+              `【穿帮问题】${issue.reason}\n` +
+              `【修订方向】${issue.suggestion}\n\n` +
+              (beforePara ? `【上一段（勿改）】\n${beforePara}\n\n` : '') +
+              `【待修段落】\n${targetPara}\n\n` +
+              (afterPara ? `【下一段（勿改）】\n${afterPara}\n\n` : '') +
+              '请直接输出修订后的该段正文：',
+          },
+        ],
+        temperature: 0.45,
+        topP: 0.9,
+        repetitionPenalty: 1.03,
+        maxTokens: Math.max(400, Math.round(targetPara.length * 1.8)),
+        enableThinking: false,
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      });
+
+      const rewritten = res.content.trim();
+      if (!rewritten) throw new Error('模型未返回有效修订文本');
+
+      const snap: DraftSnapshot = {
+        id: `snap_${Date.now().toString(36)}`,
+        createdAt: Date.now(),
+        modelId: activeChapter.modelId,
+        modelLabel: `${activeChapter.modelLabel}（修订前备份）`,
+        styleLabel: activeChapter.styleLabel,
+        prompt: activeChapter.prompt,
+        content: activeChapter.content,
+        thinking: activeChapter.thinking,
+        thinkingEnabled: activeChapter.thinkingEnabled,
+        charCount: countProseChars(activeChapter.content),
+        tokensPerSec: activeChapter.tokensPerSec,
+        durationSec: activeChapter.durationSec,
+      };
+      const nextParas = [...paras];
+      nextParas[targetIdx] = rewritten;
+      updateActiveChapter(
+        {
+          content: nextParas.join('\n\n'),
+          snapshots: [snap, ...(activeChapter.snapshots || [])].slice(0, 12),
+        },
+        true
+      );
+      setCriticResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              issues: prev.issues.filter((i) => i.id !== issue.id),
+              ok: prev.issues.filter((i) => i.id !== issue.id).length === 0,
+            }
+          : null
+      );
+      showToast('已完成局部修正（修订前版本已自动存入右侧「版本」快照）');
+    } catch (err: any) {
+      showToast(`局部修正失败：${err?.message || '请稍后重试'}`);
+    } finally {
+      setFixingIssueId(null);
     }
   };
 
@@ -875,15 +1520,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     role="listitem"
                     tabIndex={0}
                     className={`chapter-item ${isAct ? 'is-active' : ''}`}
-                    onClick={() => {
-                      setActiveChapterId(ch.id);
-                      setMobileSidebarOpen(false);
-                    }}
+                    onClick={() => handleSelectChapter(ch.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setActiveChapterId(ch.id);
-                        setMobileSidebarOpen(false);
+                        handleSelectChapter(ch.id);
                       }
                     }}
                   >
@@ -918,7 +1559,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
             <div className="bible-card">
               <label className="bible-toggle">
-                <span>自动注入提示词</span>
+                <span>自动注入长篇记忆</span>
                 <input
                   type="checkbox"
                   checked={novel.injectIntoPrompt}
@@ -926,7 +1567,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 />
               </label>
 
-              <div className="segmented" style={{ marginBottom: 10 }}>
+              <div className="segmented memory-tabs-5" style={{ marginBottom: 10 }}>
                 <button
                   type="button"
                   className={`segmented-item ${memoryTab === 'theme' ? 'is-active' : ''}`}
@@ -936,10 +1577,30 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  className={`segmented-item ${memoryTab === 'roadmap' ? 'is-active' : ''}`}
+                  onClick={() => setMemoryTab('roadmap')}
+                >
+                  路线
+                </button>
+                <button
+                  type="button"
                   className={`segmented-item ${memoryTab === 'chars' ? 'is-active' : ''}`}
                   onClick={() => setMemoryTab('chars')}
                 >
-                  角色({novel.characterCards?.length || 0})
+                  角色
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${memoryTab === 'foreshadow' ? 'is-active' : ''}`}
+                  onClick={() => setMemoryTab('foreshadow')}
+                >
+                  伏笔
+                  {(novel.foreshadowingItems || []).some(
+                    (f) =>
+                      (f.status === 'open' || f.status === 'reinforced') &&
+                      f.targetChapter !== null &&
+                      f.targetChapter <= activeChapter.number
+                  ) && <span className="status-dot status-dot--warn" style={{ marginLeft: 3 }} />}
                 </button>
                 <button
                   type="button"
@@ -978,6 +1639,242 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       placeholder="时代背景、地理风貌、核心规则…"
                     />
                   </div>
+                  <div className="bible-auto-box">
+                    <label className="bible-toggle" style={{ marginBottom: 4 }}>
+                      <span>写完 / 切章自动归档账本</span>
+                      <input
+                        type="checkbox"
+                        checked={novel.autoArchive !== false}
+                        onChange={(e) => updateNovelField({ autoArchive: e.target.checked })}
+                      />
+                    </label>
+                    <label className="bible-toggle" style={{ marginBottom: 0 }}>
+                      <span>生成后自动防穿帮审校</span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(novel.autoCritic)}
+                        onChange={(e) => updateNovelField({ autoCritic: e.target.checked })}
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {memoryTab === 'roadmap' && (
+                <div className="form-stack">
+                  <div className="field-label-row">
+                    <span className="field-label">10 章分章路线图</span>
+                    <div className="toolbar-group" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={isStreaming || isGeneratingRoadmap}
+                        onClick={handleGenerateRoadmapAI}
+                        title="按当前主旨与角色卡自动规划 10 章骨架与伏笔"
+                      >
+                        <MagicWand size={11} style={{ marginRight: 2, verticalAlign: -1 }} />
+                        {isGeneratingRoadmap ? '规划中…' : 'AI 规划'}
+                      </button>
+                      {(novel.roadmap || []).length === 0 ? (
+                        <button type="button" className="link-btn" onClick={handleInitTenChapterRoadmap}>
+                          初始化10章
+                        </button>
+                      ) : (
+                        <button type="button" className="link-btn" onClick={handleAddRoadmapSlot}>
+                          + 加一章
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(novel.roadmap || []).length === 0 ? (
+                    <p className="field-hint">
+                      为全书规划 10 章推进目标与「本章禁区」，写作时自动注入当前章目标、下章接口和第 10 章终局锚点，防止提前剧透或写歪。
+                    </p>
+                  ) : (
+                    <div className="roadmap-list">
+                      {(novel.roadmap || []).map((item) => {
+                        const isCur = item.chapterNumber === activeChapter.number;
+                        const isExp = expandedRoadmapNum === item.chapterNumber;
+                        return (
+                          <div key={item.chapterNumber} className={`roadmap-card ${isCur ? 'is-current' : ''}`}>
+                            <button
+                              type="button"
+                              className="roadmap-card-head"
+                              onClick={() => setExpandedRoadmapNum(isExp ? null : item.chapterNumber)}
+                            >
+                              <span className="roadmap-card-num mono">
+                                {String(item.chapterNumber).padStart(2, '0')}
+                              </span>
+                              <span className="roadmap-card-title">
+                                {item.title || item.goal || `第 ${item.chapterNumber} 章`}
+                              </span>
+                              <span className={`roadmap-status roadmap-status--${item.status}`}>
+                                {item.status === 'done' ? '已完' : item.status === 'drafting' ? '在写' : '待写'}
+                              </span>
+                            </button>
+
+                            {isExp && (
+                              <div className="roadmap-card-body">
+                                <input
+                                  className="minimal-input"
+                                  style={{ height: 27, fontSize: 12 }}
+                                  value={item.title}
+                                  onChange={(e) => handleUpdateRoadmapItem(item.chapterNumber, { title: e.target.value })}
+                                  placeholder="章名（可选）"
+                                />
+                                <textarea
+                                  className="minimal-textarea"
+                                  rows={2}
+                                  value={item.goal}
+                                  onChange={(e) => handleUpdateRoadmapItem(item.chapterNumber, { goal: e.target.value })}
+                                  placeholder="本章核心推进目标（30-60字）"
+                                />
+                                <input
+                                  className="minimal-input"
+                                  style={{ height: 27, fontSize: 12 }}
+                                  value={item.forbidden}
+                                  onChange={(e) => handleUpdateRoadmapItem(item.chapterNumber, { forbidden: e.target.value })}
+                                  placeholder="本章禁区 / 暂不揭露（防提前剧透）"
+                                />
+                                <div className="field-label-row">
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    onClick={() =>
+                                      handleUpdateRoadmapItem(item.chapterNumber, {
+                                        status:
+                                          item.status === 'planned'
+                                            ? 'drafting'
+                                            : item.status === 'drafting'
+                                              ? 'done'
+                                              : 'planned',
+                                      })
+                                    }
+                                  >
+                                    切换状态
+                                  </button>
+                                  {isCur && item.goal.trim() && (
+                                    <button
+                                      type="button"
+                                      className="link-btn"
+                                      onClick={() => {
+                                        updateActiveChapter({ prompt: item.goal.trim() });
+                                        showToast('已填入当前章节指令框');
+                                      }}
+                                    >
+                                      填入本章指令
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {memoryTab === 'foreshadow' && (
+                <div className="form-stack">
+                  <div className="field-label-row">
+                    <span className="field-label">
+                      伏笔回收状态机 ({(novel.foreshadowingItems || []).length})
+                    </span>
+                    <button type="button" className="link-btn" onClick={handleAddForeshadowing}>
+                      <Plus size={12} style={{ marginRight: 2 }} />
+                      埋新伏笔
+                    </button>
+                  </div>
+
+                  {(novel.foreshadowingItems || []).length === 0 ? (
+                    <p className="field-hint">
+                      记录跨章伏笔的埋设章与目标回收章；到回收章自动置顶提醒，已回收条目会自动标记勿重复揭秘。归档章节时也会自动识别更新。
+                    </p>
+                  ) : (
+                    <div className="roadmap-list">
+                      {(novel.foreshadowingItems || []).map((item) => {
+                        const isDueNow =
+                          (item.status === 'open' || item.status === 'reinforced') &&
+                          item.targetChapter === activeChapter.number;
+                        const isOverdue =
+                          (item.status === 'open' || item.status === 'reinforced') &&
+                          item.targetChapter !== null &&
+                          item.targetChapter < activeChapter.number;
+                        return (
+                          <div key={item.id} className="fs-card">
+                            <div className="char-card-head">
+                              <input
+                                className="minimal-input"
+                                style={{ height: 27, fontSize: 12, fontWeight: 600 }}
+                                value={item.title}
+                                onChange={(e) => handleUpdateForeshadowing(item.id, { title: e.target.value })}
+                                placeholder="伏笔短标题"
+                              />
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={() => handleDeleteForeshadowing(item.id)}
+                                aria-label="删除伏笔"
+                              >
+                                <Trash size={12} />
+                              </button>
+                            </div>
+                            <div className="fs-meta-row">
+                              <button
+                                type="button"
+                                className={`fs-status-pill fs-status-pill--${item.status}`}
+                                onClick={() => handleCycleForeshadowingStatus(item)}
+                                title="点击切换伏笔状态"
+                              >
+                                {FORESHADOW_STATUS_LABEL[item.status]}
+                              </button>
+                              {isDueNow && <span className="fs-alert fs-alert--due">本章必收</span>}
+                              {isOverdue && <span className="fs-alert fs-alert--over">超期未收</span>}
+                              <span className="fs-chap-inputs mono">
+                                第
+                                <input
+                                  type="number"
+                                  min={1}
+                                  className="fs-mini-num"
+                                  value={item.plantedChapter}
+                                  onChange={(e) =>
+                                    handleUpdateForeshadowing(item.id, {
+                                      plantedChapter: Math.max(1, Number(e.target.value) || 1),
+                                    })
+                                  }
+                                />
+                                埋 → 第
+                                <input
+                                  type="number"
+                                  min={1}
+                                  className="fs-mini-num"
+                                  value={item.targetChapter ?? ''}
+                                  placeholder="?"
+                                  onChange={(e) =>
+                                    handleUpdateForeshadowing(item.id, {
+                                      targetChapter: e.target.value ? Math.max(1, Number(e.target.value)) : null,
+                                    })
+                                  }
+                                />
+                                收
+                              </span>
+                            </div>
+                            <input
+                              className="minimal-input"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              value={item.detail}
+                              onChange={(e) => handleUpdateForeshadowing(item.id, { detail: e.target.value })}
+                              placeholder="埋设细节 / 回收说明"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1410,11 +2307,21 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   <button
                     type="button"
                     className="btn btn--ghost"
+                    onClick={() => runConsistencyCritic(activeChapter, { silent: false })}
+                    disabled={isCritiquing}
+                    title="对照主旨、禁区、角色卡、伏笔与前序账本检查 5 类硬穿帮"
+                  >
+                    <ShieldCheck size={14} />
+                    {isCritiquing ? '审校中…' : '防穿帮审校'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--ghost"
                     onClick={handleExtractChapterMemory}
                     disabled={isSummarizing}
                   >
                     <BookOpenText size={14} />
-                    {isSummarizing ? '提炼账本中…' : '归档本章记忆'}
+                    {isSummarizing ? '归档中…' : '归档本章记忆'}
                   </button>
                   <button type="button" className="btn btn--ghost" onClick={handleExportMarkdown}>
                     <DownloadSimple size={14} />
@@ -1422,6 +2329,63 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+
+            {criticResult && criticResult.chapterId === activeChapter.id && (
+              <section className="critic-panel" aria-label="写后防穿帮审校结果">
+                <div className="critic-head">
+                  <div className="toolbar-group" style={{ gap: 7 }}>
+                    <ShieldCheck
+                      size={15}
+                      style={{ color: criticResult.ok ? 'var(--status-online, #1b7352)' : 'var(--status-error)' }}
+                    />
+                    <strong className="critic-title">
+                      {criticResult.ok ? '防穿帮审校通过' : `防穿帮审校发现 ${criticResult.issues.length} 处潜在冲突`}
+                    </strong>
+                    <span className="panel-meta">{criticResult.summary}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 26, height: 26 }}
+                    onClick={() => setCriticResult(null)}
+                    aria-label="收起审校结果"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+
+                {criticResult.issues.length > 0 && (
+                  <div className="critic-list">
+                    {criticResult.issues.map((iss) => (
+                      <div key={iss.id} className="critic-issue-card">
+                        <div className="critic-issue-top">
+                          <div className="toolbar-group" style={{ gap: 6 }}>
+                            <span className={`critic-sev critic-sev--${iss.severity}`}>
+                              {iss.severity === 'high' ? '高危' : '提示'}
+                            </span>
+                            <span className="model-tag">{CRITIC_CATEGORY_LABEL[iss.category]}</span>
+                            <span className="panel-meta">依据：{iss.conflictSource}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                            disabled={Boolean(fixingIssueId) || isStreaming}
+                            onClick={() => handleFixConsistencyIssue(iss)}
+                          >
+                            <MagicWand size={12} />
+                            <span>{fixingIssueId === iss.id ? '修正中…' : '一键局部修正'}</span>
+                          </button>
+                        </div>
+                        {iss.quote && <blockquote className="critic-quote">「{iss.quote}」</blockquote>}
+                        <p className="critic-reason">{iss.reason}</p>
+                        {iss.suggestion && <p className="critic-suggest">建议：{iss.suggestion}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             )}
           </div>
         </div>

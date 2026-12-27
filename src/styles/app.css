@@ -2706,3 +2706,398 @@ button.ds-tag:hover {
   border-color: var(--accent);
   color: var(--accent-on);
 }
+
+.ds-batch-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.ds-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ds-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ds-row-check-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 2px 4px 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ds-row-check {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.row-item.is-selected {
+  background: var(--bg-sidebar);
+  margin: 0 -10px;
+  padding-left: 10px;
+  padding-right: 10px;
+  border-radius: var(--radius-sm);
+}
+
+.ds-danger-btn:not(:disabled) {
+  color: var(--status-error);
+}
+
+.ds-danger-btn:not(:disabled):hover {
+  border-color: var(--status-error);
+  color: var(--status-error);
+}
+
+.ds-batch-tag-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ds-synth-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.ds-synth-queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.ds-synth-queue-name {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-synth-status {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.ds-synth-status--running {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ds-synth-status--done {
+  color: var(--status-online, #1b7352);
+}
+
+.ds-synth-status--error {
+  color: var(--status-error);
+}
+
+.train-tag-ds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.train-tag-ds-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.train-tag-ds-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.memory-tabs-5 .segmented-item {
+  padding: 5px 4px;
+  font-size: 11.5px;
+}
+
+.bible-auto-box {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.roadmap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.roadmap-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.roadmap-card.is-current {
+  border-color: var(--border-strong);
+}
+
+.roadmap-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  text-align: left;
+  font-size: 12px;
+}
+
+.roadmap-card-num {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.roadmap-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.roadmap-status {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.roadmap-status--drafting {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.roadmap-status--done {
+  color: var(--status-online, #1b7352);
+  border-color: var(--status-online, #1b7352);
+}
+
+.roadmap-card-body {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fs-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fs-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.fs-status-pill {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-sidebar);
+}
+
+.fs-status-pill--reinforced {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.fs-status-pill--resolved {
+  color: var(--status-online, #1b7352);
+  border-color: var(--status-online, #1b7352);
+}
+
+.fs-status-pill--dropped {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.fs-alert {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+}
+
+.fs-alert--due {
+  background: var(--accent);
+  color: var(--accent-on);
+}
+
+.fs-alert--over {
+  color: var(--status-error);
+  border: 1px solid var(--status-error);
+}
+
+.fs-chap-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--text-muted);
+  margin-left: auto;
+}
+
+.fs-mini-num {
+  width: 30px;
+  height: 20px;
+  padding: 0 3px;
+  text-align: center;
+  font-size: 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-sidebar);
+  color: var(--text-primary);
+}
+
+.critic-panel {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.critic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.critic-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.critic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.critic-issue-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.critic-issue-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.critic-sev {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.critic-sev--high {
+  color: var(--status-error);
+  border: 1px solid var(--status-error);
+}
+
+.critic-sev--medium {
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+}
+
+.critic-quote {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-sidebar);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.critic-reason {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  line-height: 1.55;
+}
+
+.critic-suggest {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}

@@ -113,6 +113,16 @@ export const api = {
   },
   datasetDownloadUrl: (id: string) => `/api/datasets/${id}/download`,
   deleteDataset: (id: string) => request<{ ok: boolean }>(`/api/datasets/${id}`, { method: 'DELETE' }),
+  batchDeleteDatasets: (ids: string[]) =>
+    request<{ ok: boolean; deletedIds: string[]; skippedIds: string[] }>('/api/datasets/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  batchTagDatasets: (payload: { ids: string[]; tags: string[]; mode: 'append' | 'replace' }) =>
+    request<{ ok: boolean; updatedIds: string[]; skippedIds: string[] }>('/api/datasets/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   synthesizeSftStream: async (
     datasetId: string,
@@ -121,6 +131,7 @@ export const api = {
       bookTheme?: string;
       styleHint?: string;
       maxSamples?: number;
+      extraTags?: string[];
       provider: 'worker' | 'external';
       externalConfig?: { baseUrl: string; apiKey: string; model: string };
     },
@@ -171,7 +182,9 @@ export const api = {
   // Team Training Runs
   runs: () => request<{ runs: TrainingRun[] }>('/api/runs'),
   createRun: (payload: {
-    datasetId: string;
+    datasetId?: string;
+    datasetTag?: string;
+    datasetIds?: string[];
     name: string;
     baseModel: string;
     trainMethod: TrainMethod;

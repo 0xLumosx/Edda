@@ -203,9 +203,16 @@ function ensureColumn(table, column, definition) {
 ensureColumn('datasets', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novels', 'theme', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('novels', 'character_cards_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('novels', 'roadmap_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('novels', 'foreshadowing_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('novels', 'auto_archive', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('novels', 'auto_critic', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'foreshadowing', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('chapters', 'archived_content_len', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('training_runs', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
+ensureColumn('training_runs', 'dataset_file_path', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('training_runs', 'dataset_format', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('lora_adapters', 'artifact_type', "TEXT NOT NULL DEFAULT 'lora'");
 ensureColumn('lora_adapters', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 

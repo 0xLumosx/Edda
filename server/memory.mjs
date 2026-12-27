@@ -235,6 +235,7 @@ export async function synthesizeMemoryAlignedSft({
   const targetChunks = chunks.slice(0, limit);
   const synthesized = [];
   const rollingLedger = [];
+  const rollingForeshadowing = [];
 
   for (let i = 0; i < targetChunks.length; i++) {
     const prose = targetChunks[i];
@@ -249,10 +250,13 @@ export async function synthesizeMemoryAlignedSft({
       {
         role: 'system',
         content:
-          '你是资深中文小说编辑。请阅读给定小说片段，严格输出一个合法 JSON 对象（不要任何 Markdown 解释文字），包含字段：\n' +
-          '- "theme": 本片段呼应的核心主旨或氛围基调（20-40字）\n' +
+          '你是资深中文长篇小说编辑。请阅读给定小说片段，严格输出一个合法 JSON 对象（不要任何 Markdown 解释文字），包含字段：\n' +
+          '- "theme": 本片段呼应的核心主旨与底线（20-40字）\n' +
+          '- "chapterGoal": 本场核心剧情推进目标（25-50字）\n' +
+          '- "forbidden": 本场尚不能提前揭破的悬念或叙事禁区（15-35字，无则留空）\n' +
           '- "characters": 出场角色性格与状态简表（字符串，每人一行：姓名｜性格底线与口癖｜当前处境）\n' +
-          '- "sceneSummary": 用 60-100 字客观概括本片段发生的关键事件（供下一场当前情账本）\n' +
+          '- "foreshadowingNote": 本段呼应/回收或新埋设的关键伏笔一句话（15-40字，无则留空）\n' +
+          '- "sceneSummary": 用 60-100 字客观概括本片段发生的关键事实、物品与状态变化（供下一场当前情账本）\n' +
           '- "sceneOutline": 反向提炼出写这段正文所需的剧情细纲与冲突推进指令（80-160字，不要照抄原句）\n' +
           '- "styleNote": 文风特征一句话（15-30字）',
       },
@@ -261,6 +265,9 @@ export async function synthesizeMemoryAlignedSft({
         content:
           (bookTheme ? `【作品已知主旨参考】${bookTheme}\n` : '') +
           (styleHint ? `【目标文风参考】${styleHint}\n` : '') +
+          (rollingForeshadowing.length > 0
+            ? `【前序在手伏笔】${rollingForeshadowing.slice(-4).join('；')}\n`
+            : '') +
           (rollingLedger.length > 0
             ? `【前序事件账本】\n${rollingLedger.slice(-4).join('\n')}\n\n`
             : '') +
@@ -291,17 +298,32 @@ export async function synthesizeMemoryAlignedSft({
     }
 
     const theme = String(parsed?.theme || bookTheme || '保持叙事连贯与人物动机真实').trim();
+    const chapterGoal = String(parsed?.chapterGoal || '').trim();
+    const forbidden = String(parsed?.forbidden || '').trim();
     const characters = String(parsed?.characters || '').trim();
+    const foreshadowingNote = String(parsed?.foreshadowingNote || '').trim();
     const sceneOutline = String(parsed?.sceneOutline || '').trim() || '请延续前文氛围与人物性格推进本场剧情。';
     const sceneSummary = String(parsed?.sceneSummary || '').trim();
     const styleNote = String(parsed?.styleNote || styleHint || '').trim();
 
+    const roadmapLines = [];
+    if (chapterGoal) roadmapLines.push(`本章推进目标：${chapterGoal}`);
+    if (forbidden) roadmapLines.push(`本章禁区（不得提前揭露或违背）：${forbidden}`);
+
+    const fsLines = [];
+    if (foreshadowingNote) fsLines.push(`本场需呼应/推进伏笔：${foreshadowingNote}`);
+    if (rollingForeshadowing.length > 0) {
+      fsLines.push(`在手未收伏笔池：${rollingForeshadowing.slice(-4).join('；')}`);
+    }
+
     const sysParts = [
-      '你是 Edda，一位注重叙事节奏与文学细节的中文长篇小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现。',
+      '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严格遵守全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleNote ? `文风要求：${styleNote}` : '',
-      `【全书主旨与底线】\n${theme}`,
+      `【全书主旨与不可违背底线】\n${theme}`,
+      roadmapLines.length > 0 ? `【本章路线目标与禁区】\n${roadmapLines.join('\n')}` : '',
       characters ? `【角色状态卡】\n${characters}` : '',
+      fsLines.length > 0 ? `【伏笔状态机】\n${fsLines.join('\n')}` : '',
       rollingLedger.length > 0 ? `【前序事件账本】\n${rollingLedger.slice(-6).join('\n')}` : '',
     ].filter(Boolean);
 
@@ -320,6 +342,9 @@ export async function synthesizeMemoryAlignedSft({
 
     if (sceneSummary) {
       rollingLedger.push(`[片段${i + 1}] ${sceneSummary}`);
+    }
+    if (foreshadowingNote) {
+      rollingForeshadowing.push(foreshadowingNote);
     }
   }
 

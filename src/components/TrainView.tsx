@@ -6,6 +6,7 @@ import {
   Play,
   SlidersHorizontal,
   Sparkle,
+  Tag,
   WarningCircle,
 } from '@phosphor-icons/react';
 import {
@@ -19,6 +20,7 @@ import { api } from '../lib/api';
 import type { DatasetItem, GpuWorker, TrainMethod, TrainingConfig } from '../types';
 
 interface TrainViewProps {
+  datasetsVersion: number;
   preselectedDatasetId: string | null;
   workers: GpuWorker[];
   showToast: (msg: string) => void;
@@ -27,6 +29,7 @@ interface TrainViewProps {
 }
 
 export const TrainView: React.FC<TrainViewProps> = ({
+  datasetsVersion,
   preselectedDatasetId,
   workers,
   showToast,
@@ -34,10 +37,13 @@ export const TrainView: React.FC<TrainViewProps> = ({
   onGoDatasets,
 }) => {
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
+  const [sourceMode, setSourceMode] = useState<'single' | 'tag'>('single');
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>(preselectedDatasetId || '');
+  const [selectedTag, setSelectedTag] = useState<string>('');
+  const [excludedTagDatasetIds, setExcludedTagDatasetIds] = useState<string[]>([]);
   const [runName, setRunName] = useState('');
   const [baseModel, setBaseModel] = useState(DEFAULT_BASE_MODEL);
-  const [activePreset, setActivePreset] = useState<string>('4090-14b-qlora');
+  const [activePreset, setActivePreset] = useState<string>('5090-14b-qlora');
   const [cfg, setCfg] = useState<TrainingConfig>({ ...DEFAULT_TRAINING_CONFIG });
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -56,14 +62,18 @@ export const TrainView: React.FC<TrainViewProps> = ({
       .datasets()
       .then((res) => {
         setDatasets(res.datasets);
-        if (preselectedDatasetId && res.datasets.some((d) => d.id === preselectedDatasetId)) {
-          setSelectedDatasetId(preselectedDatasetId);
-        } else if (!selectedDatasetId && res.datasets.length > 0) {
-          setSelectedDatasetId(res.datasets[0].id);
-        }
+        setSelectedDatasetId((curr) => {
+          if (preselectedDatasetId && res.datasets.some((d) => d.id === preselectedDatasetId)) {
+            return preselectedDatasetId;
+          }
+          if (curr && res.datasets.some((d) => d.id === curr)) {
+            return curr;
+          }
+          return res.datasets.length > 0 ? res.datasets[0].id : '';
+        });
       })
       .catch(() => {});
-  }, [preselectedDatasetId]);
+  }, [preselectedDatasetId, datasetsVersion]);
 
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
@@ -81,6 +91,52 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const selectedDataset = useMemo(
     () => datasets.find((d) => d.id === selectedDatasetId) || null,
     [datasets, selectedDatasetId]
+  );
+
+  const teamTagGroups = useMemo(() => {
+    const map = new Map<string, DatasetItem[]>();
+    for (const ds of datasets) {
+      for (const rawTag of ds.tags || []) {
+        const t = rawTag.trim();
+        if (!t) continue;
+        const arr = map.get(t) || [];
+        arr.push(ds);
+        map.set(t, arr);
+      }
+    }
+    return [...map.entries()].sort((a, b) => b[1].length - a[1].length);
+  }, [datasets]);
+
+  useEffect(() => {
+    if (teamTagGroups.length === 0) {
+      setSelectedTag('');
+      return;
+    }
+    if (!selectedTag || !teamTagGroups.some(([t]) => t === selectedTag)) {
+      setSelectedTag(teamTagGroups[0][0]);
+      setExcludedTagDatasetIds([]);
+    }
+  }, [teamTagGroups, selectedTag]);
+
+  const tagMatchedDatasets = useMemo(() => {
+    if (!selectedTag) return [];
+    const found = teamTagGroups.find(([t]) => t === selectedTag);
+    return found ? found[1] : [];
+  }, [teamTagGroups, selectedTag]);
+
+  const activeTagDatasets = useMemo(() => {
+    const excluded = new Set(excludedTagDatasetIds);
+    return tagMatchedDatasets.filter((d) => !excluded.has(d.id));
+  }, [tagMatchedDatasets, excludedTagDatasetIds]);
+
+  const activeTrainingDatasets = sourceMode === 'tag' ? activeTagDatasets : selectedDataset ? [selectedDataset] : [];
+  const totalMergedSamples = useMemo(
+    () => activeTrainingDatasets.reduce((acc, d) => acc + d.sampleCount, 0),
+    [activeTrainingDatasets]
+  );
+  const totalMergedChars = useMemo(
+    () => activeTrainingDatasets.reduce((acc, d) => acc + d.totalChars, 0),
+    [activeTrainingDatasets]
   );
 
   const applyPreset = (presetId: string) => {
@@ -136,23 +192,41 @@ export const TrainView: React.FC<TrainViewProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDataset) {
-      setError('请先在「数据集」中上传或载入一份语料。');
+    if (activeTrainingDatasets.length === 0) {
+      setError(
+        sourceMode === 'tag'
+          ? '请先选择一个包含语料的标签，并至少勾选 1 份数据集。'
+          : '请先在「数据集」中上传或载入一份语料。'
+      );
       return;
     }
-    if (cfg.trainMethod === 'dpo_lora' && selectedDataset.format !== 'dpo_preference') {
-      setError('当前选中的数据集不是 DPO 偏好对格式（需包含 prompt / chosen / rejected）。');
-      return;
+    if (cfg.trainMethod === 'dpo_lora') {
+      const nonDpo = activeTrainingDatasets.filter((d) => d.format !== 'dpo_preference');
+      if (nonDpo.length > 0) {
+        setError(
+          `DPO 偏好对齐要求全部所选数据集均为 dpo_preference 格式（不匹配：${nonDpo
+            .slice(0, 3)
+            .map((d) => d.name)
+            .join('、')}）。`
+        );
+        return;
+      }
     }
     setSubmitting(true);
     setError(null);
     try {
       const cleanBase = baseModel.trim() || DEFAULT_BASE_MODEL;
+      const defaultLabel =
+        sourceMode === 'tag' && selectedTag
+          ? `${selectedTag}-${activeTrainingDatasets.length}合集`
+          : activeTrainingDatasets[0].name;
       const finalName =
         runName.trim() ||
-        `${selectedDataset.name}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`;
+        `${defaultLabel}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`;
       const res = await api.createRun({
-        datasetId: selectedDataset.id,
+        ...(sourceMode === 'tag'
+          ? { datasetTag: selectedTag, datasetIds: activeTrainingDatasets.map((d) => d.id) }
+          : { datasetId: activeTrainingDatasets[0].id }),
         name: finalName,
         baseModel: cleanBase,
         trainMethod: cfg.trainMethod,
@@ -243,11 +317,11 @@ export const TrainView: React.FC<TrainViewProps> = ({
             )}
           </section>
 
-          {/* GPU Preset Bar */}
+          {/* GPU Preset Bar (RTX 5090 32GB only) */}
           <section className="panel">
             <div className="panel-head">
-              <h2 className="panel-title">GPU 显存快捷预设</h2>
-              <span className="panel-meta">按国内常见租卡档位匹配，后续仍可微调任意参数</span>
+              <h2 className="panel-title">训练卡预设</h2>
+              <span className="panel-meta">按当前 RTX 5090 32GB 训练卡校准，下方仍可微调任意参数</span>
             </div>
             <div className="preset-strip">
               {GPU_TRAINING_PRESETS.map((p) => (
@@ -268,8 +342,114 @@ export const TrainView: React.FC<TrainViewProps> = ({
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">语料与底座模型</h2>
+              <div className="segmented" style={{ width: 'auto' }}>
+                <button
+                  type="button"
+                  className={`segmented-item ${sourceMode === 'single' ? 'is-active' : ''}`}
+                  onClick={() => setSourceMode('single')}
+                >
+                  单份语料
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${sourceMode === 'tag' ? 'is-active' : ''}`}
+                  onClick={() => setSourceMode('tag')}
+                >
+                  按统一标签合并
+                </button>
+              </div>
             </div>
 
+            {sourceMode === 'tag' ? (
+              <div className="form-stack" style={{ marginBottom: 12 }}>
+                {teamTagGroups.length === 0 ? (
+                  <div className="subpanel">
+                    <p className="field-hint" style={{ marginBottom: 8 }}>
+                      当前还没有带标签的语料。先去「数据集」页面勾选多份语料点击「批量标签」打上统一标签，即可在此一键合并进同一轮训练集。
+                    </p>
+                    <button type="button" className="btn" onClick={onGoDatasets}>
+                      前往「数据集」打标签
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="field-group">
+                      <label className="field-label">选择统一标签（自动合并该标签下的全部语料）</label>
+                      <div className="tag-filter-bar" style={{ marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
+                        {teamTagGroups.map(([tag, list]) => {
+                          const totalCnt = list.reduce((acc, item) => acc + item.sampleCount, 0);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`tag-filter-pill ${selectedTag === tag ? 'is-active' : ''}`}
+                              onClick={() => {
+                                setSelectedTag(tag);
+                                setExcludedTagDatasetIds([]);
+                              }}
+                            >
+                              <Tag size={10} />
+                              <span>{tag}</span>
+                              <span className="tabular">
+                                ({list.length} 份 · {totalCnt} 条)
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {tagMatchedDatasets.length > 0 && (
+                      <div className="subpanel form-stack" style={{ gap: 6 }}>
+                        <div className="field-label-row">
+                          <span className="field-label">
+                            已合并 #{selectedTag}：纳入 {activeTagDatasets.length} / {tagMatchedDatasets.length} 份 · 共{' '}
+                            {totalMergedSamples.toLocaleString()} 条样本（{totalMergedChars.toLocaleString()} 字）
+                          </span>
+                        </div>
+                        <div className="train-tag-ds-list">
+                          {tagMatchedDatasets.map((ds) => {
+                            const included = !excludedTagDatasetIds.includes(ds.id);
+                            return (
+                              <label key={ds.id} className="train-tag-ds-row">
+                                <input
+                                  type="checkbox"
+                                  className="ds-row-check"
+                                  checked={included}
+                                  onChange={() =>
+                                    setExcludedTagDatasetIds((prev) =>
+                                      prev.includes(ds.id) ? prev.filter((id) => id !== ds.id) : [...prev, ds.id]
+                                    )
+                                  }
+                                />
+                                <span className="train-tag-ds-name">{ds.name}</span>
+                                <span className="model-tag">{ds.format}</span>
+                                <span className="panel-meta tabular" style={{ marginLeft: 'auto' }}>
+                                  {ds.sampleCount} 条 · {ds.totalChars.toLocaleString()} 字
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="run-name">
+                    训练任务 / 产出模型命名
+                  </label>
+                  <input
+                    id="run-name"
+                    className="minimal-input"
+                    value={runName}
+                    onChange={(e) => setRunName(e.target.value)}
+                    placeholder="留空自动按标签与方法生成"
+                  />
+                </div>
+              </div>
+            ) : (
             <div className="form-row-2">
               <div className="field-group">
                 <label className="field-label">选择团队训练集（支持复用协作者语料）</label>
@@ -337,6 +517,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                 />
               </div>
             </div>
+            )}
 
             <div className="form-row-2" style={{ marginTop: 12 }}>
               <div className="field-group">
@@ -894,8 +1075,12 @@ export const TrainView: React.FC<TrainViewProps> = ({
             <div className="train-submit-summary">
               <Sparkle size={15} style={{ color: 'var(--text-muted)' }} />
               <span>
-                {selectedDataset
-                  ? `${currentMethodMeta?.shortLabel} · ${baseModel.trim() || DEFAULT_BASE_MODEL} · ${selectedDataset.name} · ${cfg.precision.toUpperCase()} · ${
+                {activeTrainingDatasets.length > 0
+                  ? `${currentMethodMeta?.shortLabel} · ${baseModel.trim() || DEFAULT_BASE_MODEL} · ${
+                      sourceMode === 'tag' && selectedTag
+                        ? `#${selectedTag}（${activeTrainingDatasets.length} 份 / ${totalMergedSamples} 条）`
+                        : activeTrainingDatasets[0].name
+                    } · ${cfg.precision.toUpperCase()} · ${
                       cfg.maxSteps > 0 ? `Max ${cfg.maxSteps} 步` : `${cfg.epochs} Epochs`
                     }`
                   : '请先选择训练数据集'}
@@ -904,7 +1089,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
             <button
               type="submit"
               className="btn btn--primary btn--lg"
-              disabled={submitting || !selectedDataset}
+              disabled={submitting || activeTrainingDatasets.length === 0}
             >
               <Play size={14} weight="fill" />
               <span>{submitting ? '正在提交…' : '提交训练任务'}</span>

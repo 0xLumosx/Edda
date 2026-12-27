@@ -51,6 +51,7 @@ export default function App() {
   const hasManualModelPickRef = useRef(false);
   const [preselectedDatasetId, setPreselectedDatasetId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [datasetsVersion, setDatasetsVersion] = useState(0);
 
   const [liveEvents, setLiveEvents] = useState<{
     metric?: { runId: string; item: TrainingMetric };
@@ -149,6 +150,10 @@ export default function App() {
       } catch {
         // ignore
       }
+    });
+
+    es.addEventListener('datasets_changed', () => {
+      setDatasetsVersion((v) => v + 1);
     });
 
     es.addEventListener('model_switched', (e) => {
@@ -381,6 +386,7 @@ export default function App() {
 
         {activeTab === 'datasets' && (
           <DatasetsView
+            datasetsVersion={datasetsVersion}
             showToast={showToast}
             onStartTrainingWithDataset={(dsId) => {
               setPreselectedDatasetId(dsId);
@@ -391,6 +397,7 @@ export default function App() {
 
         {activeTab === 'train' && (
           <TrainView
+            datasetsVersion={datasetsVersion}
             preselectedDatasetId={preselectedDatasetId}
             workers={workers}
             showToast={showToast}

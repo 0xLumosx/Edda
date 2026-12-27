@@ -93,6 +93,38 @@ export interface CharacterCard {
   relationships: string;
 }
 
+export interface ChapterRoadmapItem {
+  chapterNumber: number;
+  title: string;
+  goal: string;
+  forbidden: string;
+  cast: string[];
+  status: 'planned' | 'drafting' | 'done';
+}
+
+export type ForeshadowingStatus = 'open' | 'reinforced' | 'resolved' | 'dropped';
+
+export interface ForeshadowingItem {
+  id: string;
+  title: string;
+  detail: string;
+  plantedChapter: number;
+  targetChapter: number | null;
+  status: ForeshadowingStatus;
+  resolvedChapter: number | null;
+  resolutionNote: string;
+}
+
+export interface ConsistencyIssue {
+  id: string;
+  category: 'theme_forbidden' | 'ooc' | 'fact_state' | 'foreshadowing' | 'timeline_repeat';
+  severity: 'high' | 'medium';
+  quote: string;
+  conflictSource: string;
+  reason: string;
+  suggestion: string;
+}
+
 export interface RetrievedSnippet {
   chapterNumber: number;
   chapterTitle: string;
@@ -108,6 +140,10 @@ export interface NovelWorkspace {
   worldSetting: string;
   characters: string;
   characterCards: CharacterCard[];
+  roadmap: ChapterRoadmapItem[];
+  foreshadowingItems: ForeshadowingItem[];
+  autoArchive: boolean;
+  autoCritic: boolean;
   recap: string;
   injectIntoPrompt: boolean;
   updatedAt: number;
@@ -137,6 +173,7 @@ export interface Chapter {
   content: string;
   summary: string;
   foreshadowing: string;
+  archivedContentLen?: number;
   thinking: string;
   modelId: string;
   modelLabel: string;
