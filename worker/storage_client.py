@@ -78,9 +78,11 @@ def _upload_local_chunked(
     sync_budget_sec: Optional[float] = None,
     on_complete_bg: Optional[Callable[[str, str, float], None]] = None,
 ) -> Tuple[str, str, float]:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     import math
-    import threading
     import time
+
+    del sync_budget_sec, on_complete_bg  # Always complete LoRA upload synchronously for cross-node reliability
 
     log = log_fn or (lambda msg: print(msg, flush=True))
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"edda_tar_{adapter_key}_"))
@@ -89,10 +91,14 @@ def _upload_local_chunked(
     data = tar_path.read_bytes()
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    chunk_size = 4 * 1024 * 1024
+    chunk_size = 2 * 1024 * 1024
     total_chunks = max(1, math.ceil(len(data) / chunk_size))
     started = time.time()
-    log(f"[Storage] Uploading LoRA archive ({size_mb} MB in {total_chunks} chunk(s)) to Control Plane...")
+    workers = min(4, max(1, total_chunks - 1))
+    log(
+        f"[Storage] Uploading LoRA archive ({size_mb} MB in {total_chunks} chunk(s), "
+        f"{workers}x parallel) to Control Plane..."
+    )
 
     def send_chunk(idx: int) -> Dict[str, Any]:
         chunk = data[idx * chunk_size : (idx + 1) * chunk_size]
@@ -113,7 +119,7 @@ def _upload_local_chunked(
                         "User-Agent": WORKER_USER_AGENT,
                     },
                 )
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with urllib.request.urlopen(req, timeout=180) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception:
                 if attempt == 3:
@@ -121,42 +127,27 @@ def _upload_local_chunked(
                 time.sleep(1.5 * (attempt + 1))
         return {}
 
-    last_payload: Dict[str, Any] = {}
-    for idx in range(total_chunks):
-        last_payload = send_chunk(idx)
-        elapsed = time.time() - started
-        if total_chunks > 1 and ((idx + 1) % max(1, total_chunks // 5) == 0 or idx + 1 == total_chunks):
-            sent_mb = min(size_mb, round(((idx + 1) * chunk_size) / (1024 * 1024), 1))
-            speed_mb = sent_mb / max(0.1, elapsed)
-            log(f"[Storage] Upload progress: {sent_mb}/{size_mb} MB ({idx + 1}/{total_chunks}, {speed_mb:.1f} MB/s)")
-        if (
-            sync_budget_sec is not None
-            and idx + 1 < total_chunks
-            and (elapsed > sync_budget_sec or (idx >= 1 and (elapsed / (idx + 1)) * total_chunks > sync_budget_sec * 1.8))
-        ):
-            est_sec = int(round((elapsed / max(1, idx + 1)) * (total_chunks - idx - 1)))
-            log(
-                f"[Storage] Slow link detected (~{int(round((idx + 1) * (chunk_size / 1024) / max(0.1, elapsed)))} KB/s, "
-                f"est {est_sec}s remaining). Continuing archive sync in background..."
-            )
-            start_next = idx + 1
+    completed = 0
+    report_every = max(1, total_chunks // 5)
+    if total_chunks > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(send_chunk, idx) for idx in range(total_chunks - 1)]
+            for fut in as_completed(futures):
+                fut.result()
+                completed += 1
+                if completed % report_every == 0:
+                    elapsed = time.time() - started
+                    sent_mb = min(size_mb, round((completed * chunk_size) / (1024 * 1024), 1))
+                    speed_mb = sent_mb / max(0.1, elapsed)
+                    log(f"[Storage] Upload progress: {sent_mb}/{size_mb} MB ({completed}/{total_chunks}, {speed_mb:.2f} MB/s)")
 
-            def finish_bg():
-                try:
-                    payload_bg: Dict[str, Any] = {}
-                    for j in range(start_next, total_chunks):
-                        payload_bg = send_chunk(j)
-                    if on_complete_bg:
-                        on_complete_bg(
-                            str(payload_bg.get("storageType", "local")),
-                            str(payload_bg.get("storageUri", f"local://{adapter_key}.tar.gz")),
-                            float(payload_bg.get("sizeMb", size_mb)),
-                        )
-                except Exception as bg_exc:
-                    print(f"[Storage BG] Sync paused ({bg_exc})", flush=True)
-
-            threading.Thread(target=finish_bg, daemon=True).start()
-            return ("worker_cache", f"worker-cache://{adapter_key}", size_mb)
+    # Send final chunk strictly last so the server assembles all chunks cleanly
+    last_payload = send_chunk(total_chunks - 1)
+    elapsed = time.time() - started
+    log(
+        f"[Storage] Upload complete: {size_mb} MB in {elapsed:.1f}s "
+        f"({size_mb / max(0.1, elapsed):.2f} MB/s)"
+    )
 
     return (
         str(last_payload.get("storageType", "local")),
