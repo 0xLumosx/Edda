@@ -15,6 +15,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
+WORKER_USER_AGENT = "EddaWorker/2.1"
+
 
 def _dir_size_mb(path: Path) -> float:
     total = 0
@@ -55,7 +57,13 @@ def download_dataset(
         f"{server_http_url.rstrip('/')}/api/worker/datasets/"
         f"{urllib.parse.quote(dataset_id)}?token={urllib.parse.quote(worker_token)}"
     )
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {worker_token}"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {worker_token}",
+            "User-Agent": WORKER_USER_AGENT,
+        },
+    )
     with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
         shutil.copyfileobj(resp, out)
     return dest_path
@@ -102,6 +110,7 @@ def _upload_local_chunked(
                     headers={
                         "Authorization": f"Bearer {worker_token}",
                         "Content-Type": "application/octet-stream",
+                        "User-Agent": WORKER_USER_AGENT,
                     },
                 )
                 with urllib.request.urlopen(req, timeout=120) as resp:
@@ -367,7 +376,13 @@ def download_adapter(
         f"{server_http_url.rstrip('/')}/api/worker/loras/"
         f"{urllib.parse.quote(adapter_key)}/download?token={urllib.parse.quote(worker_token)}"
     )
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {worker_token}"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {worker_token}",
+            "User-Agent": WORKER_USER_AGENT,
+        },
+    )
     with tempfile.TemporaryDirectory() as tmpdir:
         tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
         with urllib.request.urlopen(req, timeout=300) as resp, open(tar_path, "wb") as out:
