@@ -29,6 +29,14 @@ import {
 } from '../data/presets';
 import { api } from '../lib/api';
 import { streamNovelCompletion } from '../lib/stream';
+import {
+  buildBeatPlannerMessages,
+  buildManualContinueMessages,
+  buildSceneBeatMessages,
+  parseScenePlan,
+  recommendBeatCount,
+  stripSeamOverlap,
+} from '../lib/writingFlow';
 import type {
   Chapter,
   ChapterRoadmapItem,
@@ -107,6 +115,29 @@ function formatProseParagraphs(raw: string): string {
     .join('\n\n');
 }
 
+function shortModelName(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s.includes('/') ? s.split('/').pop() || s : s;
+}
+
+function resolveModelAttribution(
+  modelId: string | undefined,
+  modelLabel: string | undefined,
+  adapters: LoraAdapter[],
+  explicitBaseModel?: string
+): { shortName: string; fullLabel: string; baseShort: string } {
+  const id = String(modelId || '').trim();
+  const label = String(modelLabel || '').trim();
+  const matched = id ? adapters.find((a) => a.adapterKey === id) : undefined;
+  const baseRaw = explicitBaseModel || matched?.baseModel || '';
+  const baseShort = shortModelName(baseRaw);
+  const name = label || matched?.name || shortModelName(id) || shortModelName(DEFAULT_BASE_MODEL);
+  const isTrainedVariant = Boolean(matched || (baseShort && baseShort !== name));
+  const fullLabel = isTrainedVariant && baseShort ? `${name}（底座 ${baseShort}）` : name;
+  return { shortName: name, fullLabel, baseShort };
+}
+
 export const WriteView: React.FC<WriteViewProps> = ({
   modelsData,
   onRefreshModels,
@@ -133,11 +164,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
     repetitionPenalty: 1.05,
     presencePenalty: 0.6,
     loraScale: 0.6,
+    autoExpand: true,
     includePrevEnding: true,
     enableMemoryRetrieval: true,
   });
 
   const [isStreaming, setIsStreaming] = useState(false);
+  const [beatProgress, setBeatProgress] = useState<{
+    stage: 'planning' | 'writing';
+    index: number;
+    total: number;
+    title: string;
+    usedFallback?: boolean;
+  } | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState(false);
   const [isCritiquing, setIsCritiquing] = useState(false);
@@ -170,6 +209,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [copied, setCopied] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const lastWritePromptRef = useRef<Record<string, string>>({});
   const archivingChapterIdsRef = useRef<Set<string>>(new Set());
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
@@ -886,11 +926,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
     }
   };
 
-  const buildMessages = (
-    userPrompt: string,
+  const buildSystemContent = (
     mode: 'write' | 'continue',
-    snippets: RetrievedSnippet[]
-  ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> => {
+    snippets: RetrievedSnippet[],
+    options: { omitLengthRule?: boolean } = {}
+  ): string => {
     const isShort = novel?.workMode === 'short';
     const preset = STYLE_PRESETS.find((s) => s.id === params.styleId);
     const styleGuide =
@@ -900,13 +940,21 @@ export const WriteView: React.FC<WriteViewProps> = ({
           : ''
         : preset?.instruction || '';
 
-    // Cap single-pass generation target for long serialized chapters into disciplined scenes;
-    // short stories aim for a complete arc in one pass (with optional continuation).
     const sceneTarget = isShort
       ? params.targetWords
       : params.targetWords >= 4000
         ? Math.min(2500, Math.max(1800, params.targetWords - countProseChars(activeChapter?.content || '')))
         : params.targetWords;
+
+    const lengthRule = options.omitLengthRule
+      ? ''
+      : isShort
+        ? mode === 'continue'
+          ? `字数与结构：这是一篇独立的完整短篇小说，总目标约 ${params.targetWords} 中文字符，请顺接前文自然推进并完成收束，不要分章节号。`
+          : `字数与结构：这是一篇独立的完整短篇小说，目标约 ${params.targetWords} 中文字符，请一次性写出完整的起承转合、冲突推进与余韵收束，不要分章节号。`
+        : params.targetWords >= 4000
+          ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
+          : `字数目标：本次输出约 ${sceneTarget} 中文字符，保持场景完整与自然收束。`;
 
     const systemParts = [
       isShort
@@ -914,13 +962,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         : '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
       '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现、段落之间用空行清晰分段；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleGuide,
-      isShort
-        ? mode === 'continue'
-          ? `字数与结构：这是一篇独立的完整短篇小说，总目标约 ${params.targetWords} 中文字符，请顺接前文自然推进并完成收束，不要分章节号。`
-          : `字数与结构：这是一篇独立的完整短篇小说，目标约 ${params.targetWords} 中文字符，请一次性写出完整的起承转合、冲突推进与余韵收束，不要分章节号。`
-        : params.targetWords >= 4000
-          ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
-          : `字数目标：本次输出约 ${sceneTarget} 中文字符，保持场景完整与自然收束。`,
+      lengthRule,
     ].filter(Boolean);
 
     if (novel?.injectIntoPrompt) {
@@ -1087,32 +1129,38 @@ export const WriteView: React.FC<WriteViewProps> = ({
       }
     }
 
-    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-      { role: 'system', content: systemParts.join('\n') },
-    ];
+    return systemParts.join('\n');
+  };
+
+  const buildMessages = (
+    userPrompt: string,
+    mode: 'write' | 'continue',
+    snippets: RetrievedSnippet[]
+  ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> => {
+    const isShort = novel?.workMode === 'short';
+    const systemContent = buildSystemContent(mode, snippets);
 
     if (mode === 'continue' && activeChapter?.content.trim()) {
-      const tail = activeChapter.content.trim().slice(-2500);
-      if (isShort) {
-        messages.push({
-          role: 'user',
-          content: `当前短篇「${novel?.title || '未命名短篇'}」已写正文末尾（已累计 ${countProseChars(
-            activeChapter.content
-          )} 字）：\n\n${tail}\n\n请无缝顺接继续往下写${
-            userPrompt.trim() ? `，后续情节与写作要求：${userPrompt.trim()}` : '，自然推进冲突并走向完整收束。'
-          }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
-        });
-      } else {
-        messages.push({
-          role: 'user',
-          content: `当前章节「${activeChapter.title}」已写正文末尾（已累计 ${countProseChars(
-            activeChapter.content
-          )} 字）：\n\n${tail}\n\n请无缝顺接写下一场戏${
-            userPrompt.trim() ? `，本场剧情细纲与指令：${userPrompt.trim()}` : '，自然推进冲突与人物细节。'
-          }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
-        });
-      }
-    } else if (activeChapter) {
+      const remembered = lastWritePromptRef.current[activeChapter.id] || '';
+      const isSameAsOriginalPrompt = Boolean(remembered && remembered === userPrompt.trim());
+      return buildManualContinueMessages({
+        systemContent,
+        userPrompt,
+        existingContent: activeChapter.content,
+        isShort: Boolean(isShort),
+        title: novel?.title,
+        chapterTitle: activeChapter.title,
+        prevChapterEnding: params.includePrevEnding ? prevChapter?.content : '',
+        isSameAsOriginalPrompt,
+        targetWords: params.targetWords,
+      });
+    }
+
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      { role: 'system', content: systemContent },
+    ];
+
+    if (activeChapter) {
       if (isShort) {
         const titleHead =
           novel?.title.trim() && !/^短篇新稿\s*\d+$/.test(novel.title.trim()) && novel.title.trim() !== '未命名短篇'
@@ -1150,7 +1198,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
     setErrorMsg(null);
     setIsStreaming(true);
+    setBeatProgress(null);
     setLiveTokens(0);
+
+    if (mode === 'write' && promptText) {
+      lastWritePromptRef.current[activeChapter.id] = promptText;
+    }
 
     // Fetch lightweight cross-chapter historical prose snippets before streaming (long serialized mode only)
     let retrieved: RetrievedSnippet[] = [];
@@ -1203,9 +1256,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
 
     const chapterId = activeChapter.id;
-    updateActiveChapter({
-      content: baseContent,
-      thinking: '',
+    const runMetaPatch: Partial<Chapter> = {
       modelId: currentModelDisplay.id,
       modelLabel: currentModelDisplay.label,
       styleId: params.styleId,
@@ -1215,95 +1266,315 @@ export const WriteView: React.FC<WriteViewProps> = ({
       tokensPerSec: null,
       durationSec: null,
       snapshots: nextSnapshots,
+    };
+
+    // Live mutable accumulators avoid stale React closures on Stop/Abort or across multi-beat steps
+    let latestContent = baseContent;
+    let latestThinking = '';
+    const baseChapterSnapshot: Chapter = {
+      ...activeChapter,
+      ...runMetaPatch,
+      content: baseContent,
+      thinking: '',
+    };
+
+    const syncLiveChapter = (content: string, thinking: string) => {
+      latestContent = content;
+      latestThinking = thinking;
+      setChapters((prev) =>
+        prev.map((ch) =>
+          ch.id === chapterId
+            ? { ...ch, ...runMetaPatch, content, thinking, updatedAt: Date.now() }
+            : ch
+        )
+      );
+      if (readerScrollRef.current) {
+        const el = readerScrollRef.current;
+        if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+    };
+
+    updateActiveChapter({
+      content: baseContent,
+      thinking: '',
+      ...runMetaPatch,
     });
 
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const effectiveSceneWords = isShort
-      ? params.targetWords
-      : params.targetWords >= 4000
-        ? 2500
-        : params.targetWords;
-    const estimatedMaxTokens = Math.min(
-      8192,
-      Math.round(effectiveSceneWords * 1.45) + (params.enableThinking ? 1400 : 400)
-    );
+    const plannedBeats =
+      mode === 'write' && params.autoExpand ? recommendBeatCount(params.targetWords) : 1;
+    const effLoraScale = currentModelDisplay.kind === 'lora' ? params.loraScale : 1.0;
 
     try {
-      const result = await streamNovelCompletion({
-        model: currentModelDisplay.id,
-        messages: buildMessages(promptText, mode, retrieved),
-        temperature: params.temperature,
-        topP: params.topP,
-        topK: params.topK,
-        repetitionPenalty: params.repetitionPenalty,
-        presencePenalty: params.presencePenalty,
-        loraScale: currentModelDisplay.kind === 'lora' ? params.loraScale : 1.0,
-        maxTokens: estimatedMaxTokens,
-        enableThinking: params.enableThinking,
-        signal: controller.signal,
-        onDelta: ({ content, thinking, tokenCount }) => {
-          setLiveTokens(tokenCount);
-          setChapters((prev) =>
-            prev.map((ch) =>
-              ch.id === chapterId
-                ? { ...ch, content: baseContent + content, thinking, updatedAt: Date.now() }
-                : ch
-            )
-          );
-          if (readerScrollRef.current) {
-            const el = readerScrollRef.current;
-            if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) {
-              el.scrollTop = el.scrollHeight;
-            }
-          }
-        },
-      });
+      let finalContent = baseContent;
+      let finalThinking = '';
+      let finalTokensPerSec: number | null = null;
+      let finalDurationSec: number | null = null;
 
-      const completedContent = baseContent + result.content;
+      if (plannedBeats > 1) {
+        setBeatProgress({
+          stage: 'planning',
+          index: 0,
+          total: plannedBeats,
+          title: '拆分连贯场次',
+        });
+
+        const validCards = novel.injectIntoPrompt
+          ? (novel.characterCards || []).filter((c) => c.name.trim())
+          : [];
+        const charactersSummary = validCards
+          .map((c) => `- ${c.name.trim()}${c.coreTraits.trim() ? `：${c.coreTraits.trim()}` : ''}`)
+          .join('\n');
+
+        let rawPlan = '';
+        try {
+          const planRes = await api.editorComplete(
+            {
+              messages: buildBeatPlannerMessages({
+                promptText,
+                beatCount: plannedBeats,
+                targetWords: params.targetWords,
+                isShort,
+                title: isShort ? novel.title : activeChapter.title,
+                theme: novel.injectIntoPrompt ? novel.theme : '',
+                worldSetting: novel.injectIntoPrompt ? novel.worldSetting : '',
+                charactersSummary,
+              }),
+              temperature: 0.2,
+              maxTokens: 1600,
+              prefer: 'editor_api',
+            },
+            controller.signal
+          );
+          rawPlan = planRes.content || '';
+        } catch (planErr: any) {
+          if (planErr?.name === 'AbortError') throw planErr;
+          rawPlan = '';
+        }
+
+        const plan = parseScenePlan(rawPlan, promptText, plannedBeats, params.targetWords);
+        const baseSystem = buildSystemContent('write', retrieved, { omitLengthRule: true });
+        let accumulatedProse = '';
+        const thinkingBlocks: string[] = [];
+        let totalGenTokens = 0;
+        let totalDuration = 0;
+
+        for (let bIdx = 0; bIdx < plan.beats.length; bIdx++) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const beat = plan.beats[bIdx];
+          setBeatProgress({
+            stage: 'writing',
+            index: bIdx + 1,
+            total: plan.beats.length,
+            title: beat.title,
+            usedFallback: plan.usedFallback,
+          });
+
+          const beatMessages = buildSceneBeatMessages({
+            baseSystemContent: baseSystem,
+            overallPrompt: promptText,
+            plan,
+            beatIndex: bIdx,
+            accumulatedProse,
+            isShort,
+            title: novel.title,
+            chapterTitle: activeChapter.title,
+            prevChapterEnding: params.includePrevEnding ? prevChapter?.content : '',
+            targetWords: params.targetWords,
+          });
+
+          const beatMaxTokens = Math.min(
+            4096,
+            Math.round(beat.targetChars * 1.65) + (params.enableThinking ? 1400 : 400)
+          );
+          const prefixBeforeBeat = accumulatedProse;
+          const prevThinkingText = thinkingBlocks.join('\n\n');
+          const tokensBeforeBeat = totalGenTokens;
+
+          const beatRes = await streamNovelCompletion({
+            model: currentModelDisplay.id,
+            messages: beatMessages,
+            temperature: params.temperature,
+            topP: params.topP,
+            topK: params.topK,
+            repetitionPenalty: params.repetitionPenalty,
+            presencePenalty: params.presencePenalty,
+            loraScale: effLoraScale,
+            maxTokens: beatMaxTokens,
+            enableThinking: params.enableThinking,
+            signal: controller.signal,
+            onDelta: ({ content, thinking, tokenCount }) => {
+              setLiveTokens(tokensBeforeBeat + tokenCount);
+              const cleanedSeg = prefixBeforeBeat
+                ? stripSeamOverlap(prefixBeforeBeat, content)
+                : content;
+              const combinedContent =
+                prefixBeforeBeat && cleanedSeg
+                  ? `${prefixBeforeBeat}\n\n${cleanedSeg}`
+                  : prefixBeforeBeat || cleanedSeg;
+              const currentThinkSeg = thinking.trim()
+                ? `[第 ${bIdx + 1} 幕 · ${beat.title}]\n${thinking.trim()}`
+                : '';
+              const combinedThinking = [prevThinkingText, currentThinkSeg]
+                .filter(Boolean)
+                .join('\n\n');
+              syncLiveChapter(combinedContent, combinedThinking);
+            },
+          });
+
+          const finalSeg = prefixBeforeBeat
+            ? stripSeamOverlap(prefixBeforeBeat, beatRes.content).trim()
+            : beatRes.content.trim();
+          accumulatedProse =
+            prefixBeforeBeat && finalSeg
+              ? `${prefixBeforeBeat}\n\n${finalSeg}`
+              : prefixBeforeBeat || finalSeg;
+          if (beatRes.thinking.trim()) {
+            thinkingBlocks.push(`[第 ${bIdx + 1} 幕 · ${beat.title}]\n${beatRes.thinking.trim()}`);
+          }
+          totalGenTokens += beatRes.tokenCount;
+          totalDuration += beatRes.durationSec;
+
+          const midThinking = thinkingBlocks.join('\n\n');
+          syncLiveChapter(accumulatedProse, midThinking);
+          scheduleChapterSave(
+            {
+              ...baseChapterSnapshot,
+              content: accumulatedProse,
+              thinking: midThinking,
+              updatedAt: Date.now(),
+            },
+            true
+          );
+        }
+
+        finalContent = accumulatedProse;
+        finalThinking = thinkingBlocks.join('\n\n');
+        finalDurationSec = Number(totalDuration.toFixed(1));
+        finalTokensPerSec =
+          totalDuration > 0.1 ? Number((totalGenTokens / totalDuration).toFixed(1)) : null;
+      } else {
+        const effectiveSceneWords = isShort
+          ? params.targetWords
+          : params.targetWords >= 4000
+            ? 2500
+            : params.targetWords;
+        const estimatedMaxTokens = Math.min(
+          8192,
+          Math.round(effectiveSceneWords * 1.45) + (params.enableThinking ? 1400 : 400)
+        );
+
+        const result = await streamNovelCompletion({
+          model: currentModelDisplay.id,
+          messages: buildMessages(promptText, mode, retrieved),
+          temperature: params.temperature,
+          topP: params.topP,
+          topK: params.topK,
+          repetitionPenalty: params.repetitionPenalty,
+          presencePenalty: params.presencePenalty,
+          loraScale: effLoraScale,
+          maxTokens: estimatedMaxTokens,
+          enableThinking: params.enableThinking,
+          signal: controller.signal,
+          onDelta: ({ content, thinking, tokenCount }) => {
+            setLiveTokens(tokenCount);
+            const seg =
+              mode === 'continue' && prevContent.trim()
+                ? stripSeamOverlap(prevContent, content)
+                : content;
+            const combined = baseContent && seg ? `${baseContent}${seg}` : baseContent || seg;
+            syncLiveChapter(combined, thinking);
+          },
+        });
+
+        const finalSeg =
+          mode === 'continue' && prevContent.trim()
+            ? stripSeamOverlap(prevContent, result.content)
+            : result.content;
+        finalContent = baseContent && finalSeg ? `${baseContent}${finalSeg}` : baseContent || finalSeg;
+        finalThinking = result.thinking;
+        finalTokensPerSec = result.tokensPerSec;
+        finalDurationSec = result.durationSec;
+      }
+
       const finalPatch: Partial<Chapter> = {
-        content: completedContent,
-        thinking: result.thinking,
-        tokensPerSec: result.tokensPerSec,
-        durationSec: result.durationSec,
-        modelId: currentModelDisplay.id,
-        modelLabel: currentModelDisplay.label,
-        styleId: params.styleId,
-        styleLabel: activeStyleLabel,
-        targetWords: params.targetWords,
-        thinkingEnabled: params.enableThinking,
-        snapshots: nextSnapshots,
+        ...runMetaPatch,
+        content: finalContent,
+        thinking: finalThinking,
+        tokensPerSec: finalTokensPerSec,
+        durationSec: finalDurationSec,
       };
-      let updatedChSnapshot: Chapter | null = null;
-      setChapters((prev) =>
-        prev.map((ch) => {
-          if (ch.id !== chapterId) return ch;
-          const next = { ...ch, ...finalPatch, updatedAt: Date.now() };
-          updatedChSnapshot = next;
-          scheduleChapterSave(next, true);
-          return next;
+      const finishedCh: Chapter = {
+        ...baseChapterSnapshot,
+        ...finalPatch,
+        updatedAt: Date.now(),
+      };
+      setChapters((prev) => prev.map((ch) => (ch.id === chapterId ? finishedCh : ch)));
+      setNovels((prev) =>
+        prev.map((n) => {
+          if (n.id !== novel.id) return n;
+          const totalChars = chapters.reduce(
+            (sum, c) => sum + countProseChars(c.id === chapterId ? finishedCh.content : c.content),
+            0
+          );
+          return {
+            ...n,
+            totalChars,
+            modelId: finishedCh.modelId,
+            modelLabel: finishedCh.modelLabel,
+            baseModel: selectedAdapter?.baseModel || '',
+            updatedAt: finishedCh.updatedAt,
+          };
         })
       );
+      scheduleChapterSave(finishedCh, true);
       onRefreshModels();
 
       // Post-generation hooks: auto-archive and/or auto consistency critic
-      if (updatedChSnapshot) {
-        const finishedCh: Chapter = updatedChSnapshot;
-        const newLen = countProseChars(finishedCh.content);
-        const prevArchivedLen = Number(finishedCh.archivedContentLen || 0);
-        if (!isShort && novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
-          void extractChapterMemory(finishedCh, { silent: true });
-        }
-        if (novel?.autoCritic && newLen >= 300) {
-          void runConsistencyCritic(finishedCh, { silent: true });
-        }
+      const newLen = countProseChars(finishedCh.content);
+      const prevArchivedLen = Number(finishedCh.archivedContentLen || 0);
+      if (!isShort && novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
+        void extractChapterMemory(finishedCh, { silent: true });
+      }
+      if (novel?.autoCritic && newLen >= 300) {
+        void runConsistencyCritic(finishedCh, { silent: true });
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        showToast('已停止生成，已输出内容已保存');
-        const current = chapters.find((c) => c.id === chapterId);
-        if (current) scheduleChapterSave(current, true);
+        const savedOnAbort: Chapter = {
+          ...baseChapterSnapshot,
+          content: latestContent,
+          thinking: latestThinking,
+          updatedAt: Date.now(),
+        };
+        setChapters((prev) => prev.map((ch) => (ch.id === chapterId ? savedOnAbort : ch)));
+        if (countProseChars(latestContent) > 0) {
+          setNovels((prev) =>
+            prev.map((n) =>
+              n.id === novel.id
+                ? {
+                    ...n,
+                    modelId: savedOnAbort.modelId,
+                    modelLabel: savedOnAbort.modelLabel,
+                    baseModel: selectedAdapter?.baseModel || '',
+                    updatedAt: savedOnAbort.updatedAt,
+                  }
+                : n
+            )
+          );
+        }
+        scheduleChapterSave(savedOnAbort, true);
+        showToast(
+          countProseChars(latestContent) > 0
+            ? `已停止生成，已保存 ${countProseChars(latestContent)} 字`
+            : '已停止生成'
+        );
       } else if (err?.code === 'MODEL_SWITCH_REQUIRED') {
         setErrorMsg(err.message);
         requestModelHotSwitch({
@@ -1316,6 +1587,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       }
     } finally {
       abortRef.current = null;
+      setBeatProgress(null);
       setIsStreaming(false);
     }
   };
@@ -1703,11 +1975,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
     if (!activeChapter?.content.trim()) return;
     const isShort = novel?.workMode === 'short';
     const heading = isShort ? novel?.title || '' : activeChapter.title;
+    const attr = resolveModelAttribution(activeChapter.modelId, activeChapter.modelLabel, allTrainedModels);
+    const declaration = `> 生成模型声明：${isShort ? '本文稿' : '本章'}由 ${attr.fullLabel} 生成`;
     const formatted = formatProseParagraphs(activeChapter.content);
+    const body = heading
+      ? `${heading}\n\n${declaration}\n\n${formatted}`
+      : `${declaration}\n\n${formatted}`;
     try {
-      await navigator.clipboard.writeText(heading ? `${heading}\n\n${formatted}` : formatted);
+      await navigator.clipboard.writeText(body);
       setCopied(true);
-      showToast(isShort ? '已复制短篇正文' : '已复制本章正文');
+      showToast(isShort ? '已复制短篇正文（含模型声明）' : '已复制本章正文（含模型声明）');
       setTimeout(() => setCopied(false), 1800);
     } catch {
       showToast('复制失败，请手动复制');
@@ -1717,24 +1994,46 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const handleExportMarkdown = () => {
     if (!novel) return;
     const isShort = novel.workMode === 'short';
-    const md = isShort
-      ? [
-          `# ${novel.title}`,
-          novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
-          '',
-          formatProseParagraphs(activeChapter?.content || '') || '（待撰写）',
-          '',
-        ].join('\n')
-      : [
-          `# ${novel.title}`,
-          novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
-          ...chapters.flatMap((c) => [
+    let md = '';
+    if (isShort) {
+      const hasBody = Boolean(activeChapter?.content.trim());
+      const attr = resolveModelAttribution(activeChapter?.modelId, activeChapter?.modelLabel, allTrainedModels);
+      md = [
+        `# ${novel.title}`,
+        hasBody ? `\n> 生成模型声明：本文稿由 ${attr.fullLabel} 生成` : '',
+        novel.theme ? `> 主旨：${novel.theme}` : '',
+        '',
+        formatProseParagraphs(activeChapter?.content || '') || '（待撰写）',
+        '',
+      ]
+        .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+        .join('\n');
+    } else {
+      const usedModels = Array.from(
+        new Set(
+          chapters
+            .filter((c) => c.content.trim())
+            .map((c) => resolveModelAttribution(c.modelId, c.modelLabel, allTrainedModels).fullLabel)
+        )
+      );
+      md = [
+        `# ${novel.title}`,
+        usedModels.length > 0 ? `\n> 生成模型声明：本文稿由 ${usedModels.join('、')} 生成` : '',
+        novel.theme ? `> 主旨：${novel.theme}` : '',
+        '',
+        ...chapters.flatMap((c) => {
+          const chBody = formatProseParagraphs(c.content);
+          const chAttr = resolveModelAttribution(c.modelId, c.modelLabel, allTrainedModels);
+          return [
             `## ${c.title}`,
+            ...(chBody ? [`> 生成模型：${chAttr.fullLabel}`] : []),
             '',
-            formatProseParagraphs(c.content) || '（待撰写）',
+            chBody || '（待撰写）',
             '',
-          ]),
-        ].join('\n');
+          ];
+        }),
+      ].join('\n');
+    }
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1742,7 +2041,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     a.download = `${novel.title || 'edda-novel'}.md`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(isShort ? '已导出短篇 Markdown 稿件' : '已导出 Markdown 全书稿件');
+    showToast(isShort ? '已导出短篇 Markdown 稿件（含模型声明）' : '已导出 Markdown 全书稿件（含模型声明）');
   };
 
   if (loading || !novel || !activeChapter) {
@@ -1762,7 +2061,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const hasDraft = paragraphs.length > 0;
   const primaryMode: 'write' | 'continue' = hasDraft ? 'continue' : 'write';
   const currentStyleLabel = STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
-  const isLongChapterGoal = !isShortStory && params.targetWords >= 4000;
+  const chapterModelAttr = resolveModelAttribution(
+    activeChapter.modelId,
+    activeChapter.modelLabel,
+    allTrainedModels
+  );
 
   return (
     <div className={`write-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
@@ -1897,9 +2200,21 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         </div>
                       </div>
                       <span className="option-desc mono">
-                        {itemShort
-                          ? `短篇 · ${item.totalChars.toLocaleString()} 字`
-                          : `长篇 · ${item.chapterCount} 章 · ${item.totalChars.toLocaleString()} 字`}
+                        {(() => {
+                          const baseMeta = itemShort
+                            ? `短篇 · ${item.totalChars.toLocaleString()} 字`
+                            : `长篇 · ${item.chapterCount} 章 · ${item.totalChars.toLocaleString()} 字`;
+                          if (item.totalChars > 0 && (item.modelLabel || item.modelId)) {
+                            const itemAttr = resolveModelAttribution(
+                              item.modelId,
+                              item.modelLabel,
+                              allTrainedModels,
+                              item.baseModel
+                            );
+                            return `${baseMeta} · ${itemAttr.shortName} 生成`;
+                          }
+                          return baseMeta;
+                        })()}
                       </span>
                     </div>
                   );
@@ -2667,9 +2982,17 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 placeholder={isShortStory ? '输入短篇小说标题…' : '输入章节标题…'}
               />
               <div className="chapter-meta">
+                {(hasDraft || isStreaming) && (
+                  <span
+                    className="chapter-model-pill"
+                    title={`${isShortStory ? '本文稿' : '本章'}由 ${chapterModelAttr.fullLabel} 生成`}
+                  >
+                    由 {chapterModelAttr.fullLabel} 生成
+                  </span>
+                )}
                 {charCount > 0 && (
                   <span className="tabular">
-                    {isLongChapterGoal ? `${charCount} / ${params.targetWords} 字` : `${charCount} 字`}
+                    {params.targetWords >= 2500 ? `${charCount} / ${params.targetWords} 字` : `${charCount} 字`}
                   </span>
                 )}
                 {isStreaming && liveTokens > 0 && <span className="mono">{liveTokens} tok</span>}
@@ -2736,9 +3059,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
               <div className="waiting-card" aria-live="polite">
                 <span className="status-dot status-dot--streaming" />
                 <span>
-                  {activeChapter.thinking
-                    ? '已完成叙事构思，即将落笔正文…'
-                    : `正在调用 ${currentModelDisplay.label}…`}
+                  {beatProgress?.stage === 'planning'
+                    ? `正在规划 ${beatProgress.total} 幕连贯节奏（目标 ${params.targetWords} 字）…`
+                    : activeChapter.thinking
+                      ? '已完成叙事构思，即将落笔正文…'
+                      : `正在调用 ${currentModelDisplay.label}…`}
                 </span>
               </div>
             ) : (
@@ -2749,6 +3074,14 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     : '在下方输入本章剧情细纲或场次指令即可开始生成。写长篇（每章 6000–8000 字）可在左侧按需填写「主旨」与「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章后点「归档本章记忆」同步账本与角色状态。'}
                 </p>
               </section>
+            )}
+
+            {hasDraft && !isStreaming && (
+              <div className="prose-attribution">
+                <span>
+                  生成模型声明：{isShortStory ? '本文稿' : '本章'}由 <strong>{chapterModelAttr.fullLabel}</strong> 生成
+                </span>
+              </div>
             )}
 
             {hasDraft && !isStreaming && (
@@ -2890,11 +3223,22 @@ export const WriteView: React.FC<WriteViewProps> = ({
               disabled={isStreaming}
             />
 
-            {isLongChapterGoal && (
-              <div className="scene-hint-bar">
-                长章模式（目标 {params.targetWords} 字）：每次点击自动按 1800–2500 字/场稳步推进，避免单次狂吐失焦；已写 {charCount} 字。
+            {isStreaming && beatProgress ? (
+              <div className="scene-hint-bar scene-hint-bar--live" aria-live="polite">
+                <span className="status-dot status-dot--streaming" />
+                <span className="tabular">
+                  {beatProgress.stage === 'planning'
+                    ? `正在规划 ${beatProgress.total} 幕连贯场次（目标 ${params.targetWords} 字）…`
+                    : `分幕接写中：第 ${beatProgress.index} / ${beatProgress.total} 幕 · ${beatProgress.title}（已写 ${charCount} / ${params.targetWords} 字）`}
+                </span>
               </div>
-            )}
+            ) : params.targetWords >= 2500 ? (
+              <div className="scene-hint-bar tabular">
+                {params.autoExpand
+                  ? `分幕达标（目标 ${params.targetWords} 字）：点击生成后自动拆 ${recommendBeatCount(params.targetWords)} 幕逐段无缝接写，避免单轮提前收尾；当前已写 ${charCount} 字。`
+                  : `单轮直出（目标 ${params.targetWords} 字）：已关闭自动分幕；当前已写 ${charCount} 字。`}
+              </div>
+            ) : null}
 
             {params.styleId === 'custom' && (
               <div className="custom-style-box">
@@ -3095,7 +3439,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                           >
                             <div className="option-top">
                               <span className="tabular">
-                                {w} 字{!isShortStory && w >= 6000 ? '（分场）' : ''}
+                                {w} 字{params.autoExpand && w >= 2500 ? `（${recommendBeatCount(w)} 幕）` : ''}
                               </span>
                               {params.targetWords === w && <Check size={13} />}
                             </div>
@@ -3105,6 +3449,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     </div>
                   )}
                 </div>
+
+                {params.targetWords >= 2500 && (
+                  <button
+                    type="button"
+                    className={`chip ${params.autoExpand ? 'is-on' : ''}`}
+                    onClick={() => setParams((p) => ({ ...p, autoExpand: !p.autoExpand }))}
+                    aria-pressed={params.autoExpand}
+                    title={`目标 ≥ 2500 字时，自动拆分为 ${recommendBeatCount(params.targetWords)} 个连续场次由模型逐幕无缝接写`}
+                  >
+                    <Sparkle size={13} />
+                    <span>分幕达标</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

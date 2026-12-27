@@ -47,27 +47,76 @@ def _clean_chunk(txt: str) -> str:
     return txt
 
 
-def _apply_presence_penalty_scores(
+DEFAULT_REPEAT_WINDOW = 384
+DEFAULT_NGRAM_SIZE = 12
+DEFAULT_NGRAM_WINDOW = 1024
+
+
+def _apply_anti_repetition_scores(
     input_ids,
     scores,
     penalty: float,
     prompt_len: int,
     exempt_ids: Optional[set] = None,
+    hard_exempt_ids: Optional[set] = None,
+    window_size: int = DEFAULT_REPEAT_WINDOW,
+    ngram_size: int = DEFAULT_NGRAM_SIZE,
+    ngram_window: int = DEFAULT_NGRAM_WINDOW,
 ):
-    """Apply OpenAI/vLLM-style additive presence penalty strictly to generated tokens."""
+    """
+    Long-form anti-repetition processor for 2K-8K+ Chinese prose:
+    1. Sliding-window presence + frequency compound penalty (last `window_size` generated tokens),
+       preventing global vocabulary saturation at 2500-8000 chars while escalating penalty when a
+       token repeats inside recent context.
+    2. Sliding-window long-phrase N-gram repeat blocker (`ngram_size` tokens ≈ 16-22 Chinese chars
+       within last `ngram_window` generated tokens), stopping verbatim dialogue/paragraph loops.
+    """
     if penalty <= 0.0 or input_ids.shape[1] <= prompt_len:
         return scores
+
     gen_ids = input_ids[:, prompt_len:]
+    gen_len = gen_ids.shape[1]
+    freq_weight = penalty * 0.25
+    exempt_set = exempt_ids or set()
+    hard_set = hard_exempt_ids or set()
+    win = max(32, int(window_size))
+    ng_size = int(ngram_size)
+    ng_win = max(ng_size * 2, int(ngram_window)) if ng_size >= 4 else 0
+
     for b in range(gen_ids.shape[0]):
-        unique_ids = torch.unique(gen_ids[b])
-        if exempt_ids:
+        recent = gen_ids[b, -win:] if gen_len > win else gen_ids[b]
+        unique_ids, counts = torch.unique(recent, return_counts=True)
+        if exempt_set:
             mask = torch.ones_like(unique_ids, dtype=torch.bool)
-            for eid in exempt_ids:
+            for eid in exempt_set:
                 mask &= unique_ids != eid
             unique_ids = unique_ids[mask]
+            counts = counts[mask]
         if unique_ids.numel() > 0:
-            scores[b, unique_ids] = scores[b, unique_ids] - penalty
+            extra_repeats = torch.clamp(counts - 1, min=0, max=6).to(scores.dtype)
+            delta = penalty + freq_weight * extra_repeats
+            scores[b, unique_ids] = scores[b, unique_ids] - delta
+
+        if ng_size >= 4 and gen_len >= ng_size:
+            ng_slice = gen_ids[b, -ng_win:] if gen_len > ng_win else gen_ids[b]
+            seq = ng_slice.tolist()
+            prefix_len = ng_size - 1
+            tail_prefix = seq[-prefix_len:]
+            banned = set()
+            limit = len(seq) - ng_size
+            for i in range(limit + 1):
+                if seq[i : i + prefix_len] == tail_prefix:
+                    nxt = seq[i + prefix_len]
+                    if nxt not in hard_set:
+                        banned.add(nxt)
+            for tok_id in banned:
+                scores[b, tok_id] = float("-inf")
+
     return scores
+
+
+# Backward-compatible alias for unit tests and callers
+_apply_presence_penalty_scores = _apply_anti_repetition_scores
 
 
 def estimate_param_billions(model_id: str) -> float:
@@ -353,7 +402,7 @@ class EddaInferenceEngine:
                 if isinstance(sc, dict) and adapter_key in sc:
                     sc[adapter_key] = base_scales[mod_name] * scale
 
-    def _collect_presence_exempt_ids(self) -> set:
+    def _collect_hard_exempt_ids(self) -> set:
         exempt = set()
         if self.tokenizer is None:
             return exempt
@@ -365,8 +414,14 @@ class EddaInferenceEngine:
         for sid in getattr(self.tokenizer, "all_special_ids", []) or []:
             if isinstance(sid, int):
                 exempt.add(sid)
+        return exempt
+
+    def _collect_presence_exempt_ids(self) -> set:
+        exempt = self._collect_hard_exempt_ids()
+        if self.tokenizer is None:
+            return exempt
         # Never penalize newlines or core Chinese punctuation so paragraph breaks and sentence endings stay natural.
-        for sym in ("\n", "\n\n", "\r\n", "。", "，", "“", "”", "？", "！"):
+        for sym in ("\n", "\n\n", "\r\n", "。", "，", "、", "：", "“", "”", "？", "！"):
             try:
                 ids = self.tokenizer.encode(sym, add_special_tokens=False)
                 if len(ids) == 1:
@@ -403,18 +458,20 @@ class EddaInferenceEngine:
                 return stop_event.is_set()
 
         class _PresencePenaltyProcessor(LogitsProcessor):
-            def __init__(self, penalty: float, prompt_len: int, exempt_ids: set):
+            def __init__(self, penalty: float, prompt_len: int, exempt_ids: set, hard_exempt_ids: set):
                 self.penalty = float(penalty)
                 self.prompt_len = max(0, int(prompt_len))
                 self.exempt_ids = exempt_ids
+                self.hard_exempt_ids = hard_exempt_ids
 
             def __call__(self, input_ids, scores):
-                return _apply_presence_penalty_scores(
+                return _apply_anti_repetition_scores(
                     input_ids,
                     scores,
                     self.penalty,
                     self.prompt_len,
-                    self.exempt_ids,
+                    exempt_ids=self.exempt_ids,
+                    hard_exempt_ids=self.hard_exempt_ids,
                 )
 
         with self.gpu_lock:
@@ -471,8 +528,9 @@ class EddaInferenceEngine:
             eff_presence = max(0.0, min(2.0, float(presence_penalty or 0.0)))
             if eff_presence > 0.0:
                 exempt_ids = self._collect_presence_exempt_ids()
+                hard_exempt_ids = self._collect_hard_exempt_ids()
                 gen_kwargs["logits_processor"] = LogitsProcessorList(
-                    [_PresencePenaltyProcessor(eff_presence, prompt_len, exempt_ids)]
+                    [_PresencePenaltyProcessor(eff_presence, prompt_len, exempt_ids, hard_exempt_ids)]
                 )
 
             eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
@@ -715,7 +773,9 @@ class VllmInferenceEngine:
         if top_k and int(top_k) > 0:
             body["top_k"] = max(1, min(int(top_k), 200))
         if presence_penalty and float(presence_penalty) > 0.0:
-            body["presence_penalty"] = max(0.0, min(2.0, float(presence_penalty)))
+            eff_p = max(0.0, min(2.0, float(presence_penalty)))
+            body["presence_penalty"] = eff_p
+            body["frequency_penalty"] = round(min(1.0, eff_p * 0.25), 3)
         if repetition_penalty and repetition_penalty > 1.0:
             body["repetition_penalty"] = float(repetition_penalty)
 

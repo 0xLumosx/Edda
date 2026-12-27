@@ -141,6 +141,9 @@ export interface NovelSummary {
   workMode: NovelWorkMode;
   chapterCount: number;
   totalChars: number;
+  modelId?: string;
+  modelLabel?: string;
+  baseModel?: string;
   updatedAt: number;
 }
 
@@ -210,6 +213,7 @@ export interface WritingParams {
   repetitionPenalty: number;
   presencePenalty: number;
   loraScale: number;
+  autoExpand: boolean;
   includePrevEnding: boolean;
   enableMemoryRetrieval: boolean;
 }

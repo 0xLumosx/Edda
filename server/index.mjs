@@ -1184,6 +1184,7 @@ const server = http.createServer(async (req, res) => {
           .prepare('SELECT * FROM lora_adapters WHERE adapter_key = ?')
           .get(requestedModel);
 
+        const isLoraAdapter = Boolean(adapterInfo && adapterInfo.train_method !== 'full_ft');
         workerHub.startInference({
           req,
           res,
@@ -1195,7 +1196,7 @@ const server = http.createServer(async (req, res) => {
           topK: typeof body.top_k === 'number' ? body.top_k : 20,
           repetitionPenalty: typeof body.repetition_penalty === 'number' ? body.repetition_penalty : 1.05,
           presencePenalty: typeof body.presence_penalty === 'number' ? body.presence_penalty : 0.6,
-          loraScale: typeof body.lora_scale === 'number' ? body.lora_scale : 1.0,
+          loraScale: typeof body.lora_scale === 'number' ? body.lora_scale : isLoraAdapter ? 0.65 : 1.0,
           maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : 3200,
           enableThinking: typeof body.enable_thinking === 'boolean' ? body.enable_thinking : true,
         });

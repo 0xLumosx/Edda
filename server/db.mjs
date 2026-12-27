@@ -424,14 +424,35 @@ export function listNovelsForUser(userId) {
        ORDER BY n.updated_at DESC`
     )
     .all(userId);
-  return rows.map((r) => ({
-    id: r.id,
-    title: r.title || '未命名长篇',
-    workMode: r.work_mode === 'short' ? 'short' : 'long',
-    chapterCount: Number(r.chapter_count || 0),
-    totalChars: Number(r.total_chars || 0),
-    updatedAt: Number(r.updated_at || 0),
-  }));
+  const latestChapters = db
+    .prepare(
+      `SELECT c.novel_id, c.model_id, c.model_label, a.base_model
+       FROM chapters c
+       LEFT JOIN lora_adapters a ON a.adapter_key = c.model_id
+       WHERE c.user_id = ? AND LENGTH(TRIM(COALESCE(c.content, ''))) > 0
+       ORDER BY c.updated_at DESC`
+    )
+    .all(userId);
+  const latestByNovel = new Map();
+  for (const ch of latestChapters) {
+    if (!latestByNovel.has(ch.novel_id)) {
+      latestByNovel.set(ch.novel_id, ch);
+    }
+  }
+  return rows.map((r) => {
+    const latest = latestByNovel.get(r.id);
+    return {
+      id: r.id,
+      title: r.title || '未命名长篇',
+      workMode: r.work_mode === 'short' ? 'short' : 'long',
+      chapterCount: Number(r.chapter_count || 0),
+      totalChars: Number(r.total_chars || 0),
+      modelId: latest?.model_id || '',
+      modelLabel: latest?.model_label || '',
+      baseModel: latest?.base_model || '',
+      updatedAt: Number(r.updated_at || 0),
+    };
+  });
 }
 
 export function ensureDefaultNovelForUser(userId, preferredNovelId = null) {

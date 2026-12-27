@@ -119,15 +119,19 @@ export const api = {
 
   // Editor Brain API (DeepSeek / OpenAI-compatible, server-managed)
   editorStatus: () => request<{ editorBrain: EditorBrainConfig }>('/api/editor/status'),
-  editorComplete: (payload: {
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-    temperature?: number;
-    maxTokens?: number;
-    prefer?: 'editor_api' | 'worker';
-  }) =>
+  editorComplete: (
+    payload: {
+      messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+      temperature?: number;
+      maxTokens?: number;
+      prefer?: 'editor_api' | 'worker';
+    },
+    signal?: AbortSignal
+  ) =>
     request<{ content: string; provider: 'editor_api' | 'worker'; model: string }>('/api/editor/complete', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
 
   // Shared Team Datasets
