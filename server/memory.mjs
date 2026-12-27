@@ -390,7 +390,7 @@ export async function synthesizeMemoryAlignedSft({
 
   const limit = Math.max(1, Math.min(500, Number(maxSamples) || 50));
   const targetChunks = chunks.slice(0, limit);
-  const finalName = String(outputName || `${datasetRow.name}-记忆对齐SFT`).trim();
+  const finalName = String(outputName || `${datasetRow.name}-SFT`).trim();
 
   ensureCkptDir();
   const { jsonlPath, metaPath } = getCkptPaths(datasetRow.id);

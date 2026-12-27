@@ -15,6 +15,8 @@ import {
   getStorageConfigForWorker,
   getEditorBrainConfigForServer,
   getPublicEditorBrainConfig,
+  createNovelForUser,
+  listNovelsForUser,
   ensureDefaultNovelForUser,
 } from './db.mjs';
 import {
@@ -137,6 +139,24 @@ function safeParseJson(str, fallback) {
   } catch {
     return fallback;
   }
+}
+
+function mapNovelRow(novel) {
+  return {
+    id: novel.id,
+    title: novel.title,
+    theme: novel.theme || '',
+    worldSetting: novel.world_setting,
+    characters: '',
+    characterCards: safeParseJson(novel.character_cards_json || '[]', []),
+    roadmap: safeParseJson(novel.roadmap_json || '[]', []),
+    foreshadowingItems: safeParseJson(novel.foreshadowing_json || '[]', []),
+    autoArchive: novel.auto_archive === undefined ? true : Boolean(novel.auto_archive),
+    autoCritic: Boolean(novel.auto_critic),
+    recap: '',
+    injectIntoPrompt: Boolean(novel.inject_into_prompt),
+    updatedAt: novel.updated_at,
+  };
 }
 
 function mapChapterRow(row) {
@@ -584,28 +604,56 @@ const server = http.createServer(async (req, res) => {
 
       // ───────── Private Per-User Novels & Chapters (Write workspace) ─────────
       if (pathname === '/api/workspace' && method === 'GET') {
-        const { novel, chapters } = ensureDefaultNovelForUser(user.id);
+        const preferredNovelId = urlObj.searchParams.get('novelId') || null;
+        const { novel, chapters } = ensureDefaultNovelForUser(user.id, preferredNovelId);
         return sendJson(res, 200, {
-          novel: {
-            id: novel.id,
-            title: novel.title,
-            theme: novel.theme || '',
-            worldSetting: novel.world_setting,
-            characters: '',
-            characterCards: safeParseJson(novel.character_cards_json || '[]', []),
-            roadmap: safeParseJson(novel.roadmap_json || '[]', []),
-            foreshadowingItems: safeParseJson(novel.foreshadowing_json || '[]', []),
-            autoArchive: novel.auto_archive === undefined ? true : Boolean(novel.auto_archive),
-            autoCritic: Boolean(novel.auto_critic),
-            recap: '',
-            injectIntoPrompt: Boolean(novel.inject_into_prompt),
-            updatedAt: novel.updated_at,
-          },
+          novel: mapNovelRow(novel),
           chapters: chapters.map(mapChapterRow),
+          novels: listNovelsForUser(user.id),
+        });
+      }
+
+      if (pathname === '/api/novels' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const { novel, chapters } = createNovelForUser(user.id, {
+          title: body.title,
+          theme: body.theme,
+          worldSetting: body.worldSetting,
+          modelId: body.modelId,
+          modelLabel: body.modelLabel,
+          styleId: body.styleId,
+          styleLabel: body.styleLabel,
+          targetWords: body.targetWords,
+        });
+        return sendJson(res, 200, {
+          novel: mapNovelRow(novel),
+          chapters: chapters.map(mapChapterRow),
+          novels: listNovelsForUser(user.id),
         });
       }
 
       const novelMatch = pathname.match(/^\/api\/novels\/([^/]+)$/);
+      if (novelMatch && method === 'DELETE') {
+        const existing = db
+          .prepare('SELECT id FROM novels WHERE id = ? AND user_id = ?')
+          .get(novelMatch[1], user.id);
+        if (!existing) return sendJson(res, 404, { error: '作品不存在' });
+        const countRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM novels WHERE user_id = ?')
+          .get(user.id);
+        if (Number(countRow?.cnt || 0) <= 1) {
+          return sendJson(res, 400, { error: '至少保留一部文稿' });
+        }
+        db.prepare('DELETE FROM novels WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+        const { novel, chapters } = ensureDefaultNovelForUser(user.id);
+        return sendJson(res, 200, {
+          ok: true,
+          novel: mapNovelRow(novel),
+          chapters: chapters.map(mapChapterRow),
+          novels: listNovelsForUser(user.id),
+        });
+      }
+
       if (novelMatch && method === 'PUT') {
         const body = await readJsonBody(req);
         const existing = db
@@ -1404,6 +1452,70 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { run: mapRunRow(row, user.id) });
       }
 
+      if (pathname === '/api/runs/clear-queue' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const scope = String(body.scope || 'queued');
+        const isAdmin = user.role === 'admin';
+
+        let candidates = [];
+        if (scope === 'ids' && Array.isArray(body.ids)) {
+          const ids = [...new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))];
+          for (const id of ids) {
+            const row = db
+              .prepare('SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE id = ?')
+              .get(id);
+            if (row) candidates.push(row);
+          }
+        } else if (scope === 'failed_stopped') {
+          candidates = db
+            .prepare(
+              isAdmin
+                ? "SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE status IN ('failed', 'stopped')"
+                : "SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE user_id = ? AND status IN ('failed', 'stopped')"
+            )
+            .all(...(isAdmin ? [] : [user.id]));
+        } else {
+          // default: 'queued'
+          candidates = db
+            .prepare(
+              isAdmin
+                ? "SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE status = 'queued'"
+                : "SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE user_id = ? AND status = 'queued'"
+            )
+            .all(...(isAdmin ? [] : [user.id]));
+        }
+
+        const deletedIds = [];
+        let skippedCount = 0;
+        for (const row of candidates) {
+          if (row.status === 'running') {
+            skippedCount += 1;
+            continue;
+          }
+          if (!isAdmin && row.user_id !== user.id) {
+            skippedCount += 1;
+            continue;
+          }
+          db.prepare('DELETE FROM training_runs WHERE id = ?').run(row.id);
+          if (row.dataset_file_path && fs.existsSync(row.dataset_file_path)) {
+            try {
+              fs.unlinkSync(row.dataset_file_path);
+              if (fs.existsSync(`${row.dataset_file_path}.gz`)) {
+                fs.unlinkSync(`${row.dataset_file_path}.gz`);
+              }
+            } catch {
+              // ignore cleanup error
+            }
+          }
+          deletedIds.push(row.id);
+        }
+
+        if (deletedIds.length > 0) {
+          workerHub.broadcastToAll('run_update', { action: 'deleted', deletedIds });
+        }
+        return sendJson(res, 200, { ok: true, deletedIds, skippedCount });
+      }
+
       const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
       if (runDetailMatch && method === 'GET') {
         const row = db
@@ -1478,20 +1590,29 @@ const server = http.createServer(async (req, res) => {
           .prepare('SELECT id, user_id, status, dataset_file_path FROM training_runs WHERE id = ?')
           .get(runDetailMatch[1]);
         if (!row) return sendJson(res, 404, { error: '训练任务不存在' });
-        if (row.user_id !== user.id) {
-          return sendJson(res, 403, { error: '仅任务发起人本人可删除训练记录' });
+        if (row.user_id !== user.id && user.role !== 'admin') {
+          return sendJson(res, 403, { error: '仅任务发起人或管理员可删除训练记录' });
+        }
+        const force = urlObj.searchParams.get('force') === '1';
+        if (row.status === 'running' && !force) {
+          return sendJson(res, 400, { error: '请先停止正在运行的训练任务后再删除（或强制删除）' });
         }
         if (row.status === 'running') {
-          return sendJson(res, 400, { error: '请先停止正在运行的训练任务后再删除' });
+          workerHub.stopTrainingRun(row.id);
+          workerHub._clearDisconnectedRunByRunId(row.id);
         }
-        db.prepare('DELETE FROM training_runs WHERE id = ? AND user_id = ?').run(row.id, user.id);
+        db.prepare('DELETE FROM training_runs WHERE id = ?').run(row.id);
         if (row.dataset_file_path && fs.existsSync(row.dataset_file_path)) {
           try {
             fs.unlinkSync(row.dataset_file_path);
+            if (fs.existsSync(`${row.dataset_file_path}.gz`)) {
+              fs.unlinkSync(`${row.dataset_file_path}.gz`);
+            }
           } catch {
             // ignore cleanup error
           }
         }
+        workerHub.broadcastToAll('run_update', { runId: row.id, action: 'deleted' });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1503,14 +1624,24 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { error: '仅任务发起人或管理员可停止该训练任务' });
         }
         if (row.status === 'queued') {
-          db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ? WHERE id = ?").run(
+          db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ?, eta_sec = 0 WHERE id = ?").run(
             Date.now(),
             row.id
           );
           workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: Date.now() });
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
-        workerHub.stopTrainingRun(row.id);
+        const delivered = workerHub.stopTrainingRun(row.id);
+        if (!delivered) {
+          workerHub._clearDisconnectedRunByRunId(row.id);
+          const now = Date.now();
+          db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ?, eta_sec = 0 WHERE id = ?").run(
+            now,
+            row.id
+          );
+          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: now });
+          return sendJson(res, 200, { ok: true, status: 'stopped' });
+        }
         return sendJson(res, 200, { ok: true, stopping: true });
       }
 

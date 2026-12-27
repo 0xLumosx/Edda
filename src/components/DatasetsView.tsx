@@ -273,6 +273,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [lastCleanNotice, setLastCleanNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadStopRef = useRef(false);
 
   // Full-text paginated viewer state
   const [viewerDs, setViewerDs] = useState<DatasetItem | null>(null);
@@ -296,7 +298,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [editorBrain, setEditorBrain] = useState<EditorBrainConfig | null>(null);
   const [synthTargets, setSynthTargets] = useState<DatasetItem[]>([]);
   const [synthOutputName, setSynthOutputName] = useState('');
-  const [synthNameSuffix, setSynthNameSuffix] = useState('-记忆对齐SFT');
+  const [synthNameSuffix, setSynthNameSuffix] = useState('-SFT');
   const [synthExtraTagsInput, setSynthExtraTagsInput] = useState('');
   const [synthTheme, setSynthTheme] = useState('');
   const [synthStyleHint, setSynthStyleHint] = useState('白描冷峻，克制精准，靠动作与景物推进张力');
@@ -466,13 +468,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     setSynthTargets(eligible);
     if (eligible.length === 1) {
       const ck = checkpoints[eligible[0].id];
-      setSynthOutputName(ck?.outputName || `${eligible[0].name}-记忆对齐SFT`);
+      setSynthOutputName(ck?.outputName || `${eligible[0].name}-SFT`);
       if (ck?.maxSamples) {
         setSynthMaxSamples(Math.max(1, Math.min(500, ck.maxSamples)));
       }
     }
     setSynthResume(true);
-    setSynthNameSuffix('-记忆对齐SFT');
+    setSynthNameSuffix('-SFT');
     if (editorBrain?.ready) {
       setSynthProvider('editor_api');
     }
@@ -523,7 +525,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     synthStopRef.current = false;
 
     const extraTags = parseTagsInput(synthExtraTagsInput);
-    const suffix = synthNameSuffix.trim() || '-记忆对齐SFT';
+    const suffix = synthNameSuffix.trim() || '-SFT';
     const created: DatasetItem[] = [];
     const failed: string[] = [];
     let pausedAny = false;
@@ -533,7 +535,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       const ds = synthTargets[idx];
       const outName =
         synthTargets.length === 1
-          ? synthOutputName.trim() || `${ds.name}-记忆对齐SFT`
+          ? synthOutputName.trim() || `${ds.name}-SFT`
           : `${ds.name}${suffix}`;
       const targetCount = Math.min(synthMaxSamples, ds.sampleCount);
       const ctrl = new AbortController();
@@ -650,7 +652,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
     if (created.length > 0) {
       if (synthTargets.length === 1) {
-        showToast(`反向提炼完成：已生成「${created[0].name}」（${created[0].sampleCount} 条记忆对齐 SFT）`);
+        showToast(`反向提炼完成：已生成「${created[0].name}」（${created[0].sampleCount} 条 SFT）`);
       } else {
         const totalSamples = created.reduce((acc, d) => acc + d.sampleCount, 0);
         showToast(
@@ -843,6 +845,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     showToast('已填入 12 条中文小说 SFT 示例语料，点击「入库并校验」即可入库');
   };
 
+  const handleStopUpload = () => {
+    uploadStopRef.current = true;
+    uploadAbortRef.current?.abort();
+  };
+
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -864,37 +871,49 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
 
     setSubmitting(true);
+    uploadStopRef.current = false;
     const createdList: DatasetItem[] = [];
     const cleanStatsList: DatasetCleaningStats[] = [];
     const failedMessages: string[] = [];
+    let abortedByUser = false;
 
     try {
       const commonChunk = { splitMode, chunkChars, overlapChars };
       const commonClean = { enabled: autoClean };
 
       if (!hasQueuedFiles) {
-        const res = await api.uploadDataset({
-          name: name.trim() || filename.replace(/\.[^.]+$/, '') || '未命名语料',
-          filename,
-          content,
-          tags: parsedTags,
-          chunkOptions: /\.(txt|md)$/i.test(filename) ? commonChunk : undefined,
-          cleanOptions: /\.(txt|md)$/i.test(filename) ? commonClean : undefined,
-        });
+        const ctrl = new AbortController();
+        uploadAbortRef.current = ctrl;
+        const res = await api.uploadDataset(
+          {
+            name: name.trim() || filename.replace(/\.[^.]+$/, '') || '未命名语料',
+            filename,
+            content,
+            tags: parsedTags,
+            chunkOptions: /\.(txt|md)$/i.test(filename) ? commonChunk : undefined,
+            cleanOptions: /\.(txt|md)$/i.test(filename) ? commonClean : undefined,
+          },
+          ctrl.signal
+        );
         createdList.push(res.dataset);
         if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
       } else if (queuedFiles.length === 1) {
         const f = queuedFiles[0];
         const isRaw = f.ext === '.txt' || f.ext === '.md';
         setUploadProgress({ current: 1, total: 1, fileName: f.fileName });
-        const res = await api.uploadDataset({
-          name: name.trim() || f.fileName.replace(/\.[^.]+$/, '') || '未命名语料',
-          filename: f.fileName,
-          content: f.text,
-          tags: parsedTags,
-          chunkOptions: isRaw ? commonChunk : undefined,
-          cleanOptions: isRaw ? commonClean : undefined,
-        });
+        const ctrl = new AbortController();
+        uploadAbortRef.current = ctrl;
+        const res = await api.uploadDataset(
+          {
+            name: name.trim() || f.fileName.replace(/\.[^.]+$/, '') || '未命名语料',
+            filename: f.fileName,
+            content: f.text,
+            tags: parsedTags,
+            chunkOptions: isRaw ? commonChunk : undefined,
+            cleanOptions: isRaw ? commonClean : undefined,
+          },
+          ctrl.signal
+        );
         createdList.push(res.dataset);
         if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
       } else if (batchMode === 'merged' && canMergeQueued) {
@@ -910,37 +929,55 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
         const defaultMergedName =
           name.trim() ||
           `${queuedFiles[0].fileName.replace(/\.[^.]+$/, '')} 等 ${queuedFiles.length} 份合集`;
-        const res = await api.uploadDataset({
-          name: defaultMergedName,
-          filename: `merged_batch${mergedExt}`,
-          content: mergedContent,
-          tags: parsedTags,
-          chunkOptions: allQueuedRawText ? commonChunk : undefined,
-          cleanOptions: allQueuedRawText ? commonClean : undefined,
-        });
+        const ctrl = new AbortController();
+        uploadAbortRef.current = ctrl;
+        const res = await api.uploadDataset(
+          {
+            name: defaultMergedName,
+            filename: `merged_batch${mergedExt}`,
+            content: mergedContent,
+            tags: parsedTags,
+            chunkOptions: allQueuedRawText ? commonChunk : undefined,
+            cleanOptions: allQueuedRawText ? commonClean : undefined,
+          },
+          ctrl.signal
+        );
         createdList.push(res.dataset);
         if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
       } else {
         // Upload each file individually with the exact same tags
         const prefix = name.trim();
         for (let i = 0; i < queuedFiles.length; i++) {
+          if (uploadStopRef.current) {
+            abortedByUser = true;
+            break;
+          }
           const f = queuedFiles[i];
           const isRaw = f.ext === '.txt' || f.ext === '.md';
           const stem = f.fileName.replace(/\.[^.]+$/, '');
           const dsName = prefix ? `${prefix} · ${stem}` : stem;
           setUploadProgress({ current: i + 1, total: queuedFiles.length, fileName: f.fileName });
+          const ctrl = new AbortController();
+          uploadAbortRef.current = ctrl;
           try {
-            const res = await api.uploadDataset({
-              name: dsName,
-              filename: f.fileName,
-              content: f.text,
-              tags: parsedTags,
-              chunkOptions: isRaw ? commonChunk : undefined,
-              cleanOptions: isRaw ? commonClean : undefined,
-            });
+            const res = await api.uploadDataset(
+              {
+                name: dsName,
+                filename: f.fileName,
+                content: f.text,
+                tags: parsedTags,
+                chunkOptions: isRaw ? commonChunk : undefined,
+                cleanOptions: isRaw ? commonClean : undefined,
+              },
+              ctrl.signal
+            );
             createdList.push(res.dataset);
             if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
           } catch (itemErr: any) {
+            if (itemErr?.name === 'AbortError' || uploadStopRef.current) {
+              abortedByUser = true;
+              break;
+            }
             failedMessages.push(`${f.fileName}：${itemErr?.message || '入库失败'}`);
           }
         }
@@ -955,13 +992,18 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
         const totalSamples = createdList.reduce((acc, d) => acc + d.sampleCount, 0);
         const tagSuffix = parsedTags.length > 0 ? ` · 标签：${parsedTags.join(' / ')}` : '';
-        showToast(
-          createdList.length === 1
-            ? `已入库「${createdList[0].name}」（${totalSamples} 条样本${tagSuffix}）`
-            : `批量入库完成：成功 ${createdList.length} 份（共 ${totalSamples} 条样本${tagSuffix}）`
-        );
+        if (abortedByUser) {
+          const remaining = Math.max(0, queuedFiles.length - createdList.length);
+          showToast(`已停止上传：已入库 ${createdList.length} 份，剩余 ${remaining} 份保留在队列中`);
+        } else {
+          showToast(
+            createdList.length === 1
+              ? `已入库「${createdList[0].name}」（${totalSamples} 条样本${tagSuffix}）`
+              : `批量入库完成：成功 ${createdList.length} 份（共 ${totalSamples} 条样本${tagSuffix}）`
+          );
+        }
 
-        if (failedMessages.length === 0) {
+        if (failedMessages.length === 0 && !abortedByUser) {
           setQueuedFiles([]);
           setContent('');
           setName('');
@@ -969,14 +1011,22 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           const succeededNames = new Set(createdList.map((d) => d.filename));
           setQueuedFiles((prev) => prev.filter((f) => !succeededNames.has(f.fileName)));
         }
+      } else if (abortedByUser) {
+        showToast('已停止上传数据集');
       }
 
       if (failedMessages.length > 0) {
         setError(`部分文件入库失败（${failedMessages.length} 份）：${failedMessages.join('；')}`);
       }
     } catch (err: any) {
-      setError(err?.message || '入库校验失败');
+      if (err?.name === 'AbortError' || uploadStopRef.current) {
+        showToast('已停止上传数据集');
+      } else {
+        setError(err?.message || '入库校验失败');
+      }
     } finally {
+      uploadAbortRef.current = null;
+      uploadStopRef.current = false;
       setUploadProgress(null);
       setSubmitting(false);
     }
@@ -1287,7 +1337,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               {hasRawTextInUpload && (
                 <div className="subpanel">
                   <div className="field-label" style={{ marginBottom: 8 }}>
-                    小说原文自动清洗与切分（入库后可一键反向提炼为记忆对齐 SFT）
+                    小说原文自动清洗与切分（入库后可一键反向提炼为 SFT）
                   </div>
 
                   <label className="check-pill" style={{ display: 'flex', marginBottom: 10, width: '100%' }}>
@@ -1368,21 +1418,35 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
               )}
 
-              <button
-                type="submit"
-                className="btn btn--primary"
-                disabled={submitting || nonUtf8Files.length > 0}
-              >
-                {submitting
-                  ? uploadProgress
-                    ? `正在处理 (${uploadProgress.current}/${uploadProgress.total}) ${uploadProgress.fileName}…`
-                    : '校验、清洗并入库中…'
-                  : hasQueuedFiles && queuedFiles.length > 1
-                    ? batchMode === 'merged' && canMergeQueued
-                      ? `合并 ${queuedFiles.length} 个文件并入库`
-                      : `批量入库 ${queuedFiles.length} 个文件（统一标签）`
-                    : '校验并入库'}
-              </button>
+              <div className="toolbar-group">
+                <button
+                  type="submit"
+                  className="btn btn--primary"
+                  style={{ flex: 1 }}
+                  disabled={submitting || nonUtf8Files.length > 0}
+                >
+                  {submitting
+                    ? uploadProgress
+                      ? `正在上传 (${uploadProgress.current}/${uploadProgress.total}) ${uploadProgress.fileName}…`
+                      : '校验、清洗并入库中…'
+                    : hasQueuedFiles && queuedFiles.length > 1
+                      ? batchMode === 'merged' && canMergeQueued
+                        ? `合并 ${queuedFiles.length} 个文件并入库`
+                        : `批量入库 ${queuedFiles.length} 个文件（统一标签）`
+                      : '校验并入库'}
+                </button>
+                {submitting && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleStopUpload}
+                    style={{ color: 'var(--status-error)', borderColor: 'var(--status-error)' }}
+                  >
+                    <Stop size={13} weight="fill" />
+                    <span>停止上传</span>
+                  </button>
+                )}
+              </div>
             </form>
           </section>
 
@@ -1448,7 +1512,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         onClick={() => openSynthesizer(selectedTextCptDatasets)}
                         title={
                           selectedTextCptDatasets.length > 0
-                            ? `批量对 ${selectedTextCptDatasets.length} 份纯文本语料反推记忆对齐 SFT`
+                            ? `批量对 ${selectedTextCptDatasets.length} 份纯文本语料反推 SFT`
                             : '所选语料中没有纯文本（text_cpt）条目'
                         }
                       >
@@ -1779,13 +1843,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             onClick={() => !synthRunning && setSynthTargets([])}
             aria-hidden="true"
           />
-          <aside className="inspector-drawer inspector-drawer--wide" aria-label="AI 反向提炼记忆对齐 SFT">
+          <aside className="inspector-drawer inspector-drawer--wide" aria-label="AI 反向提炼 SFT">
             <div className="drawer-header">
               <div>
                 <h2 className="drawer-title">
                   {synthTargets.length > 1
-                    ? `批量 AI 反向提炼记忆对齐 SFT（${synthTargets.length} 份）`
-                    : 'AI 反向提炼为记忆对齐 SFT'}
+                    ? `批量 AI 反向提炼 SFT（${synthTargets.length} 份）`
+                    : 'AI 反向提炼为 SFT'}
                 </h2>
                 <span className="panel-meta">
                   {synthTargets.length > 1
@@ -1901,7 +1965,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     className="minimal-input"
                     value={synthNameSuffix}
                     onChange={(e) => setSynthNameSuffix(e.target.value)}
-                    placeholder="-记忆对齐SFT"
+                    placeholder="-SFT"
                     disabled={synthRunning}
                   />
                 </div>
@@ -1916,7 +1980,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   className="minimal-input"
                   value={synthExtraTagsInput}
                   onChange={(e) => setSynthExtraTagsInput(e.target.value)}
-                  placeholder="例如：记忆对齐SFT, 第一批"
+                  placeholder="例如：SFT, 第一批"
                   disabled={synthRunning}
                 />
               </div>

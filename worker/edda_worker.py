@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional
 import websockets
 
 from inference_engine import create_inference_engine
-from storage_client import download_adapter, download_dataset, upload_adapter
+from storage_client import TransferAbortedError, download_adapter, download_dataset, upload_adapter
 
 SUBPROC_EVENT_PREFIX = "@@EDDA_EVENT@@"
 
@@ -351,7 +351,10 @@ class EddaWorkerAgent:
                     ds_path,
                     log_fn=log,
                     cache_root=self.cache_root,
+                    stop_check=stop_flag.exists,
                 )
+                if stop_flag.exists():
+                    raise TransferAbortedError("Training stopped before subprocess launch")
 
                 if adapter_out_dir.exists():
                     shutil.rmtree(adapter_out_dir, ignore_errors=True)
@@ -469,6 +472,19 @@ class EddaWorkerAgent:
                     }
                 )
                 self._emit_telemetry_now()
+            except TransferAbortedError as exc:
+                log(f"[Worker] Stopped cleanly: {exc}")
+                if self.role == "both" and not self.infer_engine.is_loaded():
+                    try:
+                        self.status = "loading_model"
+                        self.infer_engine.load()
+                    except Exception:
+                        pass
+                self.status = "idle"
+                self.active_run_id = None
+                self.active_train_stop_flag = None
+                self.emit_threadsafe({"type": "train_stopped", "runId": run_id})
+                self._emit_telemetry_now()
             except Exception as exc:
                 err_text = f"{type(exc).__name__}: {exc}"
                 print(f"[Edda Worker] Training failed: {err_text}", flush=True)
@@ -530,6 +546,7 @@ class EddaWorkerAgent:
                                 "activeModelKey": self.infer_engine.active_model_key,
                                 "precision": self.infer_engine.precision_mode,
                                 "status": self.status,
+                                "activeRunId": self.active_run_id,
                                 "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
                             },
                             ensure_ascii=False,

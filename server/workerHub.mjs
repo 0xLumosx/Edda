@@ -4,15 +4,41 @@ import { WebSocketServer } from 'ws';
 import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker } from './db.mjs';
 
 const MAX_TELEMETRY_POINTS = 120;
+const DISCONNECT_GRACE_MS = Math.max(1_000, Number(process.env.EDDA_WORKER_GRACE_MS || 120_000));
 
 class WorkerHub {
   constructor() {
     /** @type {Map<string, any>} */
     this.workers = new Map();
+    /** @type {Map<string, any>} */
+    this.disconnectedRuns = new Map();
     /** @type {Map<string, Set<import('node:http').ServerResponse>>} */
     this.sseClientsByUser = new Map();
     /** @type {Map<string, any>} */
     this.activeInferences = new Map();
+  }
+
+  _clearDisconnectedRunByRunId(runId) {
+    for (const [wid, pending] of this.disconnectedRuns.entries()) {
+      if (pending.runId === runId) {
+        clearTimeout(pending.timer);
+        this.disconnectedRuns.delete(wid);
+      }
+    }
+  }
+
+  _appendRunLog(runId, line) {
+    const now = Date.now();
+    try {
+      db.prepare('INSERT INTO training_logs (run_id, line, created_at) VALUES (?, ?, ?)').run(
+        runId,
+        String(line).slice(0, 2000),
+        now
+      );
+      this.broadcastToAll('run_log', { runId, line, ts: now });
+    } catch {
+      // Ignore if run was already removed
+    }
   }
 
   attach(httpServer) {
@@ -55,6 +81,65 @@ class WorkerHub {
       if (type === 'register') {
         workerId = String(msg.workerId || `wk_${crypto.randomBytes(4).toString('hex')}`);
         const prev = this.workers.get(workerId);
+        const pending = this.disconnectedRuns.get(workerId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.disconnectedRuns.delete(workerId);
+        }
+
+        const reportedStatus = String(msg.status || 'idle');
+        const reportedRunId = msg.activeRunId ? String(msg.activeRunId) : null;
+
+        let activeRunId = null;
+        let activeRunUserId = null;
+        let activeRunOwnerName = null;
+
+        const carrier = pending || (prev?.activeRunId
+          ? {
+              runId: prev.activeRunId,
+              userId: prev.activeRunUserId,
+              ownerName: prev.activeRunOwnerName,
+              workerName: prev.name,
+            }
+          : null);
+
+        if (carrier) {
+          const workerStillOnRun =
+            reportedRunId === carrier.runId ||
+            (!reportedRunId && (reportedStatus === 'training' || reportedStatus === 'loading_model'));
+
+          if (workerStillOnRun) {
+            activeRunId = carrier.runId;
+            activeRunUserId = carrier.userId;
+            activeRunOwnerName = carrier.ownerName;
+            if (pending) {
+              const sec = Math.max(1, Math.round((Date.now() - pending.disconnectedAt) / 1000));
+              console.log(
+                `[Edda Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed run ${carrier.runId}.`
+              );
+              this._appendRunLog(
+                carrier.runId,
+                `[Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed tracking.`
+              );
+            }
+          } else if (pending) {
+            // Worker came back fresh/idle (process actually restarted), fail the orphaned run cleanly
+            const run = db.prepare('SELECT id, status FROM training_runs WHERE id = ?').get(pending.runId);
+            if (run && run.status === 'running') {
+              const errMsg = 'GPU worker restarted mid-run';
+              db.prepare(
+                "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
+              ).run(errMsg, Date.now(), run.id);
+              this._appendRunLog(run.id, `[Hub] ${errMsg}.`);
+              this.broadcastToAll('run_update', {
+                runId: run.id,
+                status: 'failed',
+                errorMsg: errMsg,
+              });
+            }
+          }
+        }
+
         const worker = {
           id: workerId,
           ws,
@@ -67,10 +152,10 @@ class WorkerHub {
           baseModel: String(msg.baseModel || DEFAULT_BASE_MODEL),
           activeModelKey: msg.activeModelKey ? String(msg.activeModelKey) : null,
           precision: String(msg.precision || ''),
-          status: String(msg.status || 'idle'),
-          activeRunId: null,
-          activeRunUserId: null,
-          activeRunOwnerName: null,
+          status: activeRunId && reportedStatus === 'idle' ? 'training' : reportedStatus,
+          activeRunId,
+          activeRunUserId,
+          activeRunOwnerName,
           loadedLoras: Array.isArray(msg.loadedLoras) ? msg.loadedLoras : [],
           connectedAt: Date.now(),
           lastSeenAt: Date.now(),
@@ -302,42 +387,60 @@ class WorkerHub {
       if (type === 'train_complete' || type === 'train_stopped') {
         const run = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(msg.runId);
         if (!run) return;
+        this._clearDisconnectedRunByRunId(run.id);
         const finalStatus = type === 'train_stopped' ? 'stopped' : 'completed';
         const now = Date.now();
-        db.prepare('UPDATE training_runs SET status = ?, finished_at = ?, eta_sec = 0 WHERE id = ?').run(
-          finalStatus,
-          now,
-          run.id
-        );
+        db.prepare(
+          'UPDATE training_runs SET status = ?, error_msg = NULL, finished_at = ?, eta_sec = 0 WHERE id = ?'
+        ).run(finalStatus, now, run.id);
 
         let createdAdapter = null;
         if (msg.adapterKey && msg.storageUri) {
-          const adapterId = `lora_${crypto.randomBytes(6).toString('hex')}`;
+          const adapterKeyStr = String(msg.adapterKey);
           const finalLoss = msg.finalLoss != null ? Number(msg.finalLoss) : run.latest_loss;
           const sizeMb = msg.sizeMb != null ? Number(msg.sizeMb) : null;
           const artifactType = String(msg.artifactType || (run.train_method === 'full_ft' ? 'full' : 'lora'));
           const trainMethod = String(msg.trainMethod || run.train_method || 'sft_lora');
-          db.prepare(
-            `INSERT INTO lora_adapters
-             (id, user_id, run_id, name, adapter_key, base_model, artifact_type, train_method, storage_type, storage_uri, is_shared, notes, final_loss, size_mb, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`
-          ).run(
-            adapterId,
-            run.user_id,
-            run.id,
-            run.name,
-            String(msg.adapterKey),
-            run.base_model,
-            artifactType,
-            trainMethod,
-            String(msg.storageType || 'local'),
-            String(msg.storageUri),
-            `Trained on ${run.dataset_name}`,
-            finalLoss,
-            sizeMb,
-            now
-          );
-          createdAdapter = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(adapterId);
+          const existingAdapter = db
+            .prepare('SELECT id FROM lora_adapters WHERE adapter_key = ?')
+            .get(adapterKeyStr);
+          if (existingAdapter) {
+            db.prepare(
+              `UPDATE lora_adapters
+               SET storage_type = ?, storage_uri = ?, final_loss = COALESCE(?, final_loss), size_mb = COALESCE(?, size_mb)
+               WHERE id = ?`
+            ).run(
+              String(msg.storageType || 'local'),
+              String(msg.storageUri),
+              finalLoss,
+              sizeMb,
+              existingAdapter.id
+            );
+            createdAdapter = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(existingAdapter.id);
+          } else {
+            const adapterId = `lora_${crypto.randomBytes(6).toString('hex')}`;
+            db.prepare(
+              `INSERT INTO lora_adapters
+               (id, user_id, run_id, name, adapter_key, base_model, artifact_type, train_method, storage_type, storage_uri, is_shared, notes, final_loss, size_mb, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`
+            ).run(
+              adapterId,
+              run.user_id,
+              run.id,
+              run.name,
+              adapterKeyStr,
+              run.base_model,
+              artifactType,
+              trainMethod,
+              String(msg.storageType || 'local'),
+              String(msg.storageUri),
+              `Trained on ${run.dataset_name}`,
+              finalLoss,
+              sizeMb,
+              now
+            );
+            createdAdapter = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(adapterId);
+          }
         }
 
         worker.activeRunId = null;
@@ -375,6 +478,7 @@ class WorkerHub {
       if (type === 'train_failed') {
         const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
         if (!run) return;
+        this._clearDisconnectedRunByRunId(run.id);
         const now = Date.now();
         const errText = String(msg.error || 'Training failed');
         db.prepare(
@@ -405,13 +509,48 @@ class WorkerHub {
         if (worker.activeRunId) {
           const run = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(worker.activeRunId);
           if (run && run.status === 'running') {
-            db.prepare(
-              "UPDATE training_runs SET status = 'failed', error_msg = 'GPU worker disconnected mid-run', finished_at = ? WHERE id = ?"
-            ).run(Date.now(), run.id);
-            this.broadcastToAll('run_update', {
-              runId: run.id,
-              status: 'failed',
-              errorMsg: 'GPU worker disconnected mid-run',
+            const existingPending = this.disconnectedRuns.get(workerId);
+            if (existingPending) clearTimeout(existingPending.timer);
+
+            const graceSec = Math.round(DISCONNECT_GRACE_MS / 1000);
+            const runId = run.id;
+            const disconnectedWorkerId = workerId;
+            const workerName = worker.name;
+            console.log(
+              `[Edda Hub] Holding active run ${runId} for ${graceSec}s reconnect grace period (worker=${workerName}).`
+            );
+            this._appendRunLog(
+              runId,
+              `[Hub] Worker '${workerName}' WebSocket disconnected; waiting up to ${graceSec}s for automatic reconnect...`
+            );
+
+            const timer = setTimeout(() => {
+              const curPending = this.disconnectedRuns.get(disconnectedWorkerId);
+              if (!curPending || curPending.runId !== runId) return;
+              this.disconnectedRuns.delete(disconnectedWorkerId);
+
+              const latestRun = db.prepare('SELECT id, status FROM training_runs WHERE id = ?').get(runId);
+              if (latestRun && latestRun.status === 'running') {
+                const errMsg = `GPU worker disconnected mid-run (no reconnect within ${graceSec}s)`;
+                db.prepare(
+                  "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
+                ).run(errMsg, Date.now(), runId);
+                this._appendRunLog(runId, `[Hub] ${errMsg}.`);
+                this.broadcastToAll('run_update', {
+                  runId,
+                  status: 'failed',
+                  errorMsg: errMsg,
+                });
+              }
+            }, DISCONNECT_GRACE_MS);
+
+            this.disconnectedRuns.set(workerId, {
+              runId,
+              userId: worker.activeRunUserId,
+              ownerName: worker.activeRunOwnerName,
+              workerName,
+              disconnectedAt: Date.now(),
+              timer,
             });
           }
         }

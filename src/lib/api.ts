@@ -9,6 +9,7 @@ import type {
   EditorBrainConfig,
   GpuWorker,
   ModelsResponse,
+  NovelSummary,
   NovelWorkspace,
   RetrievedSnippet,
   RunDetailResponse,
@@ -66,7 +67,29 @@ export const api = {
     }),
 
   // Write Workspace (Novels & Chapters)
-  workspace: () => request<{ novel: NovelWorkspace; chapters: Chapter[] }>('/api/workspace'),
+  workspace: (novelId?: string) =>
+    request<{ novel: NovelWorkspace; chapters: Chapter[]; novels: NovelSummary[] }>(
+      novelId ? `/api/workspace?novelId=${encodeURIComponent(novelId)}` : '/api/workspace'
+    ),
+  createNovel: (payload?: {
+    title?: string;
+    theme?: string;
+    worldSetting?: string;
+    modelId?: string;
+    modelLabel?: string;
+    styleId?: string;
+    styleLabel?: string;
+    targetWords?: number;
+  }) =>
+    request<{ novel: NovelWorkspace; chapters: Chapter[]; novels: NovelSummary[] }>('/api/novels', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  deleteNovel: (novelId: string) =>
+    request<{ ok: boolean; novel: NovelWorkspace; chapters: Chapter[]; novels: NovelSummary[] }>(
+      `/api/novels/${novelId}`,
+      { method: 'DELETE' }
+    ),
   updateNovel: (novelId: string, payload: Partial<NovelWorkspace>) =>
     request<{ ok: boolean }>(`/api/novels/${novelId}`, { method: 'PUT', body: JSON.stringify(payload) }),
   retrieveContext: (
@@ -107,17 +130,21 @@ export const api = {
 
   // Shared Team Datasets
   datasets: () => request<{ datasets: DatasetItem[] }>('/api/datasets'),
-  uploadDataset: (payload: {
-    name: string;
-    filename: string;
-    content: string;
-    tags?: string[];
-    chunkOptions?: { splitMode?: 'chapter' | 'length'; chunkChars?: number; overlapChars?: number };
-    cleanOptions?: { enabled?: boolean };
-  }) =>
+  uploadDataset: (
+    payload: {
+      name: string;
+      filename: string;
+      content: string;
+      tags?: string[];
+      chunkOptions?: { splitMode?: 'chapter' | 'length'; chunkChars?: number; overlapChars?: number };
+      cleanOptions?: { enabled?: boolean };
+    },
+    signal?: AbortSignal
+  ) =>
     request<{ dataset: DatasetItem; cleaningStats?: DatasetCleaningStats | null }>('/api/datasets', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
   datasetContent: (id: string, params: { offset?: number; limit?: number; q?: string } = {}) => {
     const qs = new URLSearchParams();
@@ -220,8 +247,14 @@ export const api = {
     config: TrainingConfig;
   }) => request<{ run: TrainingRun }>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   runDetail: (id: string) => request<RunDetailResponse>(`/api/runs/${id}`),
-  stopRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${id}/stop`, { method: 'POST' }),
-  deleteRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${id}`, { method: 'DELETE' }),
+  stopRun: (id: string) => request<{ ok: boolean; status?: string; stopping?: boolean }>(`/api/runs/${id}/stop`, { method: 'POST' }),
+  deleteRun: (id: string, force = false) =>
+    request<{ ok: boolean }>(`/api/runs/${id}${force ? '?force=1' : ''}`, { method: 'DELETE' }),
+  clearRunQueue: (payload: { scope: 'queued' | 'failed_stopped' | 'ids'; ids?: string[] }) =>
+    request<{ ok: boolean; deletedIds: string[]; skippedCount: number }>('/api/runs/clear-queue', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Shared Trained Models
   updateLora: (id: string, payload: { name?: string; notes?: string }) =>

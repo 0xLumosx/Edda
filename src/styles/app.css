@@ -1389,11 +1389,31 @@ textarea:focus-visible {
 
 .sidebar-subtop {
   height: 46px;
-  padding: 0 14px 0 16px;
+  padding: 0 12px 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   flex-shrink: 0;
+}
+
+.sidebar-subtop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-book-bar {
+  position: relative;
+  padding: 0 12px 10px;
+  flex-shrink: 0;
+  z-index: 20;
+}
+
+.book-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .sidebar-scroll {
@@ -1426,12 +1446,12 @@ textarea:focus-visible {
 }
 
 .book-input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   padding: 6px 8px;
-  margin-bottom: 10px;
   font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
@@ -1444,6 +1464,80 @@ textarea:focus-visible {
 .book-input:focus {
   background: var(--bg-surface);
   border-color: var(--border-default);
+}
+
+.book-switcher-btn {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.book-switcher-btn:hover,
+.book-switcher-btn.is-open {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.popover--novels {
+  top: calc(100% - 4px);
+  left: 12px;
+  right: 12px;
+  width: auto;
+}
+
+.popover--novels .popover-list {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.novel-option-row {
+  cursor: pointer;
+}
+
+.novel-option-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-option-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.novel-option-row:hover .novel-option-delete,
+.novel-option-delete:focus-visible {
+  opacity: 1;
+}
+
+.popover-footer-action {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.popover-footer-action:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.popover-footer-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .chapter-list {

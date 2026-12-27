@@ -133,6 +133,14 @@ export interface RetrievedSnippet {
   score: number;
 }
 
+export interface NovelSummary {
+  id: string;
+  title: string;
+  chapterCount: number;
+  totalChars: number;
+  updatedAt: number;
+}
+
 export interface NovelWorkspace {
   id: string;
   title: string;

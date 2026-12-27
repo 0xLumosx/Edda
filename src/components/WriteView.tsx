@@ -40,6 +40,7 @@ import type {
   ForeshadowingStatus,
   LoraAdapter,
   ModelsResponse,
+  NovelSummary,
   NovelWorkspace,
   RetrievedSnippet,
   WritingParams,
@@ -105,8 +106,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
 }) => {
   const [loading, setLoading] = useState(true);
   const [novel, setNovel] = useState<NovelWorkspace | null>(null);
+  const [novels, setNovels] = useState<NovelSummary[]>([]);
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [activeChapterId, setActiveChapterId] = useState<string>('');
+  const [novelMenuOpen, setNovelMenuOpen] = useState(false);
+  const [novelActionBusy, setNovelActionBusy] = useState(false);
 
   const [params, setParams] = useState<WritingParams>({
     styleId: 'minimal-cold',
@@ -158,20 +162,58 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
   const lengthMenuRef = useRef<HTMLDivElement | null>(null);
+  const novelMenuRef = useRef<HTMLDivElement | null>(null);
+  const bookTitleRef = useRef<HTMLInputElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
 
   const novelSaveTimer = useRef<number | null>(null);
   const chapterSaveTimer = useRef<number | null>(null);
+  const pendingNovelRef = useRef<NovelWorkspace | null>(null);
+  const pendingChapterRef = useRef<Chapter | null>(null);
+
+  const applyWorkspacePayload = useCallback(
+    (res: { novel: NovelWorkspace; chapters: Chapter[]; novels?: NovelSummary[] }) => {
+      setNovel(res.novel);
+      setChapters(res.chapters);
+      if (Array.isArray(res.novels)) setNovels(res.novels);
+      const firstCh = res.chapters[0] || null;
+      setActiveChapterId(firstCh ? firstCh.id : '');
+      setExpandedRoadmapNum(firstCh ? firstCh.number : 1);
+      setCriticResult(null);
+      setLastRetrieved([]);
+      setErrorMsg(null);
+      if (firstCh) {
+        const validStyle = STYLE_PRESETS.some((s) => s.id === firstCh.styleId)
+          ? firstCh.styleId
+          : 'minimal-cold';
+        setParams((prev) => ({
+          ...prev,
+          styleId: validStyle,
+          targetWords: firstCh.targetWords || prev.targetWords,
+        }));
+      }
+      try {
+        localStorage.setItem('edda_active_novel_id', res.novel.id);
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let alive = true;
+    let savedNovelId: string | undefined;
+    try {
+      savedNovelId = localStorage.getItem('edda_active_novel_id') || undefined;
+    } catch {
+      savedNovelId = undefined;
+    }
     api
-      .workspace()
+      .workspace(savedNovelId)
       .then((res) => {
         if (!alive) return;
-        setNovel(res.novel);
-        setChapters(res.chapters);
-        if (res.chapters.length > 0) setActiveChapterId(res.chapters[0].id);
+        applyWorkspacePayload(res);
       })
       .catch((err) => {
         if (alive) setErrorMsg(err?.message || '加载文稿失败');
@@ -188,7 +230,26 @@ export const WriteView: React.FC<WriteViewProps> = ({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [applyWorkspacePayload]);
+
+  useEffect(() => {
+    if (!novel) return;
+    const totalChars = chapters.reduce((sum, ch) => sum + countProseChars(ch.content), 0);
+    setNovels((prev) => {
+      if (!prev.some((n) => n.id === novel.id)) return prev;
+      return prev.map((n) =>
+        n.id === novel.id
+          ? {
+              ...n,
+              title: novel.title || '未命名长篇',
+              chapterCount: chapters.length,
+              totalChars,
+              updatedAt: Math.max(n.updatedAt, novel.updatedAt || 0),
+            }
+          : n
+      );
+    });
+  }, [novel?.id, novel?.title, novel?.updatedAt, chapters]);
 
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
@@ -202,12 +263,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
       if (lengthMenuOpen && lengthMenuRef.current && !lengthMenuRef.current.contains(target)) {
         setLengthMenuOpen(false);
       }
+      if (novelMenuOpen && novelMenuRef.current && !novelMenuRef.current.contains(target)) {
+        setNovelMenuOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
         setStyleMenuOpen(false);
         setLengthMenuOpen(false);
+        setNovelMenuOpen(false);
         setInspectorOpen(false);
         setMobileSidebarOpen(false);
       }
@@ -218,7 +283,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, styleMenuOpen, lengthMenuOpen]);
+  }, [modelMenuOpen, styleMenuOpen, lengthMenuOpen, novelMenuOpen]);
 
   const activeChapter = useMemo(
     () => chapters.find((c) => c.id === activeChapterId) || chapters[0] || null,
@@ -246,17 +311,48 @@ export const WriteView: React.FC<WriteViewProps> = ({
     [chapters, activeChapter]
   );
 
+  const flushPendingSaves = useCallback(async () => {
+    const tasks: Promise<unknown>[] = [];
+    if (novelSaveTimer.current) {
+      window.clearTimeout(novelSaveTimer.current);
+      novelSaveTimer.current = null;
+    }
+    if (pendingNovelRef.current) {
+      const n = pendingNovelRef.current;
+      pendingNovelRef.current = null;
+      tasks.push(api.updateNovel(n.id, n).catch(() => {}));
+    }
+    if (chapterSaveTimer.current) {
+      window.clearTimeout(chapterSaveTimer.current);
+      chapterSaveTimer.current = null;
+    }
+    if (pendingChapterRef.current) {
+      const ch = pendingChapterRef.current;
+      pendingChapterRef.current = null;
+      tasks.push(api.updateChapter(ch.id, ch).catch(() => {}));
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+  }, []);
+
   const scheduleNovelSave = useCallback((nextNovel: NovelWorkspace) => {
+    pendingNovelRef.current = nextNovel;
     if (novelSaveTimer.current) window.clearTimeout(novelSaveTimer.current);
     novelSaveTimer.current = window.setTimeout(() => {
-      api.updateNovel(nextNovel.id, nextNovel).catch(() => {});
+      const target = pendingNovelRef.current;
+      pendingNovelRef.current = null;
+      novelSaveTimer.current = null;
+      if (target) api.updateNovel(target.id, target).catch(() => {});
     }, 450);
   }, []);
 
   const scheduleChapterSave = useCallback((chapter: Chapter, immediate = false) => {
+    pendingChapterRef.current = chapter;
     if (chapterSaveTimer.current) window.clearTimeout(chapterSaveTimer.current);
     const run = () => {
-      api.updateChapter(chapter.id, chapter).catch(() => {});
+      const target = pendingChapterRef.current;
+      pendingChapterRef.current = null;
+      chapterSaveTimer.current = null;
+      if (target) api.updateChapter(target.id, target).catch(() => {});
     };
     if (immediate) run();
     else chapterSaveTimer.current = window.setTimeout(run, 450);
@@ -605,6 +701,101 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setMobileSidebarOpen(false);
   };
 
+  const handleCreateNovel = async () => {
+    if (novelActionBusy) return;
+    if (isStreaming) {
+      showToast('请先停止当前生成，再新增文稿');
+      return;
+    }
+    setNovelActionBusy(true);
+    try {
+      await flushPendingSaves();
+      const activeStyleLabel =
+        params.styleId === 'custom'
+          ? params.customStyle.trim() || '自定义文风'
+          : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+      const res = await api.createNovel({
+        modelId: currentModelDisplay.id,
+        modelLabel: currentModelDisplay.label,
+        styleId: params.styleId,
+        styleLabel: activeStyleLabel,
+        targetWords: params.targetWords,
+      });
+      applyWorkspacePayload(res);
+      setNovelMenuOpen(false);
+      setMemoryTab('theme');
+      showToast(`已新增文稿「${res.novel.title}」`);
+      window.setTimeout(() => {
+        bookTitleRef.current?.focus();
+        bookTitleRef.current?.select();
+      }, 40);
+    } catch (err: any) {
+      showToast(err?.message || '新增文稿失败');
+    } finally {
+      setNovelActionBusy(false);
+    }
+  };
+
+  const handleSwitchNovel = async (targetId: string) => {
+    if (targetId === novel?.id) {
+      setNovelMenuOpen(false);
+      return;
+    }
+    if (novelActionBusy) return;
+    if (isStreaming) {
+      showToast('请先停止当前生成，再切换文稿');
+      return;
+    }
+    setNovelActionBusy(true);
+    try {
+      await flushPendingSaves();
+      const res = await api.workspace(targetId);
+      applyWorkspacePayload(res);
+      setNovelMenuOpen(false);
+      setMobileSidebarOpen(false);
+      showToast(`已切换至「${res.novel.title}」`);
+    } catch (err: any) {
+      showToast(err?.message || '切换文稿失败');
+    } finally {
+      setNovelActionBusy(false);
+    }
+  };
+
+  const handleDeleteNovel = async (targetId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (novels.length <= 1) {
+      showToast('至少保留一部文稿');
+      return;
+    }
+    if (novelActionBusy) return;
+    if (isStreaming) {
+      showToast('请先停止当前生成，再删除文稿');
+      return;
+    }
+    const target = novels.find((n) => n.id === targetId);
+    const title = target?.title || '该文稿';
+    const detail = target && target.totalChars > 0 ? `（共 ${target.chapterCount} 章、${target.totalChars} 字）` : '';
+    if (!window.confirm(`确定删除文稿「${title}」${detail}吗？删除后将无法恢复。`)) {
+      return;
+    }
+    setNovelActionBusy(true);
+    try {
+      await flushPendingSaves();
+      const res = await api.deleteNovel(targetId);
+      if (targetId === novel?.id) {
+        applyWorkspacePayload(res);
+      } else {
+        setNovels(res.novels);
+      }
+      setNovelMenuOpen(false);
+      showToast(`已删除文稿「${title}」`);
+    } catch (err: any) {
+      showToast(err?.message || '删除文稿失败');
+    } finally {
+      setNovelActionBusy(false);
+    }
+  };
+
   const handleAddChapter = async () => {
     if (!novel) return;
     if (activeChapter) {
@@ -613,10 +804,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
     try {
       const nextNum = chapters.length > 0 ? Math.max(...chapters.map((c) => c.number)) + 1 : 1;
       const road = (novel.roadmap || []).find((r) => r.chapterNumber === nextNum);
+      const activeStyleLabel =
+        params.styleId === 'custom'
+          ? params.customStyle.trim() || '自定义文风'
+          : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
       const res = await api.createChapter(novel.id, {
         title: road?.title ? `第${nextNum}章　${road.title}` : `第${nextNum}章`,
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
+        styleId: params.styleId,
+        styleLabel: activeStyleLabel,
         targetWords: params.targetWords,
       });
       if (road?.goal) {
@@ -1460,37 +1657,126 @@ export const WriteView: React.FC<WriteViewProps> = ({
         />
       )}
 
-      {/* Left Clean Sidebar: Chapters + 4-Layer Novel Memory */}
-      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label="章节与四层记忆设定">
+      {/* Left Clean Sidebar: Novels + Chapters + 4-Layer Novel Memory */}
+      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label="文稿与四层记忆设定">
         <div className="sidebar-subtop">
-          <span className="side-title">我的文稿</span>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => {
-              if (mobileSidebarOpen) setMobileSidebarOpen(false);
-              else setSidebarCollapsed(true);
-            }}
-            aria-label="收起侧边栏"
-            title="收起侧边栏"
-          >
-            <SidebarSimple size={15} />
-          </button>
+          <span className="side-title">
+            我的文稿{novels.length > 1 ? ` · ${novels.length}` : ''}
+          </span>
+          <div className="sidebar-subtop-actions">
+            <button
+              type="button"
+              className="link-btn"
+              onClick={handleCreateNovel}
+              disabled={novelActionBusy || isStreaming}
+              title="新增一部空白文稿（独立章节与四层记忆，方便测试不同风格）"
+            >
+              <Plus size={12} style={{ verticalAlign: -1, marginRight: 2 }} />
+              新文稿
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                if (mobileSidebarOpen) setMobileSidebarOpen(false);
+                else setSidebarCollapsed(true);
+              }}
+              aria-label="收起侧边栏"
+              title="收起侧边栏"
+            >
+              <SidebarSimple size={15} />
+            </button>
+          </div>
         </div>
 
-        <div className="sidebar-scroll">
-          <div className="side-section">
+        <div className="sidebar-book-bar" ref={novelMenuRef}>
+          <div className="book-switcher">
             <label className="sr-only" htmlFor="book-title">
               作品名称
             </label>
             <input
+              ref={bookTitleRef}
               id="book-title"
               className="book-input"
               value={novel.title}
               onChange={(e) => updateNovelField({ title: e.target.value })}
               placeholder="输入作品名…"
             />
+            <button
+              type="button"
+              className={`book-switcher-btn ${novelMenuOpen ? 'is-open' : ''}`}
+              onClick={() => setNovelMenuOpen((v) => !v)}
+              aria-expanded={novelMenuOpen}
+              aria-haspopup="listbox"
+              aria-label="切换或管理文稿"
+              title="切换文稿 / 新增文稿"
+            >
+              <CaretDown size={13} />
+            </button>
+          </div>
 
+          {novelMenuOpen && (
+            <div className="popover popover--novels" role="listbox" aria-label="切换文稿">
+              <div className="popover-head">
+                <span>全部文稿（{novels.length}）</span>
+              </div>
+              <div className="popover-list">
+                {novels.map((item) => {
+                  const isAct = item.id === novel.id;
+                  return (
+                    <div
+                      key={item.id}
+                      role="option"
+                      aria-selected={isAct}
+                      tabIndex={0}
+                      className={`option-row novel-option-row ${isAct ? 'is-selected' : ''}`}
+                      onClick={() => handleSwitchNovel(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSwitchNovel(item.id);
+                        }
+                      }}
+                    >
+                      <div className="option-top">
+                        <span className="novel-option-title">{item.title || '未命名长篇'}</span>
+                        <div className="novel-option-right">
+                          {isAct && <Check size={13} />}
+                          {novels.length > 1 && (
+                            <button
+                              type="button"
+                              className="chapter-delete novel-option-delete"
+                              onClick={(e) => handleDeleteNovel(item.id, e)}
+                              aria-label={`删除文稿 ${item.title}`}
+                              title="删除文稿"
+                            >
+                              <Trash size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <span className="option-desc mono">
+                        {item.chapterCount} 章 · {item.totalChars.toLocaleString()} 字
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="popover-footer-action"
+                onClick={handleCreateNovel}
+                disabled={novelActionBusy || isStreaming}
+              >
+                <Plus size={13} />
+                <span>新增文稿</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="sidebar-scroll">
+          <div className="side-section">
             <div className="side-head">
               <h2 className="side-title">章节目录</h2>
               <button type="button" className="link-btn" onClick={handleAddChapter}>
@@ -2506,6 +2792,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                             className={`option-row ${params.styleId === s.id ? 'is-selected' : ''}`}
                             onClick={() => {
                               setParams((p) => ({ ...p, styleId: s.id }));
+                              updateActiveChapter({ styleId: s.id, styleLabel: s.label });
                               setStyleMenuOpen(false);
                             }}
                           >

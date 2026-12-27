@@ -23,6 +23,18 @@ from typing import Any, Callable, Dict, Optional, Tuple
 WORKER_USER_AGENT = "EddaWorker/2.1"
 
 
+class TransferAbortedError(RuntimeError):
+    """Raised when a dataset/artifact transfer is stopped by user request."""
+
+
+def _sleep_interruptible(seconds: float, stop_check: Optional[Callable[[], bool]]) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if stop_check and stop_check():
+            raise TransferAbortedError("Transfer stopped by user")
+        time.sleep(min(0.4, max(0.05, deadline - time.time())))
+
+
 def _dir_size_mb(path: Path) -> float:
     total = 0
     for root, _, files in os.walk(path):
@@ -58,14 +70,18 @@ def download_dataset(
     dest_path: Path,
     log_fn: Optional[Callable[[str], None]] = None,
     cache_root: Optional[Path] = None,
+    stop_check: Optional[Callable[[], bool]] = None,
 ) -> Path:
     """
     Downloads a dataset from Edda Control Plane using gzip compression + 128 KB ranged chunks
-    with disk-backed resumability, parallel chunk fetches, per-chunk retry, and SHA-256 verification.
+    with disk-backed resumability, parallel chunk fetches, per-chunk retry, stop support, and SHA-256 verification.
     Falls back cleanly to legacy raw streaming if the server does not return chunk headers.
     """
     log = log_fn or (lambda msg: print(msg, flush=True))
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if stop_check and stop_check():
+        raise TransferAbortedError("Dataset download stopped by user")
 
     chunk_size = 128 * 1024
     base_url = (
@@ -84,19 +100,25 @@ def download_dataset(
         )
         last_err: Optional[Exception] = None
         for attempt in range(6):
+            if stop_check and stop_check():
+                raise TransferAbortedError("Dataset download stopped by user")
             try:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     data = resp.read()
+                if stop_check and stop_check():
+                    raise TransferAbortedError("Dataset download stopped by user")
                 expected_hdr = resp_headers.get("x-chunk-length")
                 if expected_hdr is not None and len(data) != int(expected_hdr):
                     raise IOError(f"Short chunk read ({len(data)} != {expected_hdr})")
                 return data, resp_headers
+            except TransferAbortedError:
+                raise
             except Exception as exc:
                 last_err = exc
                 if attempt < 5:
-                    time.sleep(min(8.0, 1.0 * (attempt + 1)))
+                    _sleep_interruptible(min(8.0, 1.0 * (attempt + 1)), stop_check)
         raise RuntimeError(f"Dataset chunk download failed at offset={offset}: {last_err}") from last_err
 
     started = time.time()
@@ -164,6 +186,8 @@ def download_dataset(
         workers = min(3, len(missing_indices))
 
         def download_one(idx: int) -> int:
+            if stop_check and stop_check():
+                raise TransferAbortedError("Dataset download stopped by user")
             off = idx * chunk_size
             want = min(chunk_size, total_bytes - off)
             chunk_bytes, _ = fetch_chunk(off, want)
@@ -176,8 +200,13 @@ def download_dataset(
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(download_one, idx) for idx in missing_indices]
-            for fut in as_completed(futs):
-                fut.result()
+            try:
+                for fut in as_completed(futs):
+                    fut.result()
+            except TransferAbortedError:
+                for f in futs:
+                    f.cancel()
+                raise
 
     # Assemble all chunks & verify SHA-256
     assembled = bytearray()

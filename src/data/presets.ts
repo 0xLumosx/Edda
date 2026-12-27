@@ -23,7 +23,7 @@ export const TRAIN_METHOD_OPTIONS: Array<{
     id: 'sft_lora',
     label: 'SFT LoRA（默认）',
     shortLabel: 'SFT LoRA',
-    desc: '指令与文风微调，配合记忆对齐语料同步学文风与人设遵循。',
+    desc: '指令与文风微调，配合 SFT 语料同步学文风与人设遵循。',
   },
   {
     id: 'cpt_lora',

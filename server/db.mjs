@@ -334,26 +334,107 @@ export function getPublicStorageSettings() {
   };
 }
 
-export function ensureDefaultNovelForUser(userId) {
-  let novel = db
-    .prepare('SELECT * FROM novels WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
-    .get(userId);
-  if (!novel) {
-    const novelId = `nov_${crypto.randomBytes(6).toString('hex')}`;
-    const now = Date.now();
-    db.prepare(
-      'INSERT INTO novels (id, user_id, title, theme, world_setting, characters, character_cards_json, recap, inject_into_prompt, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)'
-    ).run(novelId, userId, '未命名长篇', '', '', '', '[]', '', now);
+export function createNovelForUser(
+  userId,
+  {
+    title = '',
+    theme = '',
+    worldSetting = '',
+    modelId = DEFAULT_BASE_MODEL,
+    modelLabel = 'Edda Base',
+    styleId = 'minimal-cold',
+    styleLabel = '白描冷峻',
+    targetWords = 2000,
+  } = {}
+) {
+  const existingCount = Number(
+    db.prepare('SELECT COUNT(*) AS cnt FROM novels WHERE user_id = ?').get(userId)?.cnt || 0
+  );
+  const cleanTitle = String(title || '').trim() || (existingCount === 0 ? '未命名长篇' : `新文稿 ${existingCount + 1}`);
+  const novelId = `nov_${crypto.randomBytes(6).toString('hex')}`;
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO novels
+     (id, user_id, title, theme, world_setting, characters, character_cards_json, recap, inject_into_prompt, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+  ).run(novelId, userId, cleanTitle, String(theme || ''), String(worldSetting || ''), '', '[]', '', now);
 
-    const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
-    db.prepare(
-      'INSERT INTO chapters (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 2000, 1, ?)'
-    ).run(chapId, novelId, userId, '第1章', DEFAULT_BASE_MODEL, 'Edda Base', 'minimal-cold', '白描冷峻', now);
+  const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
+  db.prepare(
+    `INSERT INTO chapters
+     (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 1, ?)`
+  ).run(
+    chapId,
+    novelId,
+    userId,
+    '第1章',
+    String(modelId || DEFAULT_BASE_MODEL),
+    String(modelLabel || 'Edda Base'),
+    String(styleId || 'minimal-cold'),
+    String(styleLabel || '白描冷峻'),
+    Number(targetWords || 2000),
+    now
+  );
 
-    novel = db.prepare('SELECT * FROM novels WHERE id = ?').get(novelId);
-  }
+  const novel = db.prepare('SELECT * FROM novels WHERE id = ?').get(novelId);
   const chapters = db
     .prepare('SELECT * FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+    .all(novelId, userId);
+  return { novel, chapters };
+}
+
+export function listNovelsForUser(userId) {
+  const rows = db
+    .prepare(
+      `SELECT n.id, n.title, n.updated_at,
+              COUNT(c.id) AS chapter_count,
+              COALESCE(SUM(LENGTH(REPLACE(REPLACE(REPLACE(COALESCE(c.content, ''), ' ', ''), char(10), ''), char(13), ''))), 0) AS total_chars
+       FROM novels n
+       LEFT JOIN chapters c ON c.novel_id = n.id AND c.user_id = n.user_id
+       WHERE n.user_id = ?
+       GROUP BY n.id
+       ORDER BY n.updated_at DESC`
+    )
+    .all(userId);
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title || '未命名长篇',
+    chapterCount: Number(r.chapter_count || 0),
+    totalChars: Number(r.total_chars || 0),
+    updatedAt: Number(r.updated_at || 0),
+  }));
+}
+
+export function ensureDefaultNovelForUser(userId, preferredNovelId = null) {
+  let novel = null;
+  if (preferredNovelId) {
+    novel = db
+      .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+      .get(preferredNovelId, userId);
+  }
+  if (!novel) {
+    novel = db
+      .prepare('SELECT * FROM novels WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(userId);
+  }
+  if (!novel) {
+    return createNovelForUser(userId);
+  }
+  let chapters = db
+    .prepare('SELECT * FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
     .all(novel.id, userId);
+  if (chapters.length === 0) {
+    const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO chapters
+       (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 2000, 1, ?)`
+    ).run(chapId, novel.id, userId, '第1章', DEFAULT_BASE_MODEL, 'Edda Base', 'minimal-cold', '白描冷峻', now);
+    chapters = db
+      .prepare('SELECT * FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+      .all(novel.id, userId);
+  }
   return { novel, chapters };
 }

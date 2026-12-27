@@ -85,6 +85,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [clearingQueue, setClearingQueue] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -166,8 +167,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     if (!detail) return;
     setStopping(true);
     try {
-      await api.stopRun(detail.run.id);
-      showToast('已发送停止信号，节点将在当前步结束后保存权重');
+      const res = await api.stopRun(detail.run.id);
+      showToast(
+        res.status === 'stopped'
+          ? '已立即停止该训练任务'
+          : '已发送停止信号（传输阶段将立即中止；训练阶段将在当前步保存后停止）'
+      );
       onRefreshRuns();
     } catch (err: any) {
       showToast(err?.message || '停止失败');
@@ -176,15 +181,43 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
-  const handleDeleteRun = async (run: TrainingRun, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!window.confirm(`确定删除训练记录「${run.name}」吗？`)) return;
+  const handleDeleteRun = async (run: TrainingRun, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const isRunning = run.status === 'running';
+    const msg = isRunning
+      ? `「${run.name}」仍在运行中，确定强制停止并从训练队列中删除吗？`
+      : run.status === 'queued'
+        ? `确定将排队中的「${run.name}」移出训练队列吗？`
+        : `确定删除训练记录「${run.name}」吗？（不会删除已保存的模型权重）`;
+    if (!window.confirm(msg)) return;
     try {
-      await api.deleteRun(run.id);
+      await api.deleteRun(run.id, isRunning);
+      if (detail?.run.id === run.id) setDetail(null);
       onRefreshRuns();
-      showToast('已删除训练记录');
+      showToast(run.status === 'queued' ? '已移出训练队列' : '已删除训练记录');
     } catch (err: any) {
       showToast(err?.message || '删除失败');
+    }
+  };
+
+  const handleClearQueue = async (scope: 'queued' | 'failed_stopped') => {
+    const label = scope === 'queued' ? '所有排队中任务' : '所有失败与已停止记录';
+    if (!window.confirm(`确定清空${currentUser.role === 'admin' ? '团队' : '你的'}${label}吗？（不会影响运行中任务及已保存模型权重）`)) {
+      return;
+    }
+    setClearingQueue(true);
+    try {
+      const res = await api.clearRunQueue({ scope });
+      onRefreshRuns();
+      showToast(
+        res.deletedIds.length > 0
+          ? `已清理 ${res.deletedIds.length} 条训练队列记录`
+          : '没有可清理的队列记录'
+      );
+    } catch (err: any) {
+      showToast(err?.message || '清理队列失败');
+    } finally {
+      setClearingQueue(false);
     }
   };
 
@@ -240,6 +273,19 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         : 0;
 
   const canStopRun = Boolean(runObj && (runObj.isOwner || currentUser.role === 'admin'));
+  const deletableQueuedCount = useMemo(
+    () => runs.filter((r) => r.status === 'queued' && (r.isOwner || currentUser.role === 'admin')).length,
+    [runs, currentUser.role]
+  );
+  const deletableFailedStoppedCount = useMemo(
+    () =>
+      runs.filter(
+        (r) =>
+          (r.status === 'failed' || r.status === 'stopped') &&
+          (r.isOwner || currentUser.role === 'admin')
+      ).length,
+    [runs, currentUser.role]
+  );
 
   return (
     <div className="page-scroll">
@@ -367,7 +413,31 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           <section className="panel" aria-label="团队训练记录">
             <div className="panel-head">
               <h2 className="panel-title">团队训练队列</h2>
-              <span className="panel-meta tabular">{runs.length} 条</span>
+              <div className="toolbar-group">
+                {deletableQueuedCount > 0 && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    disabled={clearingQueue}
+                    onClick={() => handleClearQueue('queued')}
+                    title="移除所有排队中任务"
+                  >
+                    清空排队({deletableQueuedCount})
+                  </button>
+                )}
+                {deletableFailedStoppedCount > 0 && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    disabled={clearingQueue}
+                    onClick={() => handleClearQueue('failed_stopped')}
+                    title="批量清理失败和已停止的历史记录"
+                  >
+                    清理异常({deletableFailedStoppedCount})
+                  </button>
+                )}
+                <span className="panel-meta tabular">{runs.length} 条</span>
+              </div>
             </div>
 
             {runs.length === 0 ? (
@@ -379,6 +449,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 {runs.map((r) => {
                   const st = STATUS_META[r.status] || { label: r.status, dot: '' };
                   const isAct = r.id === activeRunId;
+                  const canDel = r.isOwner || currentUser.role === 'admin';
                   return (
                     <div
                       key={r.id}
@@ -398,13 +469,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           <span className={`status-dot ${st.dot}`} />
                           <span>{r.name}</span>
                         </span>
-                        {r.isOwner && r.status !== 'running' && (
+                        {canDel && (
                           <button
                             type="button"
-                            className="chapter-delete"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
                             onClick={(e) => handleDeleteRun(r, e)}
                             aria-label={`删除 ${r.name}`}
-                            title="仅发起人可删除"
+                            title={
+                              r.status === 'running'
+                                ? '强制停止并删除任务'
+                                : r.status === 'queued'
+                                  ? '移出训练队列'
+                                  : '删除训练记录'
+                            }
                           >
                             <Trash size={13} />
                           </button>
@@ -480,7 +558,37 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           disabled={stopping}
                         >
                           <Stop size={13} weight="fill" />
-                          <span>{stopping ? '停止中…' : '停止并保存'}</span>
+                          <span>
+                            {stopping
+                              ? '停止中…'
+                              : runObj.status === 'queued'
+                                ? '停止排队'
+                                : '停止任务'}
+                          </span>
+                        </button>
+                      )}
+
+                      {canStopRun && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => handleDeleteRun(runObj)}
+                          title={
+                            runObj.status === 'running'
+                              ? '强制停止并删除该任务'
+                              : runObj.status === 'queued'
+                                ? '从训练队列中移除'
+                                : '删除该训练记录（不影响已保存的模型权重）'
+                          }
+                        >
+                          <Trash size={14} />
+                          <span>
+                            {runObj.status === 'queued'
+                              ? '移出队列'
+                              : runObj.status === 'running'
+                                ? '强制删除'
+                                : '删除记录'}
+                          </span>
                         </button>
                       )}
 
