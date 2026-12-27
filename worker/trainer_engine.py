@@ -25,7 +25,7 @@ os.environ.setdefault("USE_HUB_KERNELS", "0")
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
-from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
 from torch.utils.data import Dataset
 from transformers import (
     AutoTokenizer,
@@ -788,6 +788,9 @@ def _execute_strategy_core(
     output_dir: Path,
     emit: Callable[[Dict[str, Any]], None],
     stop_event: threading.Event,
+    resume_adapter_dir: Optional[Path] = None,
+    resume_artifact_type: Optional[str] = None,
+    resume_adapter_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     def log(line: str):
         print(f"[Edda Train {run_id}] {line}", flush=True)
@@ -820,15 +823,21 @@ def _execute_strategy_core(
     sample_prompt = str(config.get("samplePrompt", "") or "")
     sample_steps = int(config.get("sampleSteps", 0) or 0)
 
+    resume_from_full = bool(resume_adapter_dir and resume_artifact_type == "full")
+    resume_from_lora = bool(resume_adapter_dir and not resume_from_full and not is_full_ft)
+    if is_full_ft and resume_adapter_dir and not resume_from_full:
+        raise ValueError("全参数微调仅支持在全参权重上继续训练，不支持直接加载 LoRA 适配器。")
+
     log(
         f"[Config] method={train_method} | base={base_model} | format={dataset_format} | "
         f"precision={precision} (bf16={use_bf16}, fp16={use_fp16}) | len={cutoff_len}"
+        + (f" | resume={resume_adapter_name or resume_adapter_dir.name} ({resume_artifact_type or 'lora'})" if resume_adapter_dir else "")
     )
 
     records = _load_records(dataset_path)
     log(f"[Dataset] Loaded {len(records)} raw records from {dataset_path.name}.")
 
-    resolved_base_model = resolve_model_source(base_model)
+    resolved_base_model = str(resume_adapter_dir) if resume_from_full else resolve_model_source(base_model)
     tokenizer = AutoTokenizer.from_pretrained(resolved_base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -914,24 +923,42 @@ def _execute_strategy_core(
                 if hasattr(model, "enable_input_require_grads"):
                     model.enable_input_require_grads()
 
-            lora_r = int(config.get("loraR", 16))
-            lora_alpha = int(config.get("loraAlpha", 32))
-            lora_dropout = float(config.get("loraDropout", 0.05))
-            target_modules = resolve_safe_target_modules(model, config.get("targetModules", "all-linear"))
-            lora_cfg = LoraConfig(
-                r=lora_r,
-                lora_alpha=lora_alpha,
-                lora_dropout=lora_dropout,
-                target_modules=target_modules,
-                use_rslora=bool(config.get("useRslora", False)),
-                use_dora=bool(config.get("useDora", False)),
-                bias="none",
-                task_type=TaskType.CAUSAL_LM,
-            )
-            model = get_peft_model(model, lora_cfg)
-            trainable_params, all_params = model.get_nb_trainable_parameters()
-            pct = 100.0 * trainable_params / max(1, all_params)
-            log(f"[LoRA] targets={target_modules} | Trainable: {trainable_params:,} / {all_params:,} ({pct:.3f}%)")
+            if resume_from_lora and resume_adapter_dir is not None:
+                log(f"[Resume] Loading existing LoRA weights from {resume_adapter_dir} (is_trainable=True)...")
+                model = PeftModel.from_pretrained(model, str(resume_adapter_dir), is_trainable=True)
+                # Keep trainable LoRA master weights in float32 (saved adapters are compact bf16/fp16)
+                # so small learning rates (e.g. 2e-5~6e-5) do not underflow during AdamW updates.
+                promoted = 0
+                for p in model.parameters():
+                    if p.requires_grad and p.dtype != torch.float32:
+                        p.data = p.data.to(torch.float32)
+                        promoted += 1
+                trainable_params, all_params = model.get_nb_trainable_parameters()
+                pct = 100.0 * trainable_params / max(1, all_params)
+                log(
+                    f"[Resume] Loaded parent LoRA '{resume_adapter_name or resume_adapter_dir.name}' "
+                    f"(promoted {promoted} bf16/fp16 tensors -> fp32 master weights) | "
+                    f"Trainable: {trainable_params:,} / {all_params:,} ({pct:.3f}%)"
+                )
+            else:
+                lora_r = int(config.get("loraR", 16))
+                lora_alpha = int(config.get("loraAlpha", 32))
+                lora_dropout = float(config.get("loraDropout", 0.05))
+                target_modules = resolve_safe_target_modules(model, config.get("targetModules", "all-linear"))
+                lora_cfg = LoraConfig(
+                    r=lora_r,
+                    lora_alpha=lora_alpha,
+                    lora_dropout=lora_dropout,
+                    target_modules=target_modules,
+                    use_rslora=bool(config.get("useRslora", False)),
+                    use_dora=bool(config.get("useDora", False)),
+                    bias="none",
+                    task_type=TaskType.CAUSAL_LM,
+                )
+                model = get_peft_model(model, lora_cfg)
+                trainable_params, all_params = model.get_nb_trainable_parameters()
+                pct = 100.0 * trainable_params / max(1, all_params)
+                log(f"[LoRA] targets={target_modules} | Trainable: {trainable_params:,} / {all_params:,} ({pct:.3f}%)")
         else:
             if grad_ckpt:
                 model.gradient_checkpointing_enable()
@@ -1082,6 +1109,9 @@ def run_training(
     emit: Callable[[Dict[str, Any]], None],
     stop_event: threading.Event,
     train_method: Optional[str] = None,
+    resume_adapter_dir: Optional[Path] = None,
+    resume_artifact_type: Optional[str] = None,
+    resume_adapter_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     method = str(train_method or (config or {}).get("trainMethod") or "sft_lora").strip()
     if method not in TRAINING_STRATEGIES:
@@ -1095,6 +1125,9 @@ def run_training(
         output_dir=output_dir,
         emit=emit,
         stop_event=stop_event,
+        resume_adapter_dir=resume_adapter_dir,
+        resume_artifact_type=resume_artifact_type,
+        resume_adapter_name=resume_adapter_name,
     )
 
 

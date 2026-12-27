@@ -308,6 +308,127 @@ function stripOverlapPrefix(prevText, curText) {
   return curText;
 }
 
+const FOOTNOTE_SECTION_HEADER_RE =
+  /^(?:[【\[［〔（(]\s*)?(?:注\s*释|脚\s*注|尾\s*注|原\s*注|译\s*注|译\s*者\s*注|编\s*者\s*注|校\s*注)(?:\s*[】\]］〕）)])?\s*[:：]?\s*$/;
+
+const FOOTNOTE_DEF_LINE_RE =
+  /^(?:(?:\[|［|〔|【)\s*(?:\^|(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*))?[1-9]\d{0,2}\s*(?:\]|］|〕|】)|[（(]\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*[1-9]\d{0,2}\s*[）)]|(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?[:：]|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?[:：])/;
+
+const FOOTNOTE_NUMBERED_ITEM_RE = /^[1-9]\d{0,2}\s*[.．、)）]\s*/;
+
+const CHAPTER_HEADING_PREFIX_RE =
+  /^第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部集篇]/;
+
+// Matches inline footnote markers like [1], [2], [1,2], [1-3], [^1], ［1］, 〔1〕, 【1】.
+// Caps numbers at 1-3 digits (1-999) so years like [2016] and zero-indexed code like [0] stay intact.
+const SINGLE_NUMERIC_FOOTNOTE =
+  '(?:\\[\\s*\\^?[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*\\](?!\\()|［\\s*[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*］|〔\\s*[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*〕|【\\s*[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*】)';
+
+const INLINE_NUMERIC_FOOTNOTE_RE = new RegExp(
+  `[ \\t]*${SINGLE_NUMERIC_FOOTNOTE}(?:[ \\t]*${SINGLE_NUMERIC_FOOTNOTE})*[ \\t]*`,
+  'g'
+);
+
+// Matches inline labeled footnote markers like [注1], 【注2】, （注1）, (译注), [原注]
+const INLINE_LABELED_FOOTNOTE_RE =
+  /[ \t]*(?:\[\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?(?:\s*[1-9]\d{0,2})?\s*\]|［\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?(?:\s*[1-9]\d{0,2})?\s*］|〔\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?(?:\s*[1-9]\d{0,2})?\s*〕|【\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?(?:\s*[1-9]\d{0,2})?\s*】|[（(]\s*(?:原|译者?|编者?|校者?|作者?)?注(?:释)?(?:\s*[1-9]\d{0,2})?\s*[）)])[ \t]*/g;
+
+// Matches inline explanatory notes like （注：...）, [译者注：...], 【原注：...】
+const INLINE_EXPLANATORY_NOTE_RE =
+  /[ \t]*(?:\[\s*(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?)[:：][^\[\]\n]{1,500}\]|［\s*(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?)[:：][^［］\n]{1,500}］|〔\s*(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?)[:：][^〔〕\n]{1,500}〕|【\s*(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?)[:：][^【】\n]{1,500}】|[（(]\s*(?:(?:原|译者?|编者?|校者?|作者?)?注(?:释)?\s*(?:[1-9]\d{0,2}\s*)?|(?:脚|尾)注\s*(?:[1-9]\d{0,2}\s*)?)[:：](?:[^（()）\n]|（[^（）\n]{0,80}）|\([^()\n]{0,80}\)){1,500}[）)])[ \t]*/g;
+
+// Matches inline circled footnote digits ①-⑳ directly attached to prose/punctuation
+const INLINE_CIRCLED_FOOTNOTE_RE =
+  /(?<=[\u4e00-\u9fa5。！？；：，”’」』）》〉\)a-zA-Z0-9])[ \t]*[\u2460-\u2473]+[ \t]*/g;
+
+function replaceMarkerCleanly(text, regex) {
+  return text.replace(regex, (match, offset, full) => {
+    const prev = offset > 0 ? full[offset - 1] : '';
+    const next = offset + match.length < full.length ? full[offset + match.length] : '';
+    const hasLeadSpace = /^[ \t]/.test(match);
+    const hasTrailSpace = /[ \t]$/.test(match);
+    const prevWord = /[A-Za-z0-9]/.test(prev);
+    const nextWord = /[A-Za-z0-9]/.test(next);
+    const prevCjk = /[\u4e00-\u9fa5]/.test(prev);
+    const nextCjk = /[\u4e00-\u9fa5]/.test(next);
+
+    if (prevWord && nextWord && (hasLeadSpace || hasTrailSpace)) return ' ';
+    if (((prevWord && nextCjk) || (prevCjk && nextWord)) && hasLeadSpace && hasTrailSpace) return ' ';
+    return '';
+  });
+}
+
+function stripInlineFootnoteMarkers(text, { stripCircled = true } = {}) {
+  let out = String(text || '');
+  out = replaceMarkerCleanly(out, INLINE_EXPLANATORY_NOTE_RE);
+  out = replaceMarkerCleanly(out, INLINE_LABELED_FOOTNOTE_RE);
+  out = replaceMarkerCleanly(out, INLINE_NUMERIC_FOOTNOTE_RE);
+  if (stripCircled) {
+    out = replaceMarkerCleanly(out, INLINE_CIRCLED_FOOTNOTE_RE);
+  }
+  return out;
+}
+
+/**
+ * Strips footnote/endnote markers ([1], [2], [^1], ［1］, 〔1〕, 【1】, [注1], ①, （注：...）)
+ * and standalone footnote definition lines / endnote blocks from novel prose during SFT synthesis.
+ */
+export function stripFootnoteAnnotations(text) {
+  const rawLines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const hasInlineCircled = rawLines.some((l) => {
+    const t = l.trim();
+    if (!t || /^[\u2460-\u2473]/.test(t)) return false;
+    INLINE_CIRCLED_FOOTNOTE_RE.lastIndex = 0;
+    return INLINE_CIRCLED_FOOTNOTE_RE.test(t);
+  });
+
+  const kept = [];
+  let inFootnoteSection = false;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (kept.length > 0 && kept[kept.length - 1] !== '') kept.push('');
+      continue;
+    }
+
+    if (FOOTNOTE_SECTION_HEADER_RE.test(trimmed)) {
+      inFootnoteSection = true;
+      continue;
+    }
+
+    const defMatch = trimmed.match(FOOTNOTE_DEF_LINE_RE);
+    if (defMatch) {
+      const rest = trimmed.slice(defMatch[0].length).trim();
+      if (!CHAPTER_HEADING_PREFIX_RE.test(rest)) {
+        continue;
+      }
+      const cleanedHeading = stripInlineFootnoteMarkers(rest).trim();
+      if (cleanedHeading) {
+        inFootnoteSection = false;
+        kept.push(cleanedHeading);
+      }
+      continue;
+    }
+
+    if (/^[\u2460-\u2473]/.test(trimmed) && (inFootnoteSection || hasInlineCircled)) {
+      continue;
+    }
+
+    if (inFootnoteSection && FOOTNOTE_NUMBERED_ITEM_RE.test(trimmed)) {
+      continue;
+    }
+
+    inFootnoteSection = false;
+    const cleanedLine = stripInlineFootnoteMarkers(trimmed).trim();
+    if (cleanedLine) {
+      kept.push(cleanedLine);
+    }
+  }
+
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function extractCleanTailForPrompt(text, maxChars = 500) {
   const s = String(text || '').trim();
   if (!s || s.length <= maxChars) return s;
@@ -372,15 +493,16 @@ export async function synthesizeMemoryAlignedSft({
     }
   }
 
-  // Strip sliding-window overlap prefixes inherited from CPT chunking so assistant targets
-  // NEVER copy verbatim from the previous chunk's tail in 【上一段末尾衔接】.
+  // Strip sliding-window overlap prefixes inherited from CPT chunking and clean
+  // footnote/endnote annotations ([1], [2], 注释行等) so neither prompts nor assistant targets carry them.
   const chunks = [];
   let prevRawChunk = '';
   for (const raw of rawChunks) {
     const deduped = prevRawChunk ? stripOverlapPrefix(prevRawChunk, raw) : raw;
     prevRawChunk = raw;
-    if (deduped.length >= 60) {
-      chunks.push(deduped);
+    const cleaned = stripFootnoteAnnotations(deduped);
+    if (cleaned.length >= 60) {
+      chunks.push(cleaned);
     }
   }
 
@@ -484,7 +606,8 @@ export async function synthesizeMemoryAlignedSft({
           '- "foreshadowingNote": 本段呼应/回收或新埋设的关键伏笔一句话（15-40字，无则留空）\n' +
           '- "sceneSummary": 用 60-100 字客观概括本片段发生的关键事实、物品与状态变化（供下一场当前情账本）\n' +
           '- "sceneOutline": 反向提炼出写这段正文所需的剧情细纲与冲突推进指令（80-160字，不要照抄原句）\n' +
-          '- "styleNote": 文风特征一句话（15-30字）',
+          '- "styleNote": 文风特征一句话（15-30字）\n' +
+          '注意：所有输出字段中均不要保留或生成 [1]、[2]、注： 等脚注或引用标记。',
       },
       {
         role: 'user',
@@ -537,14 +660,17 @@ export async function synthesizeMemoryAlignedSft({
       parsed = null;
     }
 
-    const theme = String(parsed?.theme || bookTheme || '保持叙事连贯与人物动机真实').trim();
-    const chapterGoal = String(parsed?.chapterGoal || '').trim();
-    const forbidden = String(parsed?.forbidden || '').trim();
-    const characters = String(parsed?.characters || '').trim();
-    const foreshadowingNote = String(parsed?.foreshadowingNote || '').trim();
-    const sceneOutline = String(parsed?.sceneOutline || '').trim() || '请延续前文氛围与人物性格推进本场剧情。';
-    const sceneSummary = String(parsed?.sceneSummary || '').trim();
-    const styleNote = String(parsed?.styleNote || styleHint || '').trim();
+    const cleanField = (val, fallback = '') =>
+      stripInlineFootnoteMarkers(String(val || fallback)).trim();
+
+    const theme = cleanField(parsed?.theme || bookTheme || '保持叙事连贯与人物动机真实');
+    const chapterGoal = cleanField(parsed?.chapterGoal);
+    const forbidden = cleanField(parsed?.forbidden);
+    const characters = cleanField(parsed?.characters);
+    const foreshadowingNote = cleanField(parsed?.foreshadowingNote);
+    const sceneOutline = cleanField(parsed?.sceneOutline) || '请延续前文氛围与人物性格推进本场剧情。';
+    const sceneSummary = cleanField(parsed?.sceneSummary);
+    const styleNote = cleanField(parsed?.styleNote || styleHint);
 
     const roadmapLines = [];
     if (chapterGoal) roadmapLines.push(`本章推进目标：${chapterGoal}`);

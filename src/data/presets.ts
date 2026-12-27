@@ -8,9 +8,6 @@ export const RECOMMENDED_BASE_MODELS: Array<{ id: string; note: string }> = [
   { id: 'Qwen/Qwen3-8B', note: '轻量兼容 · 16GB 显存可跑' },
   { id: 'Qwen/Qwen3-8B-Base', note: '纯预训练裸底座 · 适合重度 CPT' },
   { id: 'Qwen/Qwen3.5-27B', note: '原生 256K 长文 · 推荐 80GB BF16' },
-  { id: 'zai-org/GLM-4-9B-0414', note: '智谱 9B · 中文对白自然无思考链' },
-  { id: 'zai-org/GLM-4-32B-0414', note: '智谱 32B · 中文语感强' },
-  { id: 'google/gemma-3-12b-it', note: 'Gemma 3 12B · 散文感松弛' },
 ];
 
 export const TRAIN_METHOD_OPTIONS: Array<{

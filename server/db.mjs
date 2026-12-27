@@ -207,12 +207,15 @@ ensureColumn('novels', 'roadmap_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novels', 'foreshadowing_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novels', 'auto_archive', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('novels', 'auto_critic', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('novels', 'work_mode', "TEXT NOT NULL DEFAULT 'long'");
 ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'foreshadowing', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'archived_content_len', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('training_runs', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 ensureColumn('training_runs', 'dataset_file_path', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('training_runs', 'dataset_format', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('training_runs', 'resume_adapter_id', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('training_runs', 'resume_adapter_name', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('lora_adapters', 'artifact_type', "TEXT NOT NULL DEFAULT 'lora'");
 ensureColumn('lora_adapters', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 
@@ -338,6 +341,7 @@ export function createNovelForUser(
   userId,
   {
     title = '',
+    workMode = 'long',
     theme = '',
     worldSetting = '',
     modelId = DEFAULT_BASE_MODEL,
@@ -347,17 +351,36 @@ export function createNovelForUser(
     targetWords = 2000,
   } = {}
 ) {
+  const mode = workMode === 'short' ? 'short' : 'long';
   const existingCount = Number(
     db.prepare('SELECT COUNT(*) AS cnt FROM novels WHERE user_id = ?').get(userId)?.cnt || 0
   );
-  const cleanTitle = String(title || '').trim() || (existingCount === 0 ? '未命名长篇' : `新文稿 ${existingCount + 1}`);
+  const cleanTitle =
+    String(title || '').trim() ||
+    (mode === 'short'
+      ? `短篇新稿 ${existingCount + 1}`
+      : existingCount === 0
+        ? '未命名长篇'
+        : `新文稿 ${existingCount + 1}`);
   const novelId = `nov_${crypto.randomBytes(6).toString('hex')}`;
   const now = Date.now();
   db.prepare(
     `INSERT INTO novels
-     (id, user_id, title, theme, world_setting, characters, character_cards_json, recap, inject_into_prompt, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run(novelId, userId, cleanTitle, String(theme || ''), String(worldSetting || ''), '', '[]', '', now);
+     (id, user_id, title, work_mode, theme, world_setting, characters, character_cards_json, recap, auto_archive, inject_into_prompt, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+  ).run(
+    novelId,
+    userId,
+    cleanTitle,
+    mode,
+    String(theme || ''),
+    String(worldSetting || ''),
+    '',
+    '[]',
+    '',
+    mode === 'short' ? 0 : 1,
+    now
+  );
 
   const chapId = `chap_${crypto.randomBytes(6).toString('hex')}`;
   db.prepare(
@@ -368,7 +391,7 @@ export function createNovelForUser(
     chapId,
     novelId,
     userId,
-    '第1章',
+    mode === 'short' ? cleanTitle : '第1章',
     String(modelId || DEFAULT_BASE_MODEL),
     String(modelLabel || 'Edda Base'),
     String(styleId || 'minimal-cold'),
@@ -387,7 +410,7 @@ export function createNovelForUser(
 export function listNovelsForUser(userId) {
   const rows = db
     .prepare(
-      `SELECT n.id, n.title, n.updated_at,
+      `SELECT n.id, n.title, n.work_mode, n.updated_at,
               COUNT(c.id) AS chapter_count,
               COALESCE(SUM(LENGTH(REPLACE(REPLACE(REPLACE(COALESCE(c.content, ''), ' ', ''), char(10), ''), char(13), ''))), 0) AS total_chars
        FROM novels n
@@ -400,6 +423,7 @@ export function listNovelsForUser(userId) {
   return rows.map((r) => ({
     id: r.id,
     title: r.title || '未命名长篇',
+    workMode: r.work_mode === 'short' ? 'short' : 'long',
     chapterCount: Number(r.chapter_count || 0),
     totalChars: Number(r.total_chars || 0),
     updatedAt: Number(r.updated_at || 0),

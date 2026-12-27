@@ -1416,6 +1416,25 @@ textarea:focus-visible {
   gap: 4px;
 }
 
+.work-mode-switch {
+  margin-top: 6px;
+}
+
+.popover-footer-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.popover-footer-split .popover-footer-action {
+  border-top: none;
+}
+
+.popover-footer-split .popover-footer-action + .popover-footer-action {
+  border-left: 1px solid var(--border-subtle);
+}
+
 .sidebar-scroll {
   flex: 1;
   overflow-y: auto;

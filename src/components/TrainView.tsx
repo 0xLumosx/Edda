@@ -17,11 +17,14 @@ import {
   TRAIN_METHOD_OPTIONS,
 } from '../data/presets';
 import { api } from '../lib/api';
-import type { DatasetItem, GpuWorker, TrainMethod, TrainingConfig } from '../types';
+import type { DatasetItem, GpuWorker, LoraAdapter, TrainMethod, TrainingConfig } from '../types';
 
 interface TrainViewProps {
   datasetsVersion: number;
   preselectedDatasetId: string | null;
+  preselectedResumeAdapterId: string | null;
+  onClearPreselectedResume: () => void;
+  adapters: LoraAdapter[];
   workers: GpuWorker[];
   showToast: (msg: string) => void;
   onRunCreated: (runId: string) => void;
@@ -31,6 +34,9 @@ interface TrainViewProps {
 export const TrainView: React.FC<TrainViewProps> = ({
   datasetsVersion,
   preselectedDatasetId,
+  preselectedResumeAdapterId,
+  onClearPreselectedResume,
+  adapters,
   workers,
   showToast,
   onRunCreated,
@@ -41,6 +47,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>(preselectedDatasetId || '');
   const [selectedTag, setSelectedTag] = useState<string>('');
   const [excludedTagDatasetIds, setExcludedTagDatasetIds] = useState<string[]>([]);
+  const [startFrom, setStartFrom] = useState<'base' | 'resume'>('base');
+  const [resumeAdapterId, setResumeAdapterId] = useState<string>('');
   const [runName, setRunName] = useState('');
   const [baseModel, setBaseModel] = useState(DEFAULT_BASE_MODEL);
   const [activePreset, setActivePreset] = useState<string>('5090-14b-qlora');
@@ -48,12 +56,14 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [dsMenuOpen, setDsMenuOpen] = useState(false);
+  const [resumeMenuOpen, setResumeMenuOpen] = useState(false);
   const [schedMenuOpen, setSchedMenuOpen] = useState(false);
   const [optimMenuOpen, setOptimMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const dsMenuRef = useRef<HTMLDivElement | null>(null);
+  const resumeMenuRef = useRef<HTMLDivElement | null>(null);
   const schedMenuRef = useRef<HTMLDivElement | null>(null);
   const optimMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -79,6 +89,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (dsMenuOpen && dsMenuRef.current && !dsMenuRef.current.contains(target)) setDsMenuOpen(false);
+      if (resumeMenuOpen && resumeMenuRef.current && !resumeMenuRef.current.contains(target))
+        setResumeMenuOpen(false);
       if (schedMenuOpen && schedMenuRef.current && !schedMenuRef.current.contains(target))
         setSchedMenuOpen(false);
       if (optimMenuOpen && optimMenuRef.current && !optimMenuRef.current.contains(target))
@@ -86,7 +98,89 @@ export const TrainView: React.FC<TrainViewProps> = ({
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [dsMenuOpen, schedMenuOpen, optimMenuOpen]);
+  }, [dsMenuOpen, resumeMenuOpen, schedMenuOpen, optimMenuOpen]);
+
+  const compatibleAdapters = useMemo(() => {
+    if (cfg.trainMethod === 'full_ft') {
+      return adapters.filter((a) => a.artifactType === 'full');
+    }
+    return adapters;
+  }, [adapters, cfg.trainMethod]);
+
+  const selectedResumeAdapter = useMemo(
+    () => compatibleAdapters.find((a) => a.id === resumeAdapterId) || null,
+    [compatibleAdapters, resumeAdapterId]
+  );
+
+  const isResumingLora = Boolean(
+    startFrom === 'resume' && selectedResumeAdapter && selectedResumeAdapter.artifactType !== 'full'
+  );
+
+  // Handle jump from MonitorView ("基于此版本继续训练")
+  useEffect(() => {
+    if (!preselectedResumeAdapterId || adapters.length === 0) return;
+    const found = adapters.find(
+      (a) => a.id === preselectedResumeAdapterId || a.adapterKey === preselectedResumeAdapterId
+    );
+    if (!found) return;
+    setStartFrom('resume');
+    setResumeAdapterId(found.id);
+    setBaseModel(found.baseModel || DEFAULT_BASE_MODEL);
+    setRunName((prev) => prev.trim() || `${found.name}-续训`);
+    setCfg((prev) => ({
+      ...prev,
+      trainMethod:
+        found.artifactType === 'full'
+          ? 'full_ft'
+          : prev.trainMethod === 'full_ft'
+            ? 'sft_lora'
+            : prev.trainMethod,
+      learningRate: prev.learningRate >= 6e-5 ? 3e-5 : prev.learningRate,
+    }));
+    onClearPreselectedResume();
+  }, [preselectedResumeAdapterId, adapters, onClearPreselectedResume]);
+
+  // Keep selected resume adapter valid when list or trainMethod changes
+  useEffect(() => {
+    if (startFrom !== 'resume') return;
+    if (compatibleAdapters.length === 0) {
+      setResumeAdapterId('');
+      return;
+    }
+    if (!compatibleAdapters.some((a) => a.id === resumeAdapterId)) {
+      const first = compatibleAdapters[0];
+      setResumeAdapterId(first.id);
+      setBaseModel(first.baseModel || DEFAULT_BASE_MODEL);
+    }
+  }, [startFrom, compatibleAdapters, resumeAdapterId]);
+
+  const handleSelectResumeAdapter = (ad: LoraAdapter) => {
+    setResumeAdapterId(ad.id);
+    setBaseModel(ad.baseModel || DEFAULT_BASE_MODEL);
+    setResumeMenuOpen(false);
+    if (!runName.trim() || runName.endsWith('-续训')) {
+      setRunName(`${ad.name}-续训`);
+    }
+  };
+
+  const handleSwitchStartFrom = (next: 'base' | 'resume') => {
+    setError(null);
+    setStartFrom(next);
+    if (next === 'resume') {
+      const target = selectedResumeAdapter || compatibleAdapters[0] || null;
+      if (target) {
+        setResumeAdapterId(target.id);
+        setBaseModel(target.baseModel || DEFAULT_BASE_MODEL);
+        if (!runName.trim()) setRunName(`${target.name}-续训`);
+      }
+      setCfg((prev) => ({
+        ...prev,
+        learningRate: prev.learningRate >= 6e-5 ? 3e-5 : prev.learningRate,
+      }));
+    } else if (runName.endsWith('-续训')) {
+      setRunName('');
+    }
+  };
 
   const selectedDataset = useMemo(
     () => datasets.find((d) => d.id === selectedDatasetId) || null,
@@ -212,17 +306,30 @@ export const TrainView: React.FC<TrainViewProps> = ({
         return;
       }
     }
+    if (startFrom === 'resume' && !selectedResumeAdapter) {
+      setError(
+        cfg.trainMethod === 'full_ft'
+          ? '当前没有可用于全参继续训练的已保存全参模型版本；请先完成全参训练或切回「从底座模型从头训」。'
+          : '请先选择一个已训练成功的模型版本再发起继续训练。'
+      );
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      const cleanBase = baseModel.trim() || DEFAULT_BASE_MODEL;
+      const cleanBase =
+        startFrom === 'resume' && selectedResumeAdapter
+          ? selectedResumeAdapter.baseModel
+          : baseModel.trim() || DEFAULT_BASE_MODEL;
       const defaultLabel =
         sourceMode === 'tag' && selectedTag
           ? `${selectedTag}-${activeTrainingDatasets.length}合集`
           : activeTrainingDatasets[0].name;
       const finalName =
         runName.trim() ||
-        `${defaultLabel}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`;
+        (startFrom === 'resume' && selectedResumeAdapter
+          ? `${selectedResumeAdapter.name}-续训-${new Date().toTimeString().slice(0, 5).replace(':', '')}`
+          : `${defaultLabel}-${cfg.trainMethod}-${new Date().toTimeString().slice(0, 5).replace(':', '')}`);
       const res = await api.createRun({
         ...(sourceMode === 'tag'
           ? { datasetTag: selectedTag, datasetIds: activeTrainingDatasets.map((d) => d.id) }
@@ -230,6 +337,9 @@ export const TrainView: React.FC<TrainViewProps> = ({
         name: finalName,
         baseModel: cleanBase,
         trainMethod: cfg.trainMethod,
+        ...(startFrom === 'resume' && selectedResumeAdapter
+          ? { resumeFromAdapterId: selectedResumeAdapter.id }
+          : {}),
         config: cfg,
       });
       showToast(`训练任务「${res.run.name}」已进入团队调度队列`);
@@ -519,16 +629,111 @@ export const TrainView: React.FC<TrainViewProps> = ({
             </div>
             )}
 
+            <div className="field-group" style={{ marginTop: 14 }}>
+              <div className="field-label-row">
+                <label className="field-label">训练起点</label>
+                <span className="panel-meta">
+                  {startFrom === 'resume'
+                    ? '基于已有权重继续微调并产出新版本（不覆盖原版本），建议调低学习率至 2e-5 ～ 4e-5'
+                    : '从原始开源底座从头开始训练'}
+                </span>
+              </div>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`segmented-item ${startFrom === 'base' ? 'is-active' : ''}`}
+                  onClick={() => handleSwitchStartFrom('base')}
+                >
+                  从底座模型从头训
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${startFrom === 'resume' ? 'is-active' : ''}`}
+                  onClick={() => handleSwitchStartFrom('resume')}
+                >
+                  在已训练版本上继续训（{compatibleAdapters.length}）
+                </button>
+              </div>
+            </div>
+
+            {startFrom === 'resume' && (
+              <div className="subpanel form-stack" style={{ marginTop: 10 }}>
+                {compatibleAdapters.length === 0 ? (
+                  <p className="field-hint">
+                    {isFullFt
+                      ? '暂无可续训的全参数模型版本（全参微调只能从全参版本继续；若要在 LoRA 版本上续训，请先切换到 SFT / CPT / DPO LoRA）。'
+                      : '当前还没有已训练完成的模型版本，先完成一轮训练后即可在此选择继续微调。'}
+                  </p>
+                ) : (
+                  <div className="field-group">
+                    <label className="field-label">选择要继续训练的源版本（支持 SFT→SFT 加语料、CPT→SFT、SFT→DPO）</label>
+                    <div className="popover-anchor" ref={resumeMenuRef}>
+                      <button
+                        type="button"
+                        className="select-btn"
+                        onClick={() => setResumeMenuOpen((v) => !v)}
+                        aria-expanded={resumeMenuOpen}
+                      >
+                        <span className="select-btn-text">
+                          {selectedResumeAdapter
+                            ? `${selectedResumeAdapter.name}（${selectedResumeAdapter.ownerName} · ${selectedResumeAdapter.baseModel}${
+                                selectedResumeAdapter.finalLoss != null
+                                  ? ` · loss ${selectedResumeAdapter.finalLoss.toFixed(3)}`
+                                  : ''
+                              }）`
+                            : '请选择已训练版本'}
+                        </span>
+                        <CaretDown size={14} />
+                      </button>
+                      {resumeMenuOpen && (
+                        <div className="popover" style={{ width: '100%' }}>
+                          <div className="popover-list">
+                            {compatibleAdapters.map((ad) => (
+                              <button
+                                key={ad.id}
+                                type="button"
+                                className={`option-row ${ad.id === selectedResumeAdapter?.id ? 'is-selected' : ''}`}
+                                onClick={() => handleSelectResumeAdapter(ad)}
+                              >
+                                <div className="option-top">
+                                  <span className="option-top-left">
+                                    <span>{ad.name}</span>
+                                    <span className="model-tag model-tag--lora">
+                                      {ad.artifactType === 'full' ? 'Full-FT' : ad.trainMethod}
+                                    </span>
+                                    <span className="model-tag">{ad.ownerName}</span>
+                                  </span>
+                                  {ad.id === selectedResumeAdapter?.id && <Check size={13} />}
+                                </div>
+                                <span className="option-desc mono">
+                                  底座 {ad.baseModel}
+                                  {ad.finalLoss != null ? ` · loss ${ad.finalLoss.toFixed(3)}` : ''}
+                                  {ad.sizeMb != null ? ` · ${ad.sizeMb} MB` : ''}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="form-row-2" style={{ marginTop: 12 }}>
               <div className="field-group">
                 <label className="field-label" htmlFor="base-model">
-                  底座模型 ID（任意 HF 仓库或本地路径）
+                  {startFrom === 'resume' && selectedResumeAdapter
+                    ? '底座模型 ID（已自动锁定与源版本一致）'
+                    : '底座模型 ID（任意 HF 仓库或本地路径）'}
                 </label>
                 <input
                   id="base-model"
                   className="minimal-input mono"
                   value={baseModel}
                   onChange={(e) => setBaseModel(e.target.value)}
+                  disabled={startFrom === 'resume' && Boolean(selectedResumeAdapter)}
                   placeholder="Qwen/Qwen3-14B"
                 />
               </div>
@@ -578,26 +783,31 @@ export const TrainView: React.FC<TrainViewProps> = ({
               )}
             </div>
 
-            <div className="quick-chip-row" style={{ marginTop: 10 }}>
-              {RECOMMENDED_BASE_MODELS.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`chip ${baseModel === m.id ? 'is-on' : ''}`}
-                  onClick={() => setBaseModel(m.id)}
-                  title={m.note}
-                >
-                  <span className="mono">{m.id.split('/').pop()}</span>
-                </button>
-              ))}
-            </div>
+            {startFrom === 'base' && (
+              <div className="quick-chip-row" style={{ marginTop: 10 }}>
+                {RECOMMENDED_BASE_MODELS.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`chip ${baseModel === m.id ? 'is-on' : ''}`}
+                    onClick={() => setBaseModel(m.id)}
+                    title={m.note}
+                  >
+                    <span className="mono">{m.id.split('/').pop()}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Core Hyperparameters */}
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">核心超参数</h2>
-              <span className="panel-meta mono">Effective Batch = {effectiveBatch}</span>
+              <span className="panel-meta mono">
+                Effective Batch = {effectiveBatch}
+                {isResumingLora ? ' · LoRA 结构沿用源版本' : ''}
+              </span>
             </div>
 
             <div className="form-grid-4">
@@ -605,7 +815,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                 <>
                   <div className="field-group">
                     <label className="field-label" htmlFor="p-r">
-                      LoRA Rank (r)
+                      LoRA Rank (r){isResumingLora ? '（沿用原版）' : ''}
                     </label>
                     <input
                       id="p-r"
@@ -614,13 +824,14 @@ export const TrainView: React.FC<TrainViewProps> = ({
                       max={256}
                       className="minimal-input mono"
                       value={cfg.loraR}
+                      disabled={isResumingLora}
                       onChange={(e) => patchCfg('loraR', Number(e.target.value) || 16)}
                     />
                   </div>
 
                   <div className="field-group">
                     <label className="field-label" htmlFor="p-alpha">
-                      LoRA Alpha
+                      LoRA Alpha{isResumingLora ? '（沿用原版）' : ''}
                     </label>
                     <input
                       id="p-alpha"
@@ -629,6 +840,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                       max={512}
                       className="minimal-input mono"
                       value={cfg.loraAlpha}
+                      disabled={isResumingLora}
                       onChange={(e) => patchCfg('loraAlpha', Number(e.target.value) || 32)}
                     />
                   </div>
@@ -903,12 +1115,13 @@ export const TrainView: React.FC<TrainViewProps> = ({
                   {!isFullFt && (
                     <div className="field-group">
                       <label className="field-label" htmlFor="p-tm">
-                        Target Modules
+                        Target Modules{isResumingLora ? '（沿用原版）' : ''}
                       </label>
                       <input
                         id="p-tm"
                         className="minimal-input mono"
                         value={cfg.targetModules}
+                        disabled={isResumingLora}
                         onChange={(e) => patchCfg('targetModules', e.target.value)}
                         placeholder="all-linear 或 q_proj,v_proj"
                       />

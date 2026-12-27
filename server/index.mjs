@@ -145,6 +145,7 @@ function mapNovelRow(novel) {
   return {
     id: novel.id,
     title: novel.title,
+    workMode: novel.work_mode === 'short' ? 'short' : 'long',
     theme: novel.theme || '',
     worldSetting: novel.world_setting,
     characters: '',
@@ -195,6 +196,8 @@ function mapRunRow(row, currentUserId) {
     name: row.name,
     baseModel: row.base_model,
     trainMethod: row.train_method || 'sft_lora',
+    resumeFromAdapterId: row.resume_adapter_id || null,
+    resumeFromAdapterName: row.resume_adapter_name || null,
     workerId: row.worker_id,
     workerGpu: row.worker_gpu,
     status: row.status,
@@ -617,6 +620,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const { novel, chapters } = createNovelForUser(user.id, {
           title: body.title,
+          workMode: body.workMode === 'short' ? 'short' : 'long',
           theme: body.theme,
           worldSetting: body.worldSetting,
           modelId: body.modelId,
@@ -671,14 +675,20 @@ const server = http.createServer(async (req, res) => {
           ? JSON.stringify(body.foreshadowingItems)
           : existing.foreshadowing_json || '[]';
 
+        const nextWorkMode =
+          body.workMode === 'short' || body.workMode === 'long'
+            ? body.workMode
+            : existing.work_mode || 'long';
+
         db.prepare(
           `UPDATE novels
-           SET title = ?, theme = ?, world_setting = ?, characters = ?, character_cards_json = ?,
+           SET title = ?, work_mode = ?, theme = ?, world_setting = ?, characters = ?, character_cards_json = ?,
                roadmap_json = ?, foreshadowing_json = ?, auto_archive = ?, auto_critic = ?,
                recap = ?, inject_into_prompt = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
           String(body.title ?? existing.title ?? '未命名长篇'),
+          nextWorkMode,
           String(body.theme ?? existing.theme ?? ''),
           String(body.worldSetting ?? existing.world_setting ?? ''),
           '',
@@ -1389,8 +1399,34 @@ const server = http.createServer(async (req, res) => {
         }
 
         const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
-        const baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
+        let baseModel = String(body.baseModel || DEFAULT_BASE_MODEL).trim() || DEFAULT_BASE_MODEL;
         const now = Date.now();
+
+        let resumeAdapterId = '';
+        let resumeAdapterName = '';
+        const rawResumeRef = String(body.resumeFromAdapterId || cfg.resumeFromAdapterId || '').trim();
+        if (rawResumeRef) {
+          const parentAdapter = db
+            .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
+            .get(rawResumeRef, rawResumeRef);
+          if (!parentAdapter) {
+            return sendJson(res, 404, { error: '要继续训练的源模型版本不存在或已被删除' });
+          }
+          const parentArtifactType = parentAdapter.artifact_type || 'lora';
+          if (trainMethod === 'full_ft' && parentArtifactType !== 'full') {
+            return sendJson(res, 400, {
+              error: '全参数微调仅支持在全参版本上继续训练；要在 LoRA 版本上继续训练，请选择 SFT / CPT / DPO LoRA',
+            });
+          }
+          resumeAdapterId = parentAdapter.id;
+          resumeAdapterName = parentAdapter.name;
+          baseModel = parentAdapter.base_model || baseModel;
+          cfg.resumeFromAdapterId = parentAdapter.id;
+          cfg.resumeFromAdapterName = parentAdapter.name;
+        } else {
+          delete cfg.resumeFromAdapterId;
+          delete cfg.resumeFromAdapterName;
+        }
 
         let effectiveDatasetId = selectedRows[0].id;
         let effectiveDatasetName = selectedRows[0].name;
@@ -1425,8 +1461,8 @@ const server = http.createServer(async (req, res) => {
 
         db.prepare(
           `INSERT INTO training_runs
-           (id, user_id, dataset_id, dataset_name, dataset_file_path, dataset_format, name, base_model, train_method, status, config_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
+           (id, user_id, dataset_id, dataset_name, dataset_file_path, dataset_format, name, base_model, train_method, resume_adapter_id, resume_adapter_name, status, config_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
         ).run(
           runId,
           user.id,
@@ -1437,6 +1473,8 @@ const server = http.createServer(async (req, res) => {
           runName,
           baseModel,
           trainMethod,
+          resumeAdapterId,
+          resumeAdapterName,
           JSON.stringify(cfg),
           now
         );

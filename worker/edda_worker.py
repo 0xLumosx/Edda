@@ -315,6 +315,7 @@ class EddaWorkerAgent:
         base_model = str(msg.get("baseModel", self.base_model))
         train_method = str(msg.get("trainMethod") or (msg.get("config") or {}).get("trainMethod") or "sft_lora")
         adapter_key = str(msg["adapterKey"])
+        resume_adapter = msg.get("resumeAdapter") if isinstance(msg.get("resumeAdapter"), dict) else None
         config = msg.get("config") or {}
         storage_config = msg.get("storageConfig") or {}
 
@@ -356,6 +357,28 @@ class EddaWorkerAgent:
                 if stop_flag.exists():
                     raise TransferAbortedError("Training stopped before subprocess launch")
 
+                resume_adapter_dir: Optional[Path] = None
+                resume_artifact_type: Optional[str] = None
+                resume_adapter_name: Optional[str] = None
+                if resume_adapter and resume_adapter.get("adapterKey"):
+                    parent_key = str(resume_adapter["adapterKey"])
+                    resume_artifact_type = str(resume_adapter.get("artifactType") or "lora")
+                    resume_adapter_name = str(resume_adapter.get("name") or parent_key)
+                    log(f"[Worker] Preparing parent checkpoint '{resume_adapter_name}' ({parent_key}) for continued training...")
+                    resume_adapter_dir = download_adapter(
+                        adapter_key=parent_key,
+                        storage_type=str(resume_adapter.get("storageType") or "local"),
+                        storage_uri=str(resume_adapter.get("storageUri") or ""),
+                        storage_config=storage_config,
+                        server_http_url=self.server_http_url,
+                        worker_token=self.worker_token,
+                        cache_root=self.cache_root,
+                        artifact_type=resume_artifact_type,
+                    )
+                    log(f"[Worker] Parent checkpoint ready at {resume_adapter_dir}")
+                    if stop_flag.exists():
+                        raise TransferAbortedError("Training stopped before subprocess launch")
+
                 if adapter_out_dir.exists():
                     shutil.rmtree(adapter_out_dir, ignore_errors=True)
 
@@ -371,6 +394,9 @@ class EddaWorkerAgent:
                             "config": config,
                             "outputDir": str(adapter_out_dir),
                             "stopFlagPath": str(stop_flag),
+                            "resumeAdapterDir": str(resume_adapter_dir) if resume_adapter_dir else None,
+                            "resumeArtifactType": resume_artifact_type,
+                            "resumeAdapterName": resume_adapter_name,
                         },
                         ensure_ascii=False,
                     ),

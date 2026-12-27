@@ -133,9 +133,12 @@ export interface RetrievedSnippet {
   score: number;
 }
 
+export type NovelWorkMode = 'long' | 'short';
+
 export interface NovelSummary {
   id: string;
   title: string;
+  workMode: NovelWorkMode;
   chapterCount: number;
   totalChars: number;
   updatedAt: number;
@@ -144,6 +147,7 @@ export interface NovelSummary {
 export interface NovelWorkspace {
   id: string;
   title: string;
+  workMode: NovelWorkMode;
   theme: string;
   worldSetting: string;
   characters: string;
@@ -296,6 +300,8 @@ export interface TrainingRun {
   name: string;
   baseModel: string;
   trainMethod: TrainMethod | string;
+  resumeFromAdapterId?: string | null;
+  resumeFromAdapterName?: string | null;
   workerId: string | null;
   workerGpu: string | null;
   status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed';

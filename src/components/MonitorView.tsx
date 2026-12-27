@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  ArrowsClockwise,
   Check,
   Copy,
   PenNib,
@@ -30,6 +31,7 @@ interface MonitorViewProps {
   onRefreshRuns: () => void;
   onRefreshModels: () => void;
   onLoadAdapterInWrite: (adapterKey: string) => void;
+  onContinueTrainingAdapter: (adapterId: string) => void;
   liveEventCounter: {
     metric?: { runId: string; item: TrainingMetric };
     log?: { runId: string; item: TrainingLog };
@@ -79,6 +81,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onRefreshRuns,
   onRefreshModels,
   onLoadAdapterInWrite,
+  onContinueTrainingAdapter,
   liveEventCounter,
   showToast,
 }) => {
@@ -533,6 +536,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         <span className="model-tag">
                           {METHOD_LABELS[runObj.trainMethod] || runObj.trainMethod}
                         </span>
+                        {runObj.resumeFromAdapterName && (
+                          <span className="model-tag model-tag--lora">
+                            续训自 {runObj.resumeFromAdapterName}
+                          </span>
+                        )}
                       </div>
                       <div className="run-detail-meta">
                         <span>发起人：{runObj.ownerName}{runObj.isOwner ? '（我）' : ''}</span>
@@ -605,6 +613,15 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                               <span>删除权重</span>
                             </button>
                           )}
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => onContinueTrainingAdapter(detail.adapter!.id)}
+                            title="以该训练成功版本的权重为起点，加载新语料继续微调"
+                          >
+                            <ArrowsClockwise size={14} />
+                            <span>继续训练</span>
+                          </button>
                           <button
                             type="button"
                             className="btn btn--primary"

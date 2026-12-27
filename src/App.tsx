@@ -50,6 +50,7 @@ export default function App() {
   const [selectedModelId, setSelectedModelId] = useState<string>(DEFAULT_BASE_MODEL);
   const hasManualModelPickRef = useRef(false);
   const [preselectedDatasetId, setPreselectedDatasetId] = useState<string | null>(null);
+  const [preselectedResumeAdapterId, setPreselectedResumeAdapterId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [datasetsVersion, setDatasetsVersion] = useState(0);
 
@@ -399,6 +400,9 @@ export default function App() {
           <TrainView
             datasetsVersion={datasetsVersion}
             preselectedDatasetId={preselectedDatasetId}
+            preselectedResumeAdapterId={preselectedResumeAdapterId}
+            onClearPreselectedResume={() => setPreselectedResumeAdapterId(null)}
+            adapters={modelsData?.adapters || []}
             workers={workers}
             showToast={showToast}
             onGoDatasets={() => setActiveTab('datasets')}
@@ -423,6 +427,11 @@ export default function App() {
               handleSelectModel(adapterKey);
               setActiveTab('write');
               showToast('已切换至该训练模型，可以直接在下方试写');
+            }}
+            onContinueTrainingAdapter={(adapterId) => {
+              setPreselectedResumeAdapterId(adapterId);
+              setActiveTab('train');
+              showToast('已选中该训练版本作为续训起点，选择语料后即可发起继续训练');
             }}
             liveEventCounter={liveEvents}
             showToast={showToast}

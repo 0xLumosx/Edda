@@ -41,6 +41,7 @@ import type {
   LoraAdapter,
   ModelsResponse,
   NovelSummary,
+  NovelWorkMode,
   NovelWorkspace,
   RetrievedSnippet,
   WritingParams,
@@ -179,6 +180,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
       const firstCh = res.chapters[0] || null;
       setActiveChapterId(firstCh ? firstCh.id : '');
       setExpandedRoadmapNum(firstCh ? firstCh.number : 1);
+      if (res.novel.workMode === 'short') {
+        setMemoryTab((prev) => (prev === 'chars' ? 'chars' : 'theme'));
+      }
       setCriticResult(null);
       setLastRetrieved([]);
       setErrorMsg(null);
@@ -241,7 +245,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
         n.id === novel.id
           ? {
               ...n,
-              title: novel.title || '未命名长篇',
+              title: novel.title || (novel.workMode === 'short' ? '未命名短篇' : '未命名长篇'),
+              workMode: novel.workMode || 'long',
               chapterCount: chapters.length,
               totalChars,
               updatedAt: Math.max(n.updatedAt, novel.updatedAt || 0),
@@ -249,7 +254,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
           : n
       );
     });
-  }, [novel?.id, novel?.title, novel?.updatedAt, chapters]);
+  }, [novel?.id, novel?.title, novel?.workMode, novel?.updatedAt, chapters]);
 
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
@@ -683,7 +688,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   };
 
   const maybeAutoArchiveChapter = (ch: Chapter | null, minDeltaChars: number) => {
-    if (!novel?.autoArchive || !ch || isStreaming) return;
+    if (!novel || novel.workMode === 'short' || !novel.autoArchive || !ch || isStreaming) return;
     const len = countProseChars(ch.content);
     const prevLen = Number(ch.archivedContentLen || 0);
     if (len >= minDeltaChars && len - prevLen >= minDeltaChars) {
@@ -701,12 +706,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setMobileSidebarOpen(false);
   };
 
-  const handleCreateNovel = async () => {
+  const handleCreateNovel = async (targetMode?: NovelWorkMode) => {
     if (novelActionBusy) return;
     if (isStreaming) {
       showToast('请先停止当前生成，再新增文稿');
       return;
     }
+    const mode: NovelWorkMode = targetMode || novel?.workMode || 'long';
     setNovelActionBusy(true);
     try {
       await flushPendingSaves();
@@ -715,6 +721,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
           ? params.customStyle.trim() || '自定义文风'
           : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
       const res = await api.createNovel({
+        workMode: mode,
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
         styleId: params.styleId,
@@ -724,7 +731,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       applyWorkspacePayload(res);
       setNovelMenuOpen(false);
       setMemoryTab('theme');
-      showToast(`已新增文稿「${res.novel.title}」`);
+      showToast(`已新增${mode === 'short' ? '短篇' : '长篇'}「${res.novel.title}」`);
       window.setTimeout(() => {
         bookTitleRef.current?.focus();
         bookTitleRef.current?.select();
@@ -734,6 +741,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
     } finally {
       setNovelActionBusy(false);
     }
+  };
+
+  const handleToggleWorkMode = (nextMode: NovelWorkMode) => {
+    if (!novel || novel.workMode === nextMode) return;
+    if (isStreaming) {
+      showToast('请先停止当前生成，再切换创作模式');
+      return;
+    }
+    updateNovelField({ workMode: nextMode });
+    if (nextMode === 'short' && (memoryTab === 'roadmap' || memoryTab === 'foreshadow' || memoryTab === 'ledger')) {
+      setMemoryTab('theme');
+    }
+    showToast(nextMode === 'short' ? '已切换为短篇小说模式（单篇完整写作，无需分章）' : '已切换为长篇连载模式（分章目录 + 四层记忆）');
   };
 
   const handleSwitchNovel = async (targetId: string) => {
@@ -859,6 +879,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     mode: 'write' | 'continue',
     snippets: RetrievedSnippet[]
   ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> => {
+    const isShort = novel?.workMode === 'short';
     const preset = STYLE_PRESETS.find((s) => s.id === params.styleId);
     const styleGuide =
       params.styleId === 'custom'
@@ -867,154 +888,190 @@ export const WriteView: React.FC<WriteViewProps> = ({
           : ''
         : preset?.instruction || '';
 
-    // Cap single-pass generation target for long 6000-8000 char chapters into disciplined scenes
-    const sceneTarget =
-      params.targetWords >= 4000
+    // Cap single-pass generation target for long serialized chapters into disciplined scenes;
+    // short stories aim for a complete arc in one pass (with optional continuation).
+    const sceneTarget = isShort
+      ? params.targetWords
+      : params.targetWords >= 4000
         ? Math.min(2500, Math.max(1800, params.targetWords - countProseChars(activeChapter?.content || '')))
         : params.targetWords;
 
     const systemParts = [
-      '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
+      isShort
+        ? '你是 Edda，一位注重结构完整、人物鲜活与文学质感的中文短篇小说作家。'
+        : '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
       '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleGuide,
-      params.targetWords >= 4000
-        ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
-        : `字数目标：本次输出约 ${sceneTarget} 中文字符，保持场景完整与自然收束。`,
+      isShort
+        ? mode === 'continue'
+          ? `字数与结构：这是一篇独立的完整短篇小说，总目标约 ${params.targetWords} 中文字符，请顺接前文自然推进并完成收束，不要分章节号。`
+          : `字数与结构：这是一篇独立的完整短篇小说，目标约 ${params.targetWords} 中文字符，请一次性写出完整的起承转合、冲突推进与余韵收束，不要分章节号。`
+        : params.targetWords >= 4000
+          ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
+          : `字数目标：本次输出约 ${sceneTarget} 中文字符，保持场景完整与自然收束。`,
     ].filter(Boolean);
 
     if (novel?.injectIntoPrompt) {
       const loreBlocks: string[] = [];
-      if (novel.title.trim() && novel.title !== '未命名长篇') {
-        loreBlocks.push(`【作品名】${novel.title.trim()}`);
-      }
-      // Layer 1: Immutable Theme Anchor & Finale Convergence
-      const roadmapList = [...(novel.roadmap || [])].sort((a, b) => a.chapterNumber - b.chapterNumber);
-      const curNum = activeChapter?.number || 1;
-      const curRoad = roadmapList.find((r) => r.chapterNumber === curNum);
-      const nextRoad = roadmapList.find((r) => r.chapterNumber === curNum + 1);
-      const finalRoad = roadmapList.length > 1 ? roadmapList[roadmapList.length - 1] : null;
-
-      if (novel.theme?.trim()) {
-        const finaleHint =
-          finalRoad && finalRoad.chapterNumber > curNum && finalRoad.goal.trim()
-            ? `\n全书终局锚点（第${finalRoad.chapterNumber}章）：${finalRoad.goal.trim()}`
-            : '';
-        loreBlocks.push(`【全书主旨与不可违背底线】\n${novel.theme.trim()}${finaleHint}`);
-      }
-      if (novel.worldSetting.trim()) {
-        loreBlocks.push(`【世界观与时代基调】\n${novel.worldSetting.trim()}`);
+      const cleanTitle = novel.title.trim();
+      if (cleanTitle && cleanTitle !== '未命名长篇' && cleanTitle !== '未命名短篇' && !/^短篇新稿\s*\d+$/.test(cleanTitle)) {
+        loreBlocks.push(`【作品名】${cleanTitle}`);
       }
 
-      // Layer 1.5: Current Chapter Roadmap Goal, Forbidden Zone & Next-Chapter Handoff
-      if (curRoad || nextRoad) {
-        const roadLines: string[] = [];
-        if (curRoad?.goal?.trim()) {
-          roadLines.push(`本章（第${curNum}章）推进目标：${curRoad.goal.trim()}`);
+      if (isShort) {
+        if (novel.theme?.trim()) {
+          loreBlocks.push(`【故事主旨与创作底线】\n${novel.theme.trim()}`);
         }
-        if (curRoad?.forbidden?.trim()) {
-          roadLines.push(`本章禁区（严禁提前揭露或违背）：${curRoad.forbidden.trim()}`);
+        if (novel.worldSetting.trim()) {
+          loreBlocks.push(`【世界观与时代背景】\n${novel.worldSetting.trim()}`);
         }
-        if (nextRoad?.goal?.trim()) {
-          roadLines.push(
-            `下一章（第${curNum + 1}章）预告：${nextRoad.goal.trim()}（请为下一章留出接口，不要在本章提前把下一章的冲突演完）`
+        const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
+        if (validCards.length > 0) {
+          const cardLines = validCards.map((c) => {
+            const segs = [
+              `${c.name.trim()}`,
+              c.coreTraits.trim() ? `性格底线：${c.coreTraits.trim()}` : '',
+              c.speechStyle.trim() ? `说话习惯：${c.speechStyle.trim()}` : '',
+              c.currentState.trim() ? `当前状态：${c.currentState.trim()}` : '',
+              c.relationships.trim() ? `人物关系：${c.relationships.trim()}` : '',
+            ].filter(Boolean);
+            return `- ${segs.join('｜')}`;
+          });
+          loreBlocks.push(`【主要人物卡】\n${cardLines.join('\n')}`);
+        }
+        if (loreBlocks.length > 0) {
+          systemParts.push(`\n请遵循以下短篇设定：\n${loreBlocks.join('\n\n')}`);
+        }
+      } else {
+        // Layer 1: Immutable Theme Anchor & Finale Convergence
+        const roadmapList = [...(novel.roadmap || [])].sort((a, b) => a.chapterNumber - b.chapterNumber);
+        const curNum = activeChapter?.number || 1;
+        const curRoad = roadmapList.find((r) => r.chapterNumber === curNum);
+        const nextRoad = roadmapList.find((r) => r.chapterNumber === curNum + 1);
+        const finalRoad = roadmapList.length > 1 ? roadmapList[roadmapList.length - 1] : null;
+
+        if (novel.theme?.trim()) {
+          const finaleHint =
+            finalRoad && finalRoad.chapterNumber > curNum && finalRoad.goal.trim()
+              ? `\n全书终局锚点（第${finalRoad.chapterNumber}章）：${finalRoad.goal.trim()}`
+              : '';
+          loreBlocks.push(`【全书主旨与不可违背底线】\n${novel.theme.trim()}${finaleHint}`);
+        }
+        if (novel.worldSetting.trim()) {
+          loreBlocks.push(`【世界观与时代基调】\n${novel.worldSetting.trim()}`);
+        }
+
+        // Layer 1.5: Current Chapter Roadmap Goal, Forbidden Zone & Next-Chapter Handoff
+        if (curRoad || nextRoad) {
+          const roadLines: string[] = [];
+          if (curRoad?.goal?.trim()) {
+            roadLines.push(`本章（第${curNum}章）推进目标：${curRoad.goal.trim()}`);
+          }
+          if (curRoad?.forbidden?.trim()) {
+            roadLines.push(`本章禁区（严禁提前揭露或违背）：${curRoad.forbidden.trim()}`);
+          }
+          if (nextRoad?.goal?.trim()) {
+            roadLines.push(
+              `下一章（第${curNum + 1}章）预告：${nextRoad.goal.trim()}（请为下一章留出接口，不要在本章提前把下一章的冲突演完）`
+            );
+          }
+          if (roadLines.length > 0) {
+            loreBlocks.push(`【本章路线目标与禁区】\n${roadLines.join('\n')}`);
+          }
+        }
+
+        // Layer 2: Structured Character State Cards (only visible cards)
+        const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
+        if (validCards.length > 0) {
+          const cardLines = validCards.map((c) => {
+            const segs = [
+              `${c.name.trim()}`,
+              c.coreTraits.trim() ? `性格底线：${c.coreTraits.trim()}` : '',
+              c.speechStyle.trim() ? `说话习惯：${c.speechStyle.trim()}` : '',
+              c.currentState.trim() ? `当前状态：${c.currentState.trim()}` : '',
+              c.relationships.trim() ? `人物关系：${c.relationships.trim()}` : '',
+            ].filter(Boolean);
+            return `- ${segs.join('｜')}`;
+          });
+          loreBlocks.push(`【角色状态卡】\n${cardLines.join('\n')}`);
+        }
+
+        // Layer 2.5: Foreshadowing State Machine (due now / overdue / open pool / resolved do-not-repeat)
+        const fsItems = (novel.foreshadowingItems || []).filter((f) => f.title.trim());
+        if (fsItems.length > 0) {
+          const fsLines: string[] = [];
+          const dueNow = fsItems.filter(
+            (f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter === curNum
           );
-        }
-        if (roadLines.length > 0) {
-          loreBlocks.push(`【本章路线目标与禁区】\n${roadLines.join('\n')}`);
-        }
-      }
-
-      // Layer 2: Structured Character State Cards (only visible cards)
-      const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
-      if (validCards.length > 0) {
-        const cardLines = validCards.map((c) => {
-          const segs = [
-            `${c.name.trim()}`,
-            c.coreTraits.trim() ? `性格底线：${c.coreTraits.trim()}` : '',
-            c.speechStyle.trim() ? `说话习惯：${c.speechStyle.trim()}` : '',
-            c.currentState.trim() ? `当前状态：${c.currentState.trim()}` : '',
-            c.relationships.trim() ? `人物关系：${c.relationships.trim()}` : '',
-          ].filter(Boolean);
-          return `- ${segs.join('｜')}`;
-        });
-        loreBlocks.push(`【角色状态卡】\n${cardLines.join('\n')}`);
-      }
-
-      // Layer 2.5: Foreshadowing State Machine (due now / overdue / open pool / resolved do-not-repeat)
-      const fsItems = (novel.foreshadowingItems || []).filter((f) => f.title.trim());
-      if (fsItems.length > 0) {
-        const fsLines: string[] = [];
-        const dueNow = fsItems.filter(
-          (f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter === curNum
-        );
-        const overdue = fsItems.filter(
-          (f) =>
-            (f.status === 'open' || f.status === 'reinforced') &&
-            f.targetChapter !== null &&
-            f.targetChapter < curNum
-        );
-        const openPool = fsItems.filter(
-          (f) =>
-            (f.status === 'open' || f.status === 'reinforced') &&
-            (f.targetChapter === null || f.targetChapter > curNum)
-        );
-        const resolved = fsItems.filter((f) => f.status === 'resolved');
-
-        if (dueNow.length > 0) {
-          fsLines.push(
-            `本章必须推进/回收：\n${dueNow
-              .map((f) => `- ${f.title}（第${f.plantedChapter}章埋设${f.detail ? `：${f.detail}` : ''}）`)
-              .join('\n')}`
+          const overdue = fsItems.filter(
+            (f) =>
+              (f.status === 'open' || f.status === 'reinforced') &&
+              f.targetChapter !== null &&
+              f.targetChapter < curNum
           );
-        }
-        if (overdue.length > 0) {
-          fsLines.push(
-            `超期未收提醒：\n${overdue
-              .map((f) => `- ${f.title}（原定第${f.targetChapter}章回收${f.detail ? `：${f.detail}` : ''}）`)
-              .join('\n')}`
+          const openPool = fsItems.filter(
+            (f) =>
+              (f.status === 'open' || f.status === 'reinforced') &&
+              (f.targetChapter === null || f.targetChapter > curNum)
           );
+          const resolved = fsItems.filter((f) => f.status === 'resolved');
+
+          if (dueNow.length > 0) {
+            fsLines.push(
+              `本章必须推进/回收：\n${dueNow
+                .map((f) => `- ${f.title}（第${f.plantedChapter}章埋设${f.detail ? `：${f.detail}` : ''}）`)
+                .join('\n')}`
+            );
+          }
+          if (overdue.length > 0) {
+            fsLines.push(
+              `超期未收提醒：\n${overdue
+                .map((f) => `- ${f.title}（原定第${f.targetChapter}章回收${f.detail ? `：${f.detail}` : ''}）`)
+                .join('\n')}`
+            );
+          }
+          if (openPool.length > 0) {
+            fsLines.push(
+              `在手未收伏笔池：${openPool
+                .slice(0, 8)
+                .map((f) => `${f.title}(第${f.plantedChapter}章埋)`)
+                .join('；')}`
+            );
+          }
+          if (resolved.length > 0) {
+            fsLines.push(
+              `已回收伏笔（剧情已揭晓，严禁当作新秘密重复揭秘）：${resolved
+                .slice(-8)
+                .map((f) => `${f.title}(第${f.resolvedChapter || '?'}章已收)`)
+                .join('；')}`
+            );
+          }
+          if (fsLines.length > 0) {
+            loreBlocks.push(`【伏笔状态机】\n${fsLines.join('\n')}`);
+          }
         }
-        if (openPool.length > 0) {
-          fsLines.push(
-            `在手未收伏笔池：${openPool
-              .slice(0, 8)
-              .map((f) => `${f.title}(第${f.plantedChapter}章埋)`)
-              .join('；')}`
+
+        // Layer 3: Per-chapter Chronological Event Ledger (archived chapters only)
+        if (earlierChaptersWithLedger.length > 0) {
+          const ledgerLines = earlierChaptersWithLedger.map((c) => {
+            const sum = c.summary?.trim() ? c.summary.trim() : '';
+            const fore = c.foreshadowing?.trim() ? `（线索：${c.foreshadowing.trim()}）` : '';
+            return `[第${c.number}章 ${c.title}] ${sum}${fore}`;
+          });
+          loreBlocks.push(`【前序事件账本】\n${ledgerLines.join('\n')}`);
+        }
+
+        // Layer 4: Cross-chapter retrieved historical prose snippets
+        if (snippets.length > 0) {
+          const snipLines = snippets.map(
+            (s) => `[摘自第${s.chapterNumber}章·${s.chapterTitle}]\n${s.text}`
           );
+          loreBlocks.push(`【跨章历史原文召回（核对细节与口癖）】\n${snipLines.join('\n\n')}`);
         }
-        if (resolved.length > 0) {
-          fsLines.push(
-            `已回收伏笔（剧情已揭晓，严禁当作新秘密重复揭秘）：${resolved
-              .slice(-8)
-              .map((f) => `${f.title}(第${f.resolvedChapter || '?'}章已收)`)
-              .join('；')}`
-          );
+
+        if (loreBlocks.length > 0) {
+          systemParts.push(`\n请严格遵循以下四层长篇记忆锚点：\n${loreBlocks.join('\n\n')}`);
         }
-        if (fsLines.length > 0) {
-          loreBlocks.push(`【伏笔状态机】\n${fsLines.join('\n')}`);
-        }
-      }
-
-      // Layer 3: Per-chapter Chronological Event Ledger (archived chapters only)
-      if (earlierChaptersWithLedger.length > 0) {
-        const ledgerLines = earlierChaptersWithLedger.map((c) => {
-          const sum = c.summary?.trim() ? c.summary.trim() : '';
-          const fore = c.foreshadowing?.trim() ? `（线索：${c.foreshadowing.trim()}）` : '';
-          return `[第${c.number}章 ${c.title}] ${sum}${fore}`;
-        });
-        loreBlocks.push(`【前序事件账本】\n${ledgerLines.join('\n')}`);
-      }
-
-      // Layer 4: Cross-chapter retrieved historical prose snippets
-      if (snippets.length > 0) {
-        const snipLines = snippets.map(
-          (s) => `[摘自第${s.chapterNumber}章·${s.chapterTitle}]\n${s.text}`
-        );
-        loreBlocks.push(`【跨章历史原文召回（核对细节与口癖）】\n${snipLines.join('\n\n')}`);
-      }
-
-      if (loreBlocks.length > 0) {
-        systemParts.push(`\n请严格遵循以下四层长篇记忆锚点：\n${loreBlocks.join('\n\n')}`);
       }
     }
 
@@ -1024,23 +1081,45 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
     if (mode === 'continue' && activeChapter?.content.trim()) {
       const tail = activeChapter.content.trim().slice(-2500);
-      messages.push({
-        role: 'user',
-        content: `当前章节「${activeChapter.title}」已写正文末尾（已累计 ${countProseChars(
-          activeChapter.content
-        )} 字）：\n\n${tail}\n\n请无缝顺接写下一场戏${
-          userPrompt.trim() ? `，本场剧情细纲与指令：${userPrompt.trim()}` : '，自然推进冲突与人物细节。'
-        }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
-      });
+      if (isShort) {
+        messages.push({
+          role: 'user',
+          content: `当前短篇「${novel?.title || '未命名短篇'}」已写正文末尾（已累计 ${countProseChars(
+            activeChapter.content
+          )} 字）：\n\n${tail}\n\n请无缝顺接继续往下写${
+            userPrompt.trim() ? `，后续情节与写作要求：${userPrompt.trim()}` : '，自然推进冲突并走向完整收束。'
+          }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
+        });
+      } else {
+        messages.push({
+          role: 'user',
+          content: `当前章节「${activeChapter.title}」已写正文末尾（已累计 ${countProseChars(
+            activeChapter.content
+          )} 字）：\n\n${tail}\n\n请无缝顺接写下一场戏${
+            userPrompt.trim() ? `，本场剧情细纲与指令：${userPrompt.trim()}` : '，自然推进冲突与人物细节。'
+          }\n注意：直接从下一句或下一段续写，不要重复已写句子。`,
+        });
+      }
     } else if (activeChapter) {
-      const prevTail =
-        params.includePrevEnding && prevChapter?.content.trim()
-          ? `\n\n【上一章末尾衔接片段】\n${prevChapter.content.trim().slice(-2000)}`
-          : '';
-      messages.push({
-        role: 'user',
-        content: `章节标题：${activeChapter.title}${prevTail}\n\n【本场剧情细纲与指令】\n${userPrompt.trim()}`,
-      });
+      if (isShort) {
+        const titleHead =
+          novel?.title.trim() && !/^短篇新稿\s*\d+$/.test(novel.title.trim()) && novel.title.trim() !== '未命名短篇'
+            ? `短篇标题：${novel.title.trim()}\n\n`
+            : '';
+        messages.push({
+          role: 'user',
+          content: `${titleHead}【故事梗概与写作要求】\n${userPrompt.trim()}`,
+        });
+      } else {
+        const prevTail =
+          params.includePrevEnding && prevChapter?.content.trim()
+            ? `\n\n【上一章末尾衔接片段】\n${prevChapter.content.trim().slice(-2000)}`
+            : '';
+        messages.push({
+          role: 'user',
+          content: `章节标题：${activeChapter.title}${prevTail}\n\n【本场剧情细纲与指令】\n${userPrompt.trim()}`,
+        });
+      }
     }
 
     return messages;
@@ -1048,10 +1127,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const handleGenerate = async (mode: 'write' | 'continue' = 'write') => {
     if (isStreaming || !activeChapter || !novel) return;
+    const isShort = novel.workMode === 'short';
 
     const promptText = activeChapter.prompt.trim();
     if (mode === 'write' && !promptText) {
-      setErrorMsg('请先输入本章剧情细纲或场次指令。');
+      setErrorMsg(isShort ? '请先输入短篇故事梗概或写作要求。' : '请先输入本章剧情细纲或场次指令。');
       promptRef.current?.focus();
       return;
     }
@@ -1060,9 +1140,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setIsStreaming(true);
     setLiveTokens(0);
 
-    // Fetch lightweight cross-chapter historical prose snippets before streaming
+    // Fetch lightweight cross-chapter historical prose snippets before streaming (long serialized mode only)
     let retrieved: RetrievedSnippet[] = [];
-    if (novel.injectIntoPrompt && params.enableMemoryRetrieval && activeChapter.number > 1) {
+    if (!isShort && novel.injectIntoPrompt && params.enableMemoryRetrieval && activeChapter.number > 1) {
       try {
         const ret = await api.retrieveContext(novel.id, {
           currentChapterNumber: activeChapter.number,
@@ -1128,7 +1208,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const effectiveSceneWords = params.targetWords >= 4000 ? 2500 : params.targetWords;
+    const effectiveSceneWords = isShort
+      ? params.targetWords
+      : params.targetWords >= 4000
+        ? 2500
+        : params.targetWords;
     const estimatedMaxTokens = Math.min(
       8192,
       Math.round(effectiveSceneWords * 1.45) + (params.enableThinking ? 1400 : 400)
@@ -1193,7 +1277,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         const finishedCh: Chapter = updatedChSnapshot;
         const newLen = countProseChars(finishedCh.content);
         const prevArchivedLen = Number(finishedCh.archivedContentLen || 0);
-        if (novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
+        if (!isShort && novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
           void extractChapterMemory(finishedCh, { silent: true });
         }
         if (novel?.autoCritic && newLen >= 300) {
@@ -1602,10 +1686,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const handleCopyProse = async () => {
     if (!activeChapter?.content.trim()) return;
+    const isShort = novel?.workMode === 'short';
+    const heading = isShort ? novel?.title || '' : activeChapter.title;
     try {
-      await navigator.clipboard.writeText(`${activeChapter.title}\n\n${activeChapter.content}`);
+      await navigator.clipboard.writeText(heading ? `${heading}\n\n${activeChapter.content}` : activeChapter.content);
       setCopied(true);
-      showToast('已复制本章正文');
+      showToast(isShort ? '已复制短篇正文' : '已复制本章正文');
       setTimeout(() => setCopied(false), 1800);
     } catch {
       showToast('复制失败，请手动复制');
@@ -1614,11 +1700,20 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const handleExportMarkdown = () => {
     if (!novel) return;
-    const md = [
-      `# ${novel.title}`,
-      novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
-      ...chapters.flatMap((c) => [`## ${c.title}`, '', c.content.trim() || '（待撰写）', '']),
-    ].join('\n');
+    const isShort = novel.workMode === 'short';
+    const md = isShort
+      ? [
+          `# ${novel.title}`,
+          novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
+          '',
+          activeChapter?.content.trim() || '（待撰写）',
+          '',
+        ].join('\n')
+      : [
+          `# ${novel.title}`,
+          novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
+          ...chapters.flatMap((c) => [`## ${c.title}`, '', c.content.trim() || '（待撰写）', '']),
+        ].join('\n');
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1626,7 +1721,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     a.download = `${novel.title || 'edda-novel'}.md`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('已导出 Markdown 全书稿件');
+    showToast(isShort ? '已导出短篇 Markdown 稿件' : '已导出 Markdown 全书稿件');
   };
 
   if (loading || !novel || !activeChapter) {
@@ -1637,6 +1732,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     );
   }
 
+  const isShortStory = novel.workMode === 'short';
   const charCount = countProseChars(activeChapter.content);
   const paragraphs = activeChapter.content
     .split(/\n+/)
@@ -1645,7 +1741,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const hasDraft = paragraphs.length > 0;
   const primaryMode: 'write' | 'continue' = hasDraft ? 'continue' : 'write';
   const currentStyleLabel = STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
-  const isLongChapterGoal = params.targetWords >= 4000;
+  const isLongChapterGoal = !isShortStory && params.targetWords >= 4000;
 
   return (
     <div className={`write-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
@@ -1657,8 +1753,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
         />
       )}
 
-      {/* Left Clean Sidebar: Novels + Chapters + 4-Layer Novel Memory */}
-      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label="文稿与四层记忆设定">
+      {/* Left Clean Sidebar: Novels + Mode Switch + (Optional Chapters) + Story Memory */}
+      <aside className={`sidebar ${mobileSidebarOpen ? 'is-mobile-open' : ''}`} aria-label={isShortStory ? '短篇文稿与设定' : '文稿与四层记忆设定'}>
         <div className="sidebar-subtop">
           <span className="side-title">
             我的文稿{novels.length > 1 ? ` · ${novels.length}` : ''}
@@ -1667,12 +1763,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
             <button
               type="button"
               className="link-btn"
-              onClick={handleCreateNovel}
+              onClick={() => handleCreateNovel(isShortStory ? 'short' : 'long')}
               disabled={novelActionBusy || isStreaming}
-              title="新增一部空白文稿（独立章节与四层记忆，方便测试不同风格）"
+              title={isShortStory ? '新增一篇独立短篇文稿' : '新增一部空白文稿（独立章节与四层记忆，方便测试不同风格）'}
             >
               <Plus size={12} style={{ verticalAlign: -1, marginRight: 2 }} />
-              新文稿
+              {isShortStory ? '新短篇' : '新文稿'}
             </button>
             <button
               type="button"
@@ -1699,8 +1795,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
               id="book-title"
               className="book-input"
               value={novel.title}
-              onChange={(e) => updateNovelField({ title: e.target.value })}
-              placeholder="输入作品名…"
+              onChange={(e) => {
+                const nextTitle = e.target.value;
+                updateNovelField({ title: nextTitle });
+                if (isShortStory) updateActiveChapter({ title: nextTitle });
+              }}
+              placeholder={isShortStory ? '输入短篇标题…' : '输入作品名…'}
             />
             <button
               type="button"
@@ -1709,9 +1809,28 @@ export const WriteView: React.FC<WriteViewProps> = ({
               aria-expanded={novelMenuOpen}
               aria-haspopup="listbox"
               aria-label="切换或管理文稿"
-              title="切换文稿 / 新增文稿"
+              title="切换文稿 / 新建长篇或短篇"
             >
               <CaretDown size={13} />
+            </button>
+          </div>
+
+          <div className="segmented work-mode-switch" role="group" aria-label="创作体裁">
+            <button
+              type="button"
+              className={`segmented-item ${!isShortStory ? 'is-active' : ''}`}
+              onClick={() => handleToggleWorkMode('long')}
+              disabled={isStreaming}
+            >
+              长篇连载
+            </button>
+            <button
+              type="button"
+              className={`segmented-item ${isShortStory ? 'is-active' : ''}`}
+              onClick={() => handleToggleWorkMode('short')}
+              disabled={isStreaming}
+            >
+              短篇小说
             </button>
           </div>
 
@@ -1723,6 +1842,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
               <div className="popover-list">
                 {novels.map((item) => {
                   const isAct = item.id === novel.id;
+                  const itemShort = item.workMode === 'short';
                   return (
                     <div
                       key={item.id}
@@ -1739,7 +1859,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       }}
                     >
                       <div className="option-top">
-                        <span className="novel-option-title">{item.title || '未命名长篇'}</span>
+                        <span className="novel-option-title">{item.title || (itemShort ? '未命名短篇' : '未命名长篇')}</span>
                         <div className="novel-option-right">
                           {isAct && <Check size={13} />}
                           {novels.length > 1 && (
@@ -1756,85 +1876,100 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         </div>
                       </div>
                       <span className="option-desc mono">
-                        {item.chapterCount} 章 · {item.totalChars.toLocaleString()} 字
+                        {itemShort
+                          ? `短篇 · ${item.totalChars.toLocaleString()} 字`
+                          : `长篇 · ${item.chapterCount} 章 · ${item.totalChars.toLocaleString()} 字`}
                       </span>
                     </div>
                   );
                 })}
               </div>
-              <button
-                type="button"
-                className="popover-footer-action"
-                onClick={handleCreateNovel}
-                disabled={novelActionBusy || isStreaming}
-              >
-                <Plus size={13} />
-                <span>新增文稿</span>
-              </button>
+              <div className="popover-footer-split">
+                <button
+                  type="button"
+                  className="popover-footer-action"
+                  onClick={() => handleCreateNovel('long')}
+                  disabled={novelActionBusy || isStreaming}
+                >
+                  <Plus size={13} />
+                  <span>新建长篇</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-footer-action"
+                  onClick={() => handleCreateNovel('short')}
+                  disabled={novelActionBusy || isStreaming}
+                >
+                  <Plus size={13} />
+                  <span>新建短篇</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
 
         <div className="sidebar-scroll">
+          {!isShortStory && (
+            <div className="side-section">
+              <div className="side-head">
+                <h2 className="side-title">章节目录</h2>
+                <button type="button" className="link-btn" onClick={handleAddChapter}>
+                  <Plus size={12} style={{ verticalAlign: -1, marginRight: 2 }} />
+                  新章
+                </button>
+              </div>
+
+              <div className="chapter-list" role="list">
+                {chapters.map((ch) => {
+                  const isAct = ch.id === activeChapter.id;
+                  const words = countProseChars(ch.content);
+                  return (
+                    <div
+                      key={ch.id}
+                      role="listitem"
+                      tabIndex={0}
+                      className={`chapter-item ${isAct ? 'is-active' : ''}`}
+                      onClick={() => handleSelectChapter(ch.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectChapter(ch.id);
+                        }
+                      }}
+                    >
+                      <div className="chapter-item-left">
+                        <span className="chapter-num">{String(ch.number).padStart(2, '0')}</span>
+                        <span className="chapter-label">{ch.title}</span>
+                      </div>
+                      <div className="chapter-item-right">
+                        {words > 0 && <span className="chapter-words">{words}</span>}
+                        {chapters.length > 1 && (
+                          <button
+                            type="button"
+                            className="chapter-delete"
+                            onClick={(e) => handleDeleteChapter(ch.id, e)}
+                            aria-label={`删除${ch.title}`}
+                          >
+                            <Trash size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Story Settings / 4-Layer Memory */}
           <div className="side-section">
             <div className="side-head">
-              <h2 className="side-title">章节目录</h2>
-              <button type="button" className="link-btn" onClick={handleAddChapter}>
-                <Plus size={12} style={{ verticalAlign: -1, marginRight: 2 }} />
-                新章
-              </button>
-            </div>
-
-            <div className="chapter-list" role="list">
-              {chapters.map((ch) => {
-                const isAct = ch.id === activeChapter.id;
-                const words = countProseChars(ch.content);
-                return (
-                  <div
-                    key={ch.id}
-                    role="listitem"
-                    tabIndex={0}
-                    className={`chapter-item ${isAct ? 'is-active' : ''}`}
-                    onClick={() => handleSelectChapter(ch.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleSelectChapter(ch.id);
-                      }
-                    }}
-                  >
-                    <div className="chapter-item-left">
-                      <span className="chapter-num">{String(ch.number).padStart(2, '0')}</span>
-                      <span className="chapter-label">{ch.title}</span>
-                    </div>
-                    <div className="chapter-item-right">
-                      {words > 0 && <span className="chapter-words">{words}</span>}
-                      {chapters.length > 1 && (
-                        <button
-                          type="button"
-                          className="chapter-delete"
-                          onClick={(e) => handleDeleteChapter(ch.id, e)}
-                          aria-label={`删除${ch.title}`}
-                        >
-                          <Trash size={13} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 4-Layer Story Memory */}
-          <div className="side-section">
-            <div className="side-head">
-              <h2 className="side-title">四层长篇记忆</h2>
+              <h2 className="side-title">{isShortStory ? '短篇设定' : '四层长篇记忆'}</h2>
             </div>
 
             <div className="bible-card">
               <label className="bible-toggle">
-                <span>自动注入长篇记忆</span>
+                <span>{isShortStory ? '自动注入短篇设定' : '自动注入长篇记忆'}</span>
                 <input
                   type="checkbox"
                   checked={novel.injectIntoPrompt}
@@ -1842,55 +1977,74 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 />
               </label>
 
-              <div className="segmented memory-tabs-5" style={{ marginBottom: 10 }}>
-                <button
-                  type="button"
-                  className={`segmented-item ${memoryTab === 'theme' ? 'is-active' : ''}`}
-                  onClick={() => setMemoryTab('theme')}
-                >
-                  主旨
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-item ${memoryTab === 'roadmap' ? 'is-active' : ''}`}
-                  onClick={() => setMemoryTab('roadmap')}
-                >
-                  路线
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-item ${memoryTab === 'chars' ? 'is-active' : ''}`}
-                  onClick={() => setMemoryTab('chars')}
-                >
-                  角色
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-item ${memoryTab === 'foreshadow' ? 'is-active' : ''}`}
-                  onClick={() => setMemoryTab('foreshadow')}
-                >
-                  伏笔
-                  {(novel.foreshadowingItems || []).some(
-                    (f) =>
-                      (f.status === 'open' || f.status === 'reinforced') &&
-                      f.targetChapter !== null &&
-                      f.targetChapter <= activeChapter.number
-                  ) && <span className="status-dot status-dot--warn" style={{ marginLeft: 3 }} />}
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-item ${memoryTab === 'ledger' ? 'is-active' : ''}`}
-                  onClick={() => setMemoryTab('ledger')}
-                >
-                  账本
-                </button>
-              </div>
+              {isShortStory ? (
+                <div className="segmented" style={{ marginBottom: 10 }}>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'theme' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('theme')}
+                  >
+                    主旨与背景
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'chars' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('chars')}
+                  >
+                    角色
+                  </button>
+                </div>
+              ) : (
+                <div className="segmented memory-tabs-5" style={{ marginBottom: 10 }}>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'theme' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('theme')}
+                  >
+                    主旨
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'roadmap' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('roadmap')}
+                  >
+                    路线
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'chars' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('chars')}
+                  >
+                    角色
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'foreshadow' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('foreshadow')}
+                  >
+                    伏笔
+                    {(novel.foreshadowingItems || []).some(
+                      (f) =>
+                        (f.status === 'open' || f.status === 'reinforced') &&
+                        f.targetChapter !== null &&
+                        f.targetChapter <= activeChapter.number
+                    ) && <span className="status-dot status-dot--warn" style={{ marginLeft: 3 }} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-item ${memoryTab === 'ledger' ? 'is-active' : ''}`}
+                    onClick={() => setMemoryTab('ledger')}
+                  >
+                    账本
+                  </button>
+                </div>
+              )}
 
               {memoryTab === 'theme' && (
                 <div className="form-stack">
                   <div className="field-group">
                     <label className="field-label" htmlFor="bible-theme">
-                      全书主旨与不可违背底线（每次置顶）
+                      {isShortStory ? '故事主旨与创作底线（可选）' : '全书主旨与不可违背底线（每次置顶）'}
                     </label>
                     <textarea
                       id="bible-theme"
@@ -1915,14 +2069,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     />
                   </div>
                   <div className="bible-auto-box">
-                    <label className="bible-toggle" style={{ marginBottom: 4 }}>
-                      <span>写完 / 切章自动归档账本</span>
-                      <input
-                        type="checkbox"
-                        checked={novel.autoArchive !== false}
-                        onChange={(e) => updateNovelField({ autoArchive: e.target.checked })}
-                      />
-                    </label>
+                    {!isShortStory && (
+                      <label className="bible-toggle" style={{ marginBottom: 4 }}>
+                        <span>写完 / 切章自动归档账本</span>
+                        <input
+                          type="checkbox"
+                          checked={novel.autoArchive !== false}
+                          onChange={(e) => updateNovelField({ autoArchive: e.target.checked })}
+                        />
+                      </label>
+                    )}
                     <label className="bible-toggle" style={{ marginBottom: 0 }}>
                       <span>生成后自动防穿帮审校</span>
                       <input
@@ -1940,7 +2096,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 </div>
               )}
 
-              {memoryTab === 'roadmap' && (
+              {!isShortStory && memoryTab === 'roadmap' && (
                 <div className="form-stack">
                   <div className="field-label-row">
                     <span className="field-label">10 章分章路线图</span>
@@ -2057,7 +2213,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 </div>
               )}
 
-              {memoryTab === 'foreshadow' && (
+              {!isShortStory && memoryTab === 'foreshadow' && (
                 <div className="form-stack">
                   <div className="field-label-row">
                     <span className="field-label">
@@ -2227,7 +2383,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 </div>
               )}
 
-              {memoryTab === 'ledger' && (
+              {!isShortStory && memoryTab === 'ledger' && (
                 <div className="form-stack">
                   <div className="field-label-row">
                     <span className="field-label">第 {activeChapter.number} 章事件账本</span>
@@ -2472,14 +2628,22 @@ export const WriteView: React.FC<WriteViewProps> = ({
           <div className="reader-inner">
             <div className="chapter-top">
               <label className="sr-only" htmlFor="chapter-title">
-                章节标题
+                {isShortStory ? '短篇标题' : '章节标题'}
               </label>
               <input
                 id="chapter-title"
                 className="chapter-title-input"
-                value={activeChapter.title}
-                onChange={(e) => updateActiveChapter({ title: e.target.value })}
-                placeholder="输入章节标题…"
+                value={isShortStory ? novel.title : activeChapter.title}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (isShortStory) {
+                    updateNovelField({ title: val });
+                    updateActiveChapter({ title: val });
+                  } else {
+                    updateActiveChapter({ title: val });
+                  }
+                }}
+                placeholder={isShortStory ? '输入短篇小说标题…' : '输入章节标题…'}
               />
               <div className="chapter-meta">
                 {charCount > 0 && (
@@ -2559,7 +2723,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
             ) : (
               <section className="empty-state">
                 <p className="empty-desc">
-                  在下方输入本章剧情细纲或场次指令即可开始生成。写长篇（每章 6000–8000 字）可在左侧按需填写「主旨」与「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章后点「归档本章记忆」同步账本与角色状态。
+                  {isShortStory
+                    ? '短篇模式：直接在下方输入故事梗概、核心冲突与写作要求即可一次生成完整短篇；如需加长篇幅，也可点「继续往下写」无缝续写至结局。'
+                    : '在下方输入本章剧情细纲或场次指令即可开始生成。写长篇（每章 6000–8000 字）可在左侧按需填写「主旨」与「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章后点「归档本章记忆」同步账本与角色状态。'}
                 </p>
               </section>
             )}
@@ -2569,14 +2735,14 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 <div className="toolbar-group">
                   <button type="button" className="btn" onClick={() => handleGenerate('continue')}>
                     <Sparkle size={14} />
-                    顺接下一场
+                    {isShortStory ? '继续往下写' : '顺接下一场'}
                   </button>
                   <button
                     type="button"
                     className="btn btn--ghost"
                     onClick={() => handleGenerate('write')}
                   >
-                    重写本章
+                    {isShortStory ? '重新生成' : '重写本章'}
                   </button>
                 </div>
                 <div className="toolbar-group">
@@ -2589,20 +2755,22 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     className="btn btn--ghost"
                     onClick={() => runConsistencyCritic(activeChapter, { silent: false })}
                     disabled={isCritiquing}
-                    title="对照主旨、禁区、角色卡、伏笔与前序账本检查 5 类硬穿帮"
+                    title={isShortStory ? '对照短篇设定与人物卡检查逻辑与细节穿帮' : '对照主旨、禁区、角色卡、伏笔与前序账本检查 5 类硬穿帮'}
                   >
                     <ShieldCheck size={14} />
                     {isCritiquing ? '审校中…' : '防穿帮审校'}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost"
-                    onClick={handleExtractChapterMemory}
-                    disabled={isSummarizing}
-                  >
-                    <BookOpenText size={14} />
-                    {isSummarizing ? '归档中…' : '归档本章记忆'}
-                  </button>
+                  {!isShortStory && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={handleExtractChapterMemory}
+                      disabled={isSummarizing}
+                    >
+                      <BookOpenText size={14} />
+                      {isSummarizing ? '归档中…' : '归档本章记忆'}
+                    </button>
+                  )}
                   <button type="button" className="btn btn--ghost" onClick={handleExportMarkdown}>
                     <DownloadSimple size={14} />
                     导出
@@ -2691,8 +2859,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
               }}
               placeholder={
                 hasDraft
-                  ? '输入下一场戏的剧情走向，点击续写（⌘/Ctrl + Enter）；留空将顺接当前文风继续写…'
-                  : '输入本场剧情细纲、冲突推进与出场人物提示…（⌘/Ctrl + Enter 开始生成）'
+                  ? isShortStory
+                    ? '输入接下来的情节走向，点击继续往下写（⌘/Ctrl + Enter）；留空将顺接当前文风自然收束…'
+                    : '输入下一场戏的剧情走向，点击续写（⌘/Ctrl + Enter）；留空将顺接当前文风继续写…'
+                  : isShortStory
+                    ? '输入短篇故事梗概、核心冲突、人物与氛围要求…（⌘/Ctrl + Enter 直接生成完整短篇）'
+                    : '输入本场剧情细纲、冲突推进与出场人物提示…（⌘/Ctrl + Enter 开始生成）'
               }
               disabled={isStreaming}
             />
@@ -2839,7 +3011,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                           >
                             <div className="option-top">
                               <span className="tabular">
-                                {w} 字{w >= 6000 ? '（分场）' : ''}
+                                {w} 字{!isShortStory && w >= 6000 ? '（分场）' : ''}
                               </span>
                               {params.targetWords === w && <Check size={13} />}
                             </div>
@@ -2888,7 +3060,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     className="send-btn"
                     onClick={() => handleGenerate(primaryMode)}
                   >
-                    <span>{hasDraft ? '续写下一场' : '生成'}</span>
+                    <span>{hasDraft ? (isShortStory ? '继续往下写' : '续写下一场') : isShortStory ? '生成短篇' : '生成'}</span>
                     <ArrowUp size={14} weight="bold" />
                   </button>
                 )}

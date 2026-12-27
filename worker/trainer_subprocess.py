@@ -44,6 +44,7 @@ def main() -> None:
     threading.Thread(target=watch_stop, daemon=True).start()
 
     try:
+        resume_dir_raw = job.get("resumeAdapterDir")
         result = run_training(
             run_id=str(job["runId"]),
             dataset_path=Path(job["datasetPath"]),
@@ -54,6 +55,9 @@ def main() -> None:
             output_dir=Path(job["outputDir"]),
             emit=emit_event,
             stop_event=stop_event,
+            resume_adapter_dir=Path(resume_dir_raw) if resume_dir_raw else None,
+            resume_artifact_type=str(job.get("resumeArtifactType") or "") or None,
+            resume_adapter_name=str(job.get("resumeAdapterName") or "") or None,
         )
         emit_event({"type": "_subproc_result", "ok": True, "result": result})
     except Exception as exc:

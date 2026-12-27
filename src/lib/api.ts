@@ -10,6 +10,7 @@ import type {
   GpuWorker,
   ModelsResponse,
   NovelSummary,
+  NovelWorkMode,
   NovelWorkspace,
   RetrievedSnippet,
   RunDetailResponse,
@@ -73,6 +74,7 @@ export const api = {
     ),
   createNovel: (payload?: {
     title?: string;
+    workMode?: NovelWorkMode;
     theme?: string;
     worldSetting?: string;
     modelId?: string;
@@ -244,6 +246,7 @@ export const api = {
     name: string;
     baseModel: string;
     trainMethod: TrainMethod;
+    resumeFromAdapterId?: string;
     config: TrainingConfig;
   }) => request<{ run: TrainingRun }>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   runDetail: (id: string) => request<RunDetailResponse>(`/api/runs/${id}`),

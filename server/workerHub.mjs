@@ -419,6 +419,9 @@ class WorkerHub {
             createdAdapter = db.prepare('SELECT * FROM lora_adapters WHERE id = ?').get(existingAdapter.id);
           } else {
             const adapterId = `lora_${crypto.randomBytes(6).toString('hex')}`;
+            const notesText = run.resume_adapter_name
+              ? `基于「${run.resume_adapter_name}」继续训练 · 语料 ${run.dataset_name}`
+              : `Trained on ${run.dataset_name}`;
             db.prepare(
               `INSERT INTO lora_adapters
                (id, user_id, run_id, name, adapter_key, base_model, artifact_type, train_method, storage_type, storage_uri, is_shared, notes, final_loss, size_mb, created_at)
@@ -434,7 +437,7 @@ class WorkerHub {
               trainMethod,
               String(msg.storageType || 'local'),
               String(msg.storageUri),
-              `Trained on ${run.dataset_name}`,
+              notesText,
               finalLoss,
               sizeMb,
               now
@@ -733,6 +736,37 @@ class WorkerHub {
     const adapterKey = `edda_${nextRun.id.replace(/^run_/, '')}`;
     const parsedConfig = JSON.parse(nextRun.config_json || '{}');
 
+    let resumeAdapter = null;
+    if (nextRun.resume_adapter_id) {
+      const parent = db
+        .prepare('SELECT * FROM lora_adapters WHERE id = ? OR adapter_key = ?')
+        .get(nextRun.resume_adapter_id, nextRun.resume_adapter_id);
+      if (!parent) {
+        worker.activeRunId = null;
+        worker.activeRunUserId = null;
+        worker.activeRunOwnerName = null;
+        worker.status = 'idle';
+        const errMsg = '要继续训练的源模型版本已不存在，无法启动任务';
+        db.prepare("UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ? WHERE id = ?").run(
+          errMsg,
+          Date.now(),
+          nextRun.id
+        );
+        this.broadcastToAll('run_update', { runId: nextRun.id, status: 'failed', errorMsg: errMsg });
+        this.broadcastWorkersToAll();
+        return;
+      }
+      resumeAdapter = {
+        id: parent.id,
+        name: parent.name,
+        adapterKey: parent.adapter_key,
+        baseModel: parent.base_model,
+        artifactType: parent.artifact_type || 'lora',
+        storageType: parent.storage_type,
+        storageUri: parent.storage_uri,
+      };
+    }
+
     worker.ws.send(
       JSON.stringify({
         type: 'train_start',
@@ -742,6 +776,7 @@ class WorkerHub {
         baseModel: nextRun.base_model,
         trainMethod: nextRun.train_method || parsedConfig.trainMethod || 'sft_lora',
         adapterKey,
+        resumeAdapter,
         config: parsedConfig,
         storageConfig,
       })
