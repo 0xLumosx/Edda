@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowRight,
   ArrowUp,
   ArrowsClockwise,
   BookOpenText,
@@ -23,7 +22,6 @@ import {
 } from '@phosphor-icons/react';
 import {
   DEFAULT_BASE_MODEL,
-  SAMPLE_PROMPTS,
   STYLE_PRESETS,
   TARGET_WORD_OPTIONS,
 } from '../data/presets';
@@ -37,7 +35,6 @@ import type {
   ModelsResponse,
   NovelWorkspace,
   RetrievedSnippet,
-  SamplePrompt,
   WritingParams,
 } from '../types';
 
@@ -401,28 +398,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
     }
   };
 
-  const handleApplySample = (sample: SamplePrompt) => {
-    if (!novel || !activeChapter) return;
-    updateNovelField({
-      title: novel.title === '未命名长篇' ? sample.chapterTitle : novel.title,
-      theme: sample.theme,
-      worldSetting: sample.worldSetting,
-      characters: sample.characters,
-      characterCards: sample.characterCards,
-      recap: sample.recap,
-    });
-    setParams((prev) => ({ ...prev, styleId: sample.styleId }));
-    updateActiveChapter(
-      {
-        title: `第${activeChapter.number}章　${sample.chapterTitle}`,
-        prompt: sample.prompt,
-      },
-      true
-    );
-    promptRef.current?.focus();
-    showToast(`已载入「${sample.chapterTitle}」四层设定与细纲`);
-  };
-
   const buildMessages = (
     userPrompt: string,
     mode: 'write' | 'continue',
@@ -463,7 +438,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       if (novel.worldSetting.trim()) {
         loreBlocks.push(`【世界观与时代基调】\n${novel.worldSetting.trim()}`);
       }
-      // Layer 2: Structured Character State Cards
+      // Layer 2: Structured Character State Cards (only visible cards)
       const validCards = (novel.characterCards || []).filter((c) => c.name.trim());
       if (validCards.length > 0) {
         const cardLines = validCards.map((c) => {
@@ -477,11 +452,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
           return `- ${segs.join('｜')}`;
         });
         loreBlocks.push(`【角色状态卡】\n${cardLines.join('\n')}`);
-      } else if (novel.characters.trim()) {
-        loreBlocks.push(`【核心人物设定】\n${novel.characters.trim()}`);
       }
 
-      // Layer 3: Per-chapter Chronological Event Ledger & Foreshadowing
+      // Layer 3: Per-chapter Chronological Event Ledger & Foreshadowing (archived chapters only)
       if (earlierChaptersWithLedger.length > 0) {
         const ledgerLines = earlierChaptersWithLedger.map((c) => {
           const sum = c.summary?.trim() ? c.summary.trim() : '';
@@ -489,8 +462,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
           return `[第${c.number}章 ${c.title}] ${sum}${fore}`;
         });
         loreBlocks.push(`【前序事件账本与伏笔】\n${ledgerLines.join('\n')}`);
-      } else if (novel.recap.trim()) {
-        loreBlocks.push(`【前情提要】\n${novel.recap.trim()}`);
       }
 
       // Layer 4: Cross-chapter retrieved historical prose snippets
@@ -539,7 +510,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
     const promptText = activeChapter.prompt.trim();
     if (mode === 'write' && !promptText) {
-      setErrorMsg('请先输入本章剧情细纲或场次指令，或点击上方示例开篇试写。');
+      setErrorMsg('请先输入本章剧情细纲或场次指令。');
       promptRef.current?.focus();
       return;
     }
@@ -1411,30 +1382,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
             ) : (
               <section className="empty-state">
                 <p className="empty-desc">
-                  写长篇（每章 6000–8000 字）建议先在左侧填好「主旨」和「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章点一次「归档本章记忆」同步账本与角色动态。
+                  在下方输入本章剧情细纲或场次指令即可开始生成。写长篇（每章 6000–8000 字）可在左侧按需填写「主旨」与「角色卡」，按 1800–2500 字/场分 3–4 次续写，写完本章后点「归档本章记忆」同步账本与角色状态。
                 </p>
-                <div className="starter-list">
-                  {SAMPLE_PROMPTS.map((sp) => (
-                    <button
-                      key={sp.id}
-                      type="button"
-                      className="starter-item"
-                      onClick={() => handleApplySample(sp)}
-                    >
-                      <div className="starter-main">
-                        <div className="starter-title-row">
-                          <span className="starter-title">{sp.chapterTitle}</span>
-                          <span className="starter-genre">{sp.genre}</span>
-                        </div>
-                        <span className="starter-prompt">{sp.prompt}</span>
-                      </div>
-                      <span className="starter-arrow">
-                        载入
-                        <ArrowRight size={13} />
-                      </span>
-                    </button>
-                  ))}
-                </div>
               </section>
             )}
 

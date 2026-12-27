@@ -487,9 +487,9 @@ const server = http.createServer(async (req, res) => {
             title: novel.title,
             theme: novel.theme || '',
             worldSetting: novel.world_setting,
-            characters: novel.characters,
+            characters: '',
             characterCards: safeParseJson(novel.character_cards_json || '[]', []),
-            recap: novel.recap,
+            recap: '',
             injectIntoPrompt: Boolean(novel.inject_into_prompt),
             updatedAt: novel.updated_at,
           },
@@ -517,9 +517,9 @@ const server = http.createServer(async (req, res) => {
           String(body.title ?? existing.title ?? '未命名长篇'),
           String(body.theme ?? existing.theme ?? ''),
           String(body.worldSetting ?? existing.world_setting ?? ''),
-          String(body.characters ?? existing.characters ?? ''),
+          '',
           cardsJson,
-          String(body.recap ?? existing.recap ?? ''),
+          '',
           body.injectIntoPrompt === undefined
             ? existing.inject_into_prompt
             : body.injectIntoPrompt

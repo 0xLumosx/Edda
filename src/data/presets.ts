@@ -1,4 +1,4 @@
-import type { SamplePrompt, StylePreset, TrainMethod, TrainingConfig } from '../types';
+import type { StylePreset, TrainMethod, TrainingConfig } from '../types';
 
 export const DEFAULT_BASE_MODEL = 'Qwen/Qwen3-14B';
 
@@ -91,108 +91,6 @@ export const STYLE_PRESETS: StylePreset[] = [
 
 // Scene-sized targets (1800-2500 recommended per scene) + full long-chapter targets (6000-8000)
 export const TARGET_WORD_OPTIONS = [1000, 1800, 2500, 4000, 6000, 8000];
-
-export const SAMPLE_PROMPTS: SamplePrompt[] = [
-  {
-    id: 'fog-harbor',
-    genre: '海港悬疑',
-    chapterTitle: '雾港旧灯',
-    theme: '被掩埋的工业事故与代际沉默：真相从未沉没，只是借着旧物反复回到当事人的后代手里。底线：绝不靠直白说教破案，所有揭露都经由物证与人物克制的失态完成。',
-    worldSetting:
-      '1994年冬，北方衰落的工业雾港“北石埠”。老灯塔已停用七年，城里流传着一艘沉船仍会在大雾夜鸣笛的旧闻。',
-    characters:
-      '林屿：三十岁，前水文站绘图员，寡言细心，右掌留有旧烫伤。\n周伯：老修船棚守棚人，知晓八七年沉船隐情。',
-    characterCards: [
-      {
-        id: 'char_linyu',
-        name: '林屿',
-        coreTraits: '三十岁前水文站绘图员，克制执拗，观察细节远多于开口',
-        speechStyle: '短句直问，极少使用感叹号或情绪化措辞',
-        currentState: '刚整理完亡父遗物，带着写有自己名字的旧船票存根追查真相',
-        relationships: '周伯是父亲旧识，对他既警觉又有所求',
-      },
-      {
-        id: 'char_zhoubo',
-        name: '周伯',
-        coreTraits: '老修船棚守棚人，久经世故，习惯用手中活计遮掩心绪',
-        speechStyle: '北方港口老匠人口吻，回答常绕半拍、话留三分',
-        currentState: '一眼认出船票来历，竭力压住当年开闸沉船的秘密',
-        relationships: '欠林屿父亲一份旧情，不想林屿卷入旧案',
-      },
-    ],
-    recap:
-      '林屿受托整理亡父遗物，在泛黄的航海日志夹层里，摸出一张写有自己姓名、却签发于他出生前两年的船票存根。',
-    prompt:
-      '写林屿在深夜大雾中推开北岸旧修船棚的木门，向正在刮桐油的周伯出示那张异常的船票存根。两人对话克制试探，周伯没有直接回答，而是指向棚外正在异常上涨的寒潮。',
-    styleId: 'minimal-cold',
-  },
-  {
-    id: 'nordic-saga',
-    genre: '冷峻奇幻',
-    chapterTitle: '灰烬颂诗',
-    theme: '铭记与遗忘的代价：维持秩序的誓言往往建立在被刻意抹去的先人罪责之上。底线：保持冷冽寓言感，禁止现代口语和热血套话。',
-    worldSetting:
-      '永冬临近的北境峡湾“霜骨城”，古老的吟游诗人们用刻在桦木板上的诗句维系王国边界的誓约。',
-    characters:
-      '埃里克：年轻的抄诗学徒，能听见木板裂纹中的旧声。\n希尔德：失明的女长老，掌管王室最后三块无字碑。',
-    characterCards: [
-      {
-        id: 'char_erik',
-        name: '埃里克',
-        coreTraits: '敏感警觉的抄诗学徒，对先王律令心存敬畏又忍不住怀疑',
-        speechStyle: '措辞恭谨但常在关键处脱口问出忌讳问题',
-        currentState: '目睹冰湖开裂与火盆自熄，提铜灯赴碑廊报信',
-        relationships: '视希尔德为师长，同时察觉她隐瞒了百年旧誓的缺行',
-      },
-      {
-        id: 'char_hilde',
-        name: '希尔德',
-        coreTraits: '失明的碑廊女长老，沉静威严，靠触觉与余温辨识古老铭文',
-        speechStyle: '简短、带比喻与停顿，从不急于解释',
-        currentState: '预感永冬誓约即将失效，准备把断碑秘密交托给埃里克',
-        relationships: '将埃里克视为唯一能听见裂纹旧声的继承人',
-      },
-    ],
-    recap:
-      '昨夜城外冰湖裂开一道黑缝，守城火盆无风自熄，王廷传令要求在黎明前续完百年前中断的《霜誓诗》。',
-    prompt:
-      '写埃里克提着铜灯走进空荡的碑廊，向失明的希尔德长老汇报冰湖裂开的异象，长老让他亲手触摸那块尚带余温的断碑，引出先王刻意删去的那一行诗句。',
-    styleId: 'poetic-lyrical',
-  },
-  {
-    id: 'rainy-bookshop',
-    genre: '都市志怪',
-    chapterTitle: '旧书借阅卡',
-    theme: '时间借贷与身份错位：每一笔看似偶然的旧物归还，都在向当事人的记忆索要利息。底线：通过器物、纸张与雨夜静谧营造异样，不直接跳脸惊吓。',
-    worldSetting:
-      '南方连绵梅雨季的老城区巷尾，一家只在午夜亮灯的旧书店“拾遗斋”，书页间常夹着无法查证来历的借阅记录。',
-    characters:
-      '沈砚：古籍修复师，对纸张年份极其敏感。\n店主阿迟：总穿着浅灰长衫，说话慢半拍。',
-    characterCards: [
-      {
-        id: 'char_shenyan',
-        name: '沈砚',
-        coreTraits: '专业严谨的古籍修复师，遇异事习惯先用职业眼光验真伪再表态',
-        speechStyle: '条理清晰，冷静追问细节，绝不歇斯底里',
-        currentState: '手中捏着签发于自己出生前三十年的亲笔签名借书卡',
-        relationships: '初次深夜闯入拾遗斋，对阿迟充满疑虑',
-      },
-      {
-        id: 'char_achi',
-        name: '阿迟',
-        coreTraits: '旧书店店主，神情淡泊，似乎早就见过无数次类似访客',
-        speechStyle: '语速缓慢，措辞礼貌疏离，常在平静陈述里抛下钩子',
-        currentState: '正要翻开黑布面总账本，展示上一位归还者的名字',
-        relationships: '知道沈砚与借书卡的旧渊源，但按规矩只透一半',
-      },
-    ],
-    recap:
-      '沈砚避雨闯入拾遗斋，从顶层书架抽出一本民国排印的冷门志怪集，翻开扉页却掉出一张印着自己亲笔签名的借书卡。',
-    prompt:
-      '写沈砚盯着借书卡上比自己出生早三十年的归还日期，质问柜台后擦拭眼镜的阿迟。写出雨水拍窗的窒闷感，以及阿迟打开账本时浮现的第二个熟悉名字。',
-    styleId: 'suspense-noir',
-  },
-];
 
 export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
   trainMethod: 'sft_lora',

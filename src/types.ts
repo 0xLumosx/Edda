@@ -169,19 +169,6 @@ export interface StylePreset {
   instruction: string;
 }
 
-export interface SamplePrompt {
-  id: string;
-  genre: string;
-  chapterTitle: string;
-  theme: string;
-  worldSetting: string;
-  characters: string;
-  characterCards: CharacterCard[];
-  recap: string;
-  prompt: string;
-  styleId: string;
-}
-
 export interface DatasetCleaningStats {
   enabled: boolean;
   rawChars: number;
