@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS datasets (
   total_chars INTEGER NOT NULL,
   avg_chars INTEGER NOT NULL,
   preview_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -199,6 +200,7 @@ function ensureColumn(table, column, definition) {
 }
 
 // Idempotent incremental migrations for existing SQLite databases
+ensureColumn('datasets', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novels', 'theme', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('novels', 'character_cards_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");

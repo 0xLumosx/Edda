@@ -313,6 +313,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                               </div>
                               <span className="option-meta">
                                 上传者：{ds.ownerName} · {ds.format} · {ds.sampleCount} 条 · 均长 {ds.avgChars} 字
+                                {ds.tags && ds.tags.length > 0 ? ` · #${ds.tags.join(' #')}` : ''}
                               </span>
                             </button>
                           ))}

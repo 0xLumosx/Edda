@@ -182,6 +182,18 @@ export interface SamplePrompt {
   styleId: string;
 }
 
+export interface DatasetCleaningStats {
+  enabled: boolean;
+  rawChars: number;
+  cleanedChars: number;
+  removedChars: number;
+  removedFrontMatterChars: number;
+  removedNoiseChapters: number;
+  removedAuthorNoteLines: number;
+  removedWatermarkLines: number;
+  removedInlineWatermarks: number;
+}
+
 export interface DatasetItem {
   id: string;
   ownerId: string;
@@ -194,6 +206,7 @@ export interface DatasetItem {
   totalChars: number;
   avgChars: number;
   preview: Array<Record<string, unknown>>;
+  tags: string[];
   createdAt: number;
 }
 

@@ -1,15 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  ArrowsClockwise,
   BookOpenText,
   CaretDown,
   CaretLeft,
   CaretRight,
+  CheckCircle,
   DownloadSimple,
   FileText,
   MagicWand,
   MagnifyingGlass,
   Sparkle,
+  Tag,
   Trash,
   UploadSimple,
   WarningCircle,
@@ -17,11 +20,26 @@ import {
 } from '@phosphor-icons/react';
 import { SAMPLE_DPO_JSONL, SAMPLE_NOVEL_JSONL } from '../data/presets';
 import { api } from '../lib/api';
-import type { DatasetContentResponse, DatasetItem } from '../types';
+import type { DatasetCleaningStats, DatasetContentResponse, DatasetItem } from '../types';
 
 interface DatasetsViewProps {
   showToast: (msg: string) => void;
   onStartTrainingWithDataset: (datasetId: string) => void;
+}
+
+type EncodingStatus = 'utf8' | 'converted' | 'non-utf8';
+
+interface QueuedUploadFile {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  ext: string;
+  encodingStatus: EncodingStatus;
+  encodingLabel: string;
+  fallbackCharset: 'gb18030' | 'utf-16le' | 'utf-16be';
+  text: string;
+  previewSnippet: string;
+  rawBytes?: Uint8Array;
 }
 
 const FORMAT_LABELS: Record<string, string> = {
@@ -32,11 +50,175 @@ const FORMAT_LABELS: Record<string, string> = {
   dpo_preference: 'DPO 偏好对',
 };
 
+const SUPPORTED_EXT_RE = /\.(jsonl|json|txt|md)$/i;
+
 function formatDate(ts: number): string {
   const d = new Date(ts);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(
     d.getMinutes()
   ).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function parseTagsInput(raw: string): string[] {
+  const parts = raw.split(/[,，、;；\n]+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of parts) {
+    const clean = p.trim().replace(/^#+/, '').slice(0, 32);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function decodeWithFallbackCharset(bytes: Uint8Array, charset: 'gb18030' | 'utf-16le' | 'utf-16be'): string {
+  try {
+    return new TextDecoder(charset).decode(bytes).replace(/^\uFEFF/, '');
+  } catch {
+    if (charset === 'gb18030') {
+      try {
+        return new TextDecoder('gbk').decode(bytes).replace(/^\uFEFF/, '');
+      } catch {
+        return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+      }
+    }
+    return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+  }
+}
+
+async function inspectFileEncoding(file: File): Promise<QueuedUploadFile> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const extMatch = file.name.match(/(\.[^.]+)$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.txt';
+  const id = `${file.name}_${file.size}_${file.lastModified}_${Math.random().toString(36).slice(2, 6)}`;
+
+  // 1. Check UTF-16 BOMs first
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    const sample = decodeWithFallbackCharset(bytes.subarray(0, 4096), 'utf-16le');
+    return {
+      id,
+      fileName: file.name,
+      sizeBytes: file.size,
+      ext,
+      encodingStatus: 'non-utf8',
+      encodingLabel: '非 UTF-8（UTF-16LE）',
+      fallbackCharset: 'utf-16le',
+      text: '',
+      previewSnippet: sample.slice(0, 140),
+      rawBytes: bytes,
+    };
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const sample = decodeWithFallbackCharset(bytes.subarray(0, 4096), 'utf-16be');
+    return {
+      id,
+      fileName: file.name,
+      sizeBytes: file.size,
+      ext,
+      encodingStatus: 'non-utf8',
+      encodingLabel: '非 UTF-8（UTF-16BE）',
+      fallbackCharset: 'utf-16be',
+      text: '',
+      previewSnippet: sample.slice(0, 140),
+      rawBytes: bytes,
+    };
+  }
+
+  // 2. Check UTF-8 BOM
+  const hasUtf8Bom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+  // 3. Detect NUL bytes in first 4KB (often BOM-less UTF-16 or binary)
+  const probeLen = Math.min(bytes.length, 4096);
+  let evenNuls = 0;
+  let oddNuls = 0;
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) {
+      if (i % 2 === 0) evenNuls += 1;
+      else oddNuls += 1;
+    }
+  }
+  if (evenNuls + oddNuls >= 4) {
+    const charset: 'utf-16le' | 'utf-16be' = oddNuls >= evenNuls ? 'utf-16le' : 'utf-16be';
+    const sample = decodeWithFallbackCharset(bytes.subarray(0, 4096), charset);
+    return {
+      id,
+      fileName: file.name,
+      sizeBytes: file.size,
+      ext,
+      encodingStatus: 'non-utf8',
+      encodingLabel: `非 UTF-8（疑似 ${charset.toUpperCase()}）`,
+      fallbackCharset: charset,
+      text: '',
+      previewSnippet: sample.slice(0, 140),
+      rawBytes: bytes,
+    };
+  }
+
+  // 4. Strict fatal UTF-8 validation across full byte buffer
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '');
+    return {
+      id,
+      fileName: file.name,
+      sizeBytes: file.size,
+      ext,
+      encodingStatus: 'utf8',
+      encodingLabel: hasUtf8Bom ? 'UTF-8 (BOM)' : 'UTF-8',
+      fallbackCharset: 'gb18030',
+      text: decoded,
+      previewSnippet: decoded.slice(0, 140),
+    };
+  } catch {
+    const sample = decodeWithFallbackCharset(bytes.subarray(0, 4096), 'gb18030');
+    return {
+      id,
+      fileName: file.name,
+      sizeBytes: file.size,
+      ext,
+      encodingStatus: 'non-utf8',
+      encodingLabel: '非 UTF-8（疑似 GBK/GB18030）',
+      fallbackCharset: 'gb18030',
+      text: '',
+      previewSnippet: sample.slice(0, 140),
+      rawBytes: bytes,
+    };
+  }
+}
+
+function summarizeCleaningStats(list: DatasetCleaningStats[]): string | null {
+  const active = list.filter((s) => s && s.enabled);
+  if (active.length === 0) return null;
+  const removedChars = active.reduce((acc, s) => acc + (s.removedChars || 0), 0);
+  const frontMatterChars = active.reduce((acc, s) => acc + (s.removedFrontMatterChars || 0), 0);
+  const noiseChapters = active.reduce((acc, s) => acc + (s.removedNoiseChapters || 0), 0);
+  const authorNotes = active.reduce((acc, s) => acc + (s.removedAuthorNoteLines || 0), 0);
+  const watermarks = active.reduce(
+    (acc, s) => acc + (s.removedWatermarkLines || 0) + (s.removedInlineWatermarks || 0),
+    0
+  );
+
+  if (removedChars === 0 && noiseChapters === 0 && authorNotes === 0 && watermarks === 0) {
+    return '自动清洗已执行：原稿本身较干净，未检测到感言、水印或乱码防盗章。';
+  }
+
+  const parts: string[] = [];
+  if (frontMatterChars > 0) parts.push(`书首简介/版权/目录 ${frontMatterChars.toLocaleString()} 字`);
+  if (noiseChapters > 0) parts.push(`感言/请假/防盗乱码章 ${noiseChapters} 章`);
+  if (authorNotes > 0) parts.push(`作者求票/附言 ${authorNotes} 行`);
+  if (watermarks > 0) parts.push(`盗版广告/网址水印 ${watermarks} 处`);
+
+  return `自动清洗共去除 ${removedChars.toLocaleString()} 冗余字符${parts.length > 0 ? `（${parts.join(' · ')}）` : ''}。`;
 }
 
 export const DatasetsView: React.FC<DatasetsViewProps> = ({
@@ -46,14 +228,23 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [activeTagFilter, setActiveTagFilter] = useState<string>('ALL');
 
   const [name, setName] = useState('');
   const [filename, setFilename] = useState('novel_sft.jsonl');
   const [content, setContent] = useState('');
+  const [tagsInput, setTagsInput] = useState('');
+  const [queuedFiles, setQueuedFiles] = useState<QueuedUploadFile[]>([]);
+  const [batchMode, setBatchMode] = useState<'separate' | 'merged'>('separate');
+  const [autoClean, setAutoClean] = useState(true);
   const [splitMode, setSplitMode] = useState<'chapter' | 'length'>('chapter');
   const [chunkChars, setChunkChars] = useState(1800);
   const [overlapChars, setOverlapChars] = useState(150);
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number; fileName: string } | null>(
+    null
+  );
+  const [lastCleanNotice, setLastCleanNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -93,6 +284,44 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   useEffect(() => {
     loadDatasets();
   }, []);
+
+  const parsedTags = useMemo(() => parseTagsInput(tagsInput), [tagsInput]);
+
+  const allTeamTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ds of datasets) {
+      for (const t of ds.tags || []) {
+        counts.set(t, (counts.get(t) || 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [datasets]);
+
+  const filteredDatasets = useMemo(() => {
+    if (activeTagFilter === 'ALL') return datasets;
+    return datasets.filter((ds) => (ds.tags || []).includes(activeTagFilter));
+  }, [datasets, activeTagFilter]);
+
+  useEffect(() => {
+    if (activeTagFilter !== 'ALL' && !allTeamTags.some(([tag]) => tag === activeTagFilter)) {
+      setActiveTagFilter('ALL');
+    }
+  }, [allTeamTags, activeTagFilter]);
+
+  const hasQueuedFiles = queuedFiles.length > 0;
+  const nonUtf8Files = useMemo(
+    () => queuedFiles.filter((f) => f.encodingStatus === 'non-utf8'),
+    [queuedFiles]
+  );
+
+  const allQueuedRawText =
+    hasQueuedFiles && queuedFiles.every((f) => f.ext === '.txt' || f.ext === '.md');
+  const allQueuedJsonl = hasQueuedFiles && queuedFiles.every((f) => f.ext === '.jsonl');
+  const canMergeQueued = queuedFiles.length > 1 && (allQueuedRawText || allQueuedJsonl);
+
+  const hasRawTextInUpload = hasQueuedFiles
+    ? queuedFiles.some((f) => f.ext === '.txt' || f.ext === '.md')
+    : /\.(txt|md)$/i.test(filename);
 
   const loadViewerPage = async (ds: DatasetItem, offset: number, q: string) => {
     setViewerLoading(true);
@@ -164,28 +393,110 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
   };
 
-  const isRawTextFile = /\.(txt|md)$/i.test(filename);
-
-  const handleFileChange = async (file: File | null) => {
-    if (!file) return;
+  const handleFilesSelected = async (fileList: FileList | File[] | null) => {
+    if (!fileList || fileList.length === 0) return;
     setError(null);
+    setLastCleanNotice(null);
+
+    const incoming = Array.from(fileList);
+    const valid = incoming.filter((f) => SUPPORTED_EXT_RE.test(f.name));
+    const skippedCount = incoming.length - valid.length;
+    if (valid.length === 0) {
+      setError('仅支持 .txt / .md / .jsonl / .json 格式的文本语料文件。');
+      return;
+    }
+
     try {
-      const text = await file.text();
-      setFilename(file.name);
-      if (!name.trim()) {
-        setName(file.name.replace(/\.[^.]+$/, ''));
+      const inspected = await Promise.all(valid.map((f) => inspectFileEncoding(f)));
+      setQueuedFiles((prev) => {
+        const existingKeys = new Set(prev.map((p) => `${p.fileName}::${p.sizeBytes}`));
+        const merged = [...prev];
+        for (const item of inspected) {
+          const k = `${item.fileName}::${item.sizeBytes}`;
+          if (!existingKeys.has(k)) {
+            merged.push(item);
+            existingKeys.add(k);
+          }
+        }
+        merged.sort((a, b) => a.fileName.localeCompare(b.fileName, 'zh-CN', { numeric: true }));
+        return merged;
+      });
+      setContent('');
+      if (valid.length === 1 && !name.trim() && queuedFiles.length === 0) {
+        setName(valid[0].name.replace(/\.[^.]+$/, ''));
       }
-      setContent(text);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+
+      const nonUtf8Cnt = inspected.filter((i) => i.encodingStatus === 'non-utf8').length;
+      if (nonUtf8Cnt > 0) {
+        showToast(`检测到 ${nonUtf8Cnt} 个非 UTF-8 文件，请先点击「一键转 UTF-8」后再入库`);
+      } else if (skippedCount > 0) {
+        showToast(`已载入 ${inspected.length} 个 UTF-8 文件（已跳过 ${skippedCount} 个不支持的文件）`);
+      }
     } catch {
-      setError('读取本地文件失败，请确认文件为 UTF-8 文本格式');
+      setError('读取本地文件失败，请确认文件可读。');
     }
   };
 
+  const handleConvertFileToUtf8 = (fileId: string) => {
+    setQueuedFiles((prev) =>
+      prev.map((f) => {
+        if (f.id !== fileId || f.encodingStatus !== 'non-utf8' || !f.rawBytes) return f;
+        const decoded = decodeWithFallbackCharset(f.rawBytes, f.fallbackCharset);
+        return {
+          ...f,
+          encodingStatus: 'converted',
+          encodingLabel: `已转 UTF-8（原 ${f.fallbackCharset.toUpperCase()}）`,
+          text: decoded,
+          previewSnippet: decoded.slice(0, 140),
+          rawBytes: undefined,
+        };
+      })
+    );
+    setError(null);
+  };
+
+  const handleConvertAllToUtf8 = () => {
+    let count = 0;
+    setQueuedFiles((prev) =>
+      prev.map((f) => {
+        if (f.encodingStatus !== 'non-utf8' || !f.rawBytes) return f;
+        count += 1;
+        const decoded = decodeWithFallbackCharset(f.rawBytes, f.fallbackCharset);
+        return {
+          ...f,
+          encodingStatus: 'converted',
+          encodingLabel: `已转 UTF-8（原 ${f.fallbackCharset.toUpperCase()}）`,
+          text: decoded,
+          previewSnippet: decoded.slice(0, 140),
+          rawBytes: undefined,
+        };
+      })
+    );
+    if (count > 0) {
+      setError(null);
+      showToast(`已将 ${count} 个文件转为标准 UTF-8`);
+    }
+  };
+
+  const handleRemoveQueuedFile = (fileId: string) => {
+    setQueuedFiles((prev) => prev.filter((f) => f.id !== fileId));
+  };
+
+  const handleAppendQuickTag = (tag: string) => {
+    const current = parseTagsInput(tagsInput);
+    if (current.some((t) => t.toLowerCase() === tag.toLowerCase())) return;
+    setTagsInput([...current, tag].join(', '));
+  };
+
   const handleLoadBuiltInSample = (kind: 'sft' | 'dpo') => {
+    setQueuedFiles([]);
+    setLastCleanNotice(null);
     if (kind === 'dpo') {
       setName('去AI味偏好对比示例');
       setFilename('sample_novel_dpo.jsonl');
       setContent(SAMPLE_DPO_JSONL);
+      setTagsInput('示例, DPO');
       setError(null);
       showToast('已填入 DPO 偏好对示例（chosen / rejected），点击「入库并校验」即可用于 DPO 微调');
       return;
@@ -193,33 +504,146 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     setName('白描悬疑示例语料');
     setFilename('sample_novel_sft.jsonl');
     setContent(SAMPLE_NOVEL_JSONL);
+    setTagsInput('示例, 白描悬疑');
     setError(null);
     showToast('已填入 12 条中文小说 SFT 示例语料，点击「入库并校验」即可入库');
   };
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!content.trim()) {
-      setError('请先选择文件、粘贴语料，或点击载入示例数据集');
+    setError(null);
+    setLastCleanNotice(null);
+
+    if (!hasQueuedFiles && !content.trim()) {
+      setError('请先选择本地文件（支持多选），或直接粘贴语料 / 载入示例数据集。');
       return;
     }
+
+    if (nonUtf8Files.length > 0) {
+      setError(
+        `有 ${nonUtf8Files.length} 个文件未通过 UTF-8 编码检测（${nonUtf8Files
+          .slice(0, 3)
+          .map((f) => f.fileName)
+          .join('、')}${nonUtf8Files.length > 3 ? ' 等' : ''}）。请先点击「全部一键转 UTF-8」或移除后再上传。`
+      );
+      return;
+    }
+
     setSubmitting(true);
-    setError(null);
+    const createdList: DatasetItem[] = [];
+    const cleanStatsList: DatasetCleaningStats[] = [];
+    const failedMessages: string[] = [];
+
     try {
-      const res = await api.uploadDataset({
-        name: name.trim() || filename.replace(/\.[^.]+$/, '') || '未命名语料',
-        filename,
-        content,
-        chunkOptions: isRawTextFile ? { splitMode, chunkChars, overlapChars } : undefined,
-      });
-      setDatasets((prev) => [res.dataset, ...prev]);
-      setExpandedId(res.dataset.id);
-      setName('');
-      setContent('');
-      showToast(`已入库「${res.dataset.name}」（${res.dataset.sampleCount} 条样本，全员可见）`);
+      const commonChunk = { splitMode, chunkChars, overlapChars };
+      const commonClean = { enabled: autoClean };
+
+      if (!hasQueuedFiles) {
+        const res = await api.uploadDataset({
+          name: name.trim() || filename.replace(/\.[^.]+$/, '') || '未命名语料',
+          filename,
+          content,
+          tags: parsedTags,
+          chunkOptions: /\.(txt|md)$/i.test(filename) ? commonChunk : undefined,
+          cleanOptions: /\.(txt|md)$/i.test(filename) ? commonClean : undefined,
+        });
+        createdList.push(res.dataset);
+        if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
+      } else if (queuedFiles.length === 1) {
+        const f = queuedFiles[0];
+        const isRaw = f.ext === '.txt' || f.ext === '.md';
+        setUploadProgress({ current: 1, total: 1, fileName: f.fileName });
+        const res = await api.uploadDataset({
+          name: name.trim() || f.fileName.replace(/\.[^.]+$/, '') || '未命名语料',
+          filename: f.fileName,
+          content: f.text,
+          tags: parsedTags,
+          chunkOptions: isRaw ? commonChunk : undefined,
+          cleanOptions: isRaw ? commonClean : undefined,
+        });
+        createdList.push(res.dataset);
+        if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
+      } else if (batchMode === 'merged' && canMergeQueued) {
+        setUploadProgress({
+          current: 1,
+          total: 1,
+          fileName: `合并 ${queuedFiles.length} 个文件`,
+        });
+        const mergedExt = allQueuedJsonl ? '.jsonl' : '.txt';
+        const mergedContent = allQueuedJsonl
+          ? queuedFiles.map((f) => f.text.trim()).filter(Boolean).join('\n')
+          : queuedFiles.map((f) => f.text.trim()).filter(Boolean).join('\n\n');
+        const defaultMergedName =
+          name.trim() ||
+          `${queuedFiles[0].fileName.replace(/\.[^.]+$/, '')} 等 ${queuedFiles.length} 份合集`;
+        const res = await api.uploadDataset({
+          name: defaultMergedName,
+          filename: `merged_batch${mergedExt}`,
+          content: mergedContent,
+          tags: parsedTags,
+          chunkOptions: allQueuedRawText ? commonChunk : undefined,
+          cleanOptions: allQueuedRawText ? commonClean : undefined,
+        });
+        createdList.push(res.dataset);
+        if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
+      } else {
+        // Upload each file individually with the exact same tags
+        const prefix = name.trim();
+        for (let i = 0; i < queuedFiles.length; i++) {
+          const f = queuedFiles[i];
+          const isRaw = f.ext === '.txt' || f.ext === '.md';
+          const stem = f.fileName.replace(/\.[^.]+$/, '');
+          const dsName = prefix ? `${prefix} · ${stem}` : stem;
+          setUploadProgress({ current: i + 1, total: queuedFiles.length, fileName: f.fileName });
+          try {
+            const res = await api.uploadDataset({
+              name: dsName,
+              filename: f.fileName,
+              content: f.text,
+              tags: parsedTags,
+              chunkOptions: isRaw ? commonChunk : undefined,
+              cleanOptions: isRaw ? commonClean : undefined,
+            });
+            createdList.push(res.dataset);
+            if (res.cleaningStats) cleanStatsList.push(res.cleaningStats);
+          } catch (itemErr: any) {
+            failedMessages.push(`${f.fileName}：${itemErr?.message || '入库失败'}`);
+          }
+        }
+      }
+
+      if (createdList.length > 0) {
+        const newestFirst = [...createdList].reverse();
+        setDatasets((prev) => [...newestFirst, ...prev]);
+        setExpandedId(newestFirst[0].id);
+        const notice = summarizeCleaningStats(cleanStatsList);
+        if (notice) setLastCleanNotice(notice);
+
+        const totalSamples = createdList.reduce((acc, d) => acc + d.sampleCount, 0);
+        const tagSuffix = parsedTags.length > 0 ? ` · 标签：${parsedTags.join(' / ')}` : '';
+        showToast(
+          createdList.length === 1
+            ? `已入库「${createdList[0].name}」（${totalSamples} 条样本${tagSuffix}）`
+            : `批量入库完成：成功 ${createdList.length} 份（共 ${totalSamples} 条样本${tagSuffix}）`
+        );
+
+        if (failedMessages.length === 0) {
+          setQueuedFiles([]);
+          setContent('');
+          setName('');
+        } else {
+          const succeededNames = new Set(createdList.map((d) => d.filename));
+          setQueuedFiles((prev) => prev.filter((f) => !succeededNames.has(f.fileName)));
+        }
+      }
+
+      if (failedMessages.length > 0) {
+        setError(`部分文件入库失败（${failedMessages.length} 份）：${failedMessages.join('；')}`);
+      }
     } catch (err: any) {
       setError(err?.message || '入库校验失败');
     } finally {
+      setUploadProgress(null);
       setSubmitting(false);
     }
   };
@@ -238,6 +662,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
   };
 
+  const totalQueuedBytes = useMemo(
+    () => queuedFiles.reduce((acc, f) => acc + f.sizeBytes, 0),
+    [queuedFiles]
+  );
+
   return (
     <div className="page-scroll">
       <div className="page-container">
@@ -245,7 +674,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           <div>
             <h1 className="page-title">团队数据集仓库</h1>
             <p className="page-desc">
-              所有协作者上传的语料默认全员共享、可全文检索下载并直接用于发起训练；删除权限仅限上传者本人。支持 SFT、DPO 偏好对与纯文本原稿自动切分。
+              支持批量多文件上传、UTF-8 编码自动检测与一键转码、统一标签归类，以及整本小说自动清洗（去简介/目录/版权、感言请假、作者求票、盗版广告水印与防盗乱码章）。
             </p>
           </div>
           <div className="toolbar-group">
@@ -264,8 +693,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           {/* Left: Ingest form */}
           <section className="panel" aria-label="上传与校验数据集">
             <div className="panel-head">
-              <h2 className="panel-title">导入新语料</h2>
-              <span className="panel-meta">.jsonl · .json · .txt · .md</span>
+              <h2 className="panel-title">批量导入与自动清洗</h2>
+              <span className="panel-meta">.txt · .md · .jsonl · .json（支持多选）</span>
             </div>
 
             {error && (
@@ -277,13 +706,32 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </div>
             )}
 
+            {lastCleanNotice && (
+              <div className="clean-summary-card" role="status">
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                  <CheckCircle size={15} style={{ color: 'var(--status-ok)', flexShrink: 0, marginTop: 2 }} />
+                  <span>{lastCleanNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  onClick={() => setLastCleanNotice(null)}
+                  aria-label="关闭清洗提示"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
             <form className="form-stack" onSubmit={handleUpload}>
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept=".jsonl,.json,.txt,.md"
                 className="sr-only"
-                onChange={(e) => handleFileChange(e.target.files?.[0] || null)}
+                onChange={(e) => handleFilesSelected(e.target.files)}
               />
 
               <button
@@ -293,50 +741,231 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  handleFileChange(e.dataTransfer.files?.[0] || null);
+                  handleFilesSelected(e.dataTransfer.files);
                 }}
               >
                 <UploadSimple size={20} style={{ color: 'var(--text-secondary)' }} />
                 <span className="dropzone-title">
-                  {content ? `已载入：${filename}` : '点击选择本地文件，或拖拽到此处'}
+                  {hasQueuedFiles
+                    ? `已加入 ${queuedFiles.length} 个文件（共 ${formatBytes(totalQueuedBytes)}）· 点击可继续追加`
+                    : '点击选择单个或多个本地文件，或批量拖拽到此处'}
                 </span>
                 <span className="dropzone-sub">
-                  支持 Alpaca / ShareGPT / Messages / DPO（prompt+chosen+rejected）或纯文本原稿（上限 25MB）
+                  自动校验每个文件是否为 UTF-8 编码；非 UTF-8（如 GBK/GB18030）支持一键无损转码
                 </span>
               </button>
+
+              {hasQueuedFiles && (
+                <div className="upload-queue">
+                  <div className="upload-queue-head">
+                    <span className="field-label">
+                      待入库队列（{queuedFiles.length} 份 ·{' '}
+                      {nonUtf8Files.length === 0
+                        ? '全部通过 UTF-8 检测'
+                        : `${nonUtf8Files.length} 份非 UTF-8 需先转码`}
+                      ）
+                    </span>
+                    <div className="toolbar-group">
+                      {nonUtf8Files.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                          onClick={handleConvertAllToUtf8}
+                        >
+                          <ArrowsClockwise size={12} />
+                          <span>全部一键转 UTF-8</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setQueuedFiles([])}
+                        disabled={submitting}
+                      >
+                        清空列表
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="upload-queue-list">
+                    {queuedFiles.map((qf) => (
+                      <div key={qf.id} className="upload-file-row">
+                        <div className="upload-file-main">
+                          <span className="upload-file-name" title={qf.fileName}>
+                            {qf.fileName}
+                          </span>
+                          <span className="upload-file-size mono">{formatBytes(qf.sizeBytes)}</span>
+                        </div>
+                        <div className="upload-file-right">
+                          <span
+                            className={`encoding-pill ${
+                              qf.encodingStatus === 'non-utf8'
+                                ? 'encoding-pill--err'
+                                : 'encoding-pill--ok'
+                            }`}
+                          >
+                            {qf.encodingLabel}
+                          </span>
+                          {qf.encodingStatus === 'non-utf8' && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => handleConvertFileToUtf8(qf.id)}
+                            >
+                              转 UTF-8
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={() => handleRemoveQueuedFile(qf.id)}
+                            disabled={submitting}
+                            aria-label={`移除 ${qf.fileName}`}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                        {qf.encodingStatus === 'non-utf8' && qf.previewSnippet && (
+                          <div className="upload-file-snippet">
+                            转码预览：{qf.previewSnippet.replace(/\s+/g, ' ')}…
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {queuedFiles.length > 1 && (
+                    <div style={{ marginTop: 8 }}>
+                      <div className="field-label" style={{ marginBottom: 6 }}>
+                        多文件入库方式（两种方式均统一打上相同标签）
+                      </div>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={`segmented-item ${batchMode === 'separate' ? 'is-active' : ''}`}
+                          onClick={() => setBatchMode('separate')}
+                        >
+                          逐个入库（保留各自文件名 · 同标签）
+                        </button>
+                        <button
+                          type="button"
+                          className={`segmented-item ${batchMode === 'merged' && canMergeQueued ? 'is-active' : ''}`}
+                          disabled={!canMergeQueued}
+                          onClick={() => setBatchMode('merged')}
+                          title={canMergeQueued ? '按文件名自然排序合并为一份训练集' : '仅当队列全为 TXT/MD 或全为 JSONL 时可合并'}
+                        >
+                          合并为 1 份语料
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Shared tags for single or batch upload */}
+              <div className="field-group">
+                <label className="field-label" htmlFor="ds-tags">
+                  统一标签（多个用逗号分隔，批量上传会给本批所有文件打上相同标签）
+                </label>
+                <input
+                  id="ds-tags"
+                  className="minimal-input"
+                  value={tagsInput}
+                  onChange={(e) => setTagsInput(e.target.value)}
+                  placeholder="例如：白描悬疑, 精校原文, 第一卷"
+                />
+                {parsedTags.length > 0 && (
+                  <div className="ds-tag-row" style={{ marginTop: 6 }}>
+                    {parsedTags.map((t) => (
+                      <span key={t} className="ds-tag">
+                        <Tag size={10} />
+                        <span>{t}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {allTeamTags.length > 0 && (
+                  <div className="quick-chip-row" style={{ marginTop: 6 }}>
+                    <span className="panel-meta" style={{ alignSelf: 'center' }}>
+                      常用标签：
+                    </span>
+                    {allTeamTags.slice(0, 8).map(([t]) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className="link-btn"
+                        onClick={() => handleAppendQuickTag(t)}
+                      >
+                        + {t}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               <div className="form-row-2">
                 <div className="field-group">
                   <label className="field-label" htmlFor="ds-name">
-                    数据集名称
+                    {queuedFiles.length > 1 && batchMode === 'separate'
+                      ? '批量命名前缀（可选，留空直接用原文件名）'
+                      : '数据集名称'}
                   </label>
                   <input
                     id="ds-name"
                     className="minimal-input"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="例如：雾港白描文风 v1"
+                    placeholder={
+                      queuedFiles.length > 1 && batchMode === 'separate'
+                        ? '留空则用各自文件名，如：第一卷'
+                        : '例如：雾港白描文风 v1'
+                    }
                   />
                 </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="ds-file">
-                    格式后缀（决定解析方式）
-                  </label>
-                  <input
-                    id="ds-file"
-                    className="minimal-input mono"
-                    value={filename}
-                    onChange={(e) => setFilename(e.target.value)}
-                    placeholder="novel.jsonl 或 novel.txt"
-                  />
-                </div>
+                {!hasQueuedFiles ? (
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="ds-file">
+                      格式后缀（手动粘贴时决定解析方式）
+                    </label>
+                    <input
+                      id="ds-file"
+                      className="minimal-input mono"
+                      value={filename}
+                      onChange={(e) => setFilename(e.target.value)}
+                      placeholder="novel.jsonl 或 novel.txt"
+                    />
+                  </div>
+                ) : (
+                  <div className="field-group">
+                    <label className="field-label">编码检测状态</label>
+                    <div className="minimal-input" style={{ display: 'flex', alignItems: 'center', color: nonUtf8Files.length > 0 ? 'var(--status-error)' : 'var(--status-ok)' }}>
+                      {nonUtf8Files.length > 0
+                        ? `${nonUtf8Files.length} 个文件待转 UTF-8`
+                        : `${queuedFiles.length} 个文件均为合法 UTF-8`}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {isRawTextFile && (
+              {hasRawTextInUpload && (
                 <div className="subpanel">
                   <div className="field-label" style={{ marginBottom: 8 }}>
-                    小说原文自动切分（入库后可一键反向提炼为记忆对齐 SFT）
+                    小说原文自动清洗与切分（入库后可一键反向提炼为记忆对齐 SFT）
                   </div>
+
+                  <label className="check-pill" style={{ display: 'flex', marginBottom: 10, width: '100%' }}>
+                    <input
+                      type="checkbox"
+                      checked={autoClean}
+                      onChange={(e) => setAutoClean(e.target.checked)}
+                    />
+                    <span>
+                      开启自动清洗：去除书首简介/版权页/目录、上架感言/请假条、作者求票话术、盗版广告水印与防盗乱码章
+                    </span>
+                  </label>
+
                   <div className="segmented" style={{ marginBottom: 10 }}>
                     <button
                       type="button"
@@ -388,22 +1017,36 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
               )}
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="ds-content">
-                  内容预览或直接粘贴
-                </label>
-                <textarea
-                  id="ds-content"
-                  className="minimal-textarea mono"
-                  rows={7}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder='{"instruction":"写一段雾港雨夜对话","input":"","output":"..."}'
-                />
-              </div>
+              {!hasQueuedFiles && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="ds-content">
+                    或直接粘贴语料内容
+                  </label>
+                  <textarea
+                    id="ds-content"
+                    className="minimal-textarea mono"
+                    rows={6}
+                    value={content}
+                    onChange={(e) => setContent(e.target.value)}
+                    placeholder='{"instruction":"写一段雾港雨夜对话","input":"","output":"..."}'
+                  />
+                </div>
+              )}
 
-              <button type="submit" className="btn btn--primary" disabled={submitting}>
-                {submitting ? '校验并入库中…' : '入库并校验格式'}
+              <button
+                type="submit"
+                className="btn btn--primary"
+                disabled={submitting || nonUtf8Files.length > 0}
+              >
+                {submitting
+                  ? uploadProgress
+                    ? `正在处理 (${uploadProgress.current}/${uploadProgress.total}) ${uploadProgress.fileName}…`
+                    : '校验、清洗并入库中…'
+                  : hasQueuedFiles && queuedFiles.length > 1
+                    ? batchMode === 'merged' && canMergeQueued
+                      ? `合并 ${queuedFiles.length} 个文件并入库`
+                      : `批量入库 ${queuedFiles.length} 个文件（统一标签）`
+                    : '校验并入库'}
               </button>
             </form>
           </section>
@@ -412,18 +1055,48 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           <section className="panel" aria-label="团队共享数据集列表">
             <div className="panel-head">
               <h2 className="panel-title">全员共享数据集</h2>
-              <span className="panel-meta tabular">{datasets.length} 份</span>
+              <span className="panel-meta tabular">
+                {activeTagFilter === 'ALL'
+                  ? `${datasets.length} 份`
+                  : `${filteredDatasets.length} / ${datasets.length} 份`}
+              </span>
             </div>
+
+            {allTeamTags.length > 0 && (
+              <div className="tag-filter-bar" role="tablist" aria-label="按标签筛选数据集">
+                <button
+                  type="button"
+                  className={`tag-filter-pill ${activeTagFilter === 'ALL' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTagFilter('ALL')}
+                >
+                  全部 ({datasets.length})
+                </button>
+                {allTeamTags.map(([tag, count]) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-filter-pill ${activeTagFilter === tag ? 'is-active' : ''}`}
+                    onClick={() => setActiveTagFilter(tag)}
+                  >
+                    <Tag size={10} />
+                    <span>{tag}</span>
+                    <span className="tabular">({count})</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             {loading ? (
               <div className="empty-inline">正在读取…</div>
-            ) : datasets.length === 0 ? (
+            ) : filteredDatasets.length === 0 ? (
               <div className="empty-inline">
-                团队还没有上传任何语料。可以点击右上角「载入 SFT 示例」或「载入 DPO 示例」快速体验。
+                {datasets.length === 0
+                  ? '团队还没有上传任何语料。可以批量拖入 .txt 小说原稿，或点击右上角载入示例。'
+                  : `标签「${activeTagFilter}」下暂无数据集。`}
               </div>
             ) : (
               <div className="row-list">
-                {datasets.map((ds) => {
+                {filteredDatasets.map((ds) => {
                   const isOpen = expandedId === ds.id;
                   return (
                     <div key={ds.id} className="row-item">
@@ -503,6 +1176,23 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         <span className="mono">{formatDate(ds.createdAt)}</span>
                       </div>
 
+                      {ds.tags && ds.tags.length > 0 && (
+                        <div className="ds-tag-row">
+                          {ds.tags.map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              className={`ds-tag ${activeTagFilter === t ? 'is-active' : ''}`}
+                              onClick={() => setActiveTagFilter(activeTagFilter === t ? 'ALL' : t)}
+                              title={`按标签「${t}」筛选`}
+                            >
+                              <Tag size={10} />
+                              <span>{t}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
                       {isOpen && ds.preview && ds.preview.length > 0 && (
                         <div className="preview-box">
                           {ds.preview.map((rec, idx) => (
@@ -532,6 +1222,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 <span className="panel-meta">
                   上传者：{viewerDs.ownerName} · {FORMAT_LABELS[viewerDs.format] || viewerDs.format} · 共{' '}
                   {viewerDs.sampleCount} 条
+                  {viewerDs.tags?.length ? ` · 标签：${viewerDs.tags.join(' / ')}` : ''}
                 </span>
               </div>
               <div className="toolbar-group">

@@ -107,7 +107,16 @@ function serveStatic(res, pathname) {
     filePath = path.join(DIST_DIR, 'index.html');
   }
   const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  const cacheControl =
+    ext === '.html'
+      ? 'no-cache, no-store, must-revalidate'
+      : pathname.startsWith('/assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache';
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': cacheControl,
+  });
   fs.createReadStream(filePath).pipe(res);
 }
 
@@ -185,6 +194,7 @@ function mapDatasetRow(r, currentUserId) {
     totalChars: r.total_chars,
     avgChars: r.avg_chars,
     preview: safeParseJson(r.preview_json || '[]', []),
+    tags: safeParseJson(r.tags_json || '[]', []),
     createdAt: r.created_at,
   };
 }
@@ -686,19 +696,21 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/datasets' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, 50 * 1024 * 1024);
         const result = ingestDataset({
           userId: user.id,
           name: body.name,
           filename: body.filename,
           content: body.content,
+          tags: body.tags,
           chunkOptions: body.chunkOptions || {},
+          cleanOptions: body.cleanOptions || {},
         });
         const now = Date.now();
         db.prepare(
           `INSERT INTO datasets
-           (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, tags_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           result.id,
           user.id,
@@ -710,6 +722,7 @@ const server = http.createServer(async (req, res) => {
           result.totalChars,
           result.avgChars,
           JSON.stringify(result.preview),
+          JSON.stringify(result.tags || []),
           now
         );
         return sendJson(res, 200, {
@@ -725,8 +738,10 @@ const server = http.createServer(async (req, res) => {
             totalChars: result.totalChars,
             avgChars: result.avgChars,
             preview: result.preview,
+            tags: result.tags || [],
             createdAt: now,
           },
+          cleaningStats: result.cleaningStats || null,
         });
       }
 
@@ -815,10 +830,11 @@ const server = http.createServer(async (req, res) => {
           });
 
           const now = Date.now();
+          const inheritedTags = safeParseJson(row.tags_json || '[]', []);
           db.prepare(
             `INSERT INTO datasets
-             (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, tags_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).run(
             saved.id,
             user.id,
@@ -830,6 +846,7 @@ const server = http.createServer(async (req, res) => {
             saved.totalChars,
             saved.avgChars,
             JSON.stringify(saved.preview),
+            JSON.stringify(inheritedTags),
             now
           );
 
@@ -847,6 +864,7 @@ const server = http.createServer(async (req, res) => {
               totalChars: saved.totalChars,
               avgChars: saved.avgChars,
               preview: saved.preview,
+              tags: inheritedTags,
               createdAt: now,
             },
           });

@@ -3,6 +3,7 @@ import type {
   AuthUser,
   Chapter,
   CharacterCard,
+  DatasetCleaningStats,
   DatasetContentResponse,
   DatasetItem,
   GpuWorker,
@@ -95,8 +96,14 @@ export const api = {
     name: string;
     filename: string;
     content: string;
+    tags?: string[];
     chunkOptions?: { splitMode?: 'chapter' | 'length'; chunkChars?: number; overlapChars?: number };
-  }) => request<{ dataset: DatasetItem }>('/api/datasets', { method: 'POST', body: JSON.stringify(payload) }),
+    cleanOptions?: { enabled?: boolean };
+  }) =>
+    request<{ dataset: DatasetItem; cleaningStats?: DatasetCleaningStats | null }>('/api/datasets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   datasetContent: (id: string, params: { offset?: number; limit?: number; q?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.offset) qs.set('offset', String(params.offset));
