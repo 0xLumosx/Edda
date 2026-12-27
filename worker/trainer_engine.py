@@ -19,10 +19,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
 from torch.utils.data import Dataset
 from transformers import (
@@ -262,6 +264,117 @@ class DpoCollator:
             "rejected_attention_mask": r_mask,
             "rejected_labels": r_lbl,
         }
+
+
+def _resolve_causal_backbone_and_head(model):
+    """Returns (backbone, lm_head) for standard decoder-only CausalLM models (including PeftModel)."""
+    unwrapped = model.module if hasattr(model, "module") else model
+    base = unwrapped
+    if hasattr(base, "get_base_model"):
+        try:
+            base = base.get_base_model()
+        except Exception:
+            pass
+    lm_head = getattr(base, "lm_head", None)
+    backbone = getattr(base, "model", None)
+    # Guard against multimodal wrappers where base.model wraps language_model + vision_tower
+    if backbone is None or lm_head is None or not hasattr(lm_head, "weight"):
+        return None, None
+    if hasattr(backbone, "vision_tower") or hasattr(backbone, "visual"):
+        return None, None
+    return backbone, lm_head
+
+
+class ChunkedCausalLMTrainer(Trainer):
+    """
+    Computes exact causal-LM cross-entropy in 512-token chunks over lm_head with activation
+    checkpointing, cutting peak logits VRAM on 150k-vocab models (e.g. Qwen3 at 6K-8K len)
+    from ~10 GiB down to <0.6 GiB with mathematically identical gradients.
+    """
+
+    def __init__(self, *args, lm_chunk_size: int = 512, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lm_chunk_size = max(128, int(lm_chunk_size))
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        labels = inputs.get("labels")
+        input_ids = inputs.get("input_ids")
+        allow_chunked = (not return_outputs) or bool(getattr(self.args, "prediction_loss_only", False))
+        if (
+            not allow_chunked
+            or labels is None
+            or input_ids is None
+            or input_ids.ndim != 2
+            or input_ids.shape[1] <= self.lm_chunk_size
+        ):
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+
+        backbone, lm_head = _resolve_causal_backbone_and_head(model)
+        if backbone is None or lm_head is None:
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+
+        attention_mask = inputs.get("attention_mask")
+        backbone_out = backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        )
+        hidden = backbone_out[0] if isinstance(backbone_out, tuple) else backbone_out.last_hidden_state
+
+        shift_hidden = hidden[:, :-1, :]
+        shift_labels = labels[:, 1:]
+        seq_len = shift_hidden.shape[1]
+
+        valid_mask = shift_labels != -100
+        valid_tokens = valid_mask.sum()
+        if valid_tokens.item() == 0:
+            zero_loss = shift_hidden.sum() * 0.0
+            return (zero_loss, {"loss": zero_loss}) if return_outputs else zero_loss
+
+        head_dtype = lm_head.weight.dtype
+
+        def _chunk_ce(h_chunk: torch.Tensor, l_chunk: torch.Tensor) -> torch.Tensor:
+            logits_c = lm_head(h_chunk.to(head_dtype))
+            return F.cross_entropy(
+                logits_c.reshape(-1, logits_c.size(-1)).float(),
+                l_chunk.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            )
+
+        total_loss: Optional[torch.Tensor] = None
+        use_ckpt = model.training and torch.is_grad_enabled()
+        for start in range(0, seq_len, self.lm_chunk_size):
+            end = min(seq_len, start + self.lm_chunk_size)
+            l_chunk = shift_labels[:, start:end]
+            if not (l_chunk != -100).any().item():
+                continue
+            h_chunk = shift_hidden[:, start:end, :]
+            if use_ckpt:
+                chunk_loss = grad_checkpoint(_chunk_ce, h_chunk, l_chunk, use_reentrant=False)
+            else:
+                chunk_loss = _chunk_ce(h_chunk, l_chunk)
+            total_loss = chunk_loss if total_loss is None else (total_loss + chunk_loss)
+
+        if total_loss is None:
+            zero_loss = shift_hidden.sum() * 0.0
+            return (zero_loss, {"loss": zero_loss}) if return_outputs else zero_loss
+
+        # Match Trainer.training_step loss_is_scaled_for_ga semantics across transformers 4.x & 5.x
+        if num_items_in_batch is not None and getattr(self, "model_accepts_loss_kwargs", False):
+            denom = (
+                num_items_in_batch.to(total_loss.device, dtype=total_loss.dtype)
+                if isinstance(num_items_in_batch, torch.Tensor)
+                else float(num_items_in_batch)
+            )
+            final_loss = total_loss / denom
+        else:
+            final_loss = total_loss / valid_tokens.to(total_loss.dtype).clamp(min=1.0)
+        return (final_loss, {"loss": final_loss}) if return_outputs else final_loss
 
 
 def _sequence_logps(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -645,6 +758,7 @@ def _build_training_args(
         ta_kwargs[eval_key] = "steps"
         ta_kwargs["eval_steps"] = eval_steps
         ta_kwargs["per_device_eval_batch_size"] = 1
+        ta_kwargs["prediction_loss_only"] = True
 
     if "gradient_checkpointing_kwargs" in ta_sig and grad_ckpt:
         ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
@@ -764,6 +878,8 @@ def _execute_strategy_core(
             "low_cpu_mem_usage": True,
             "dtype": compute_dtype,
         }
+        if torch.cuda.is_available():
+            load_kwargs["attn_implementation"] = "sdpa"
         if use_4bit:
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
@@ -779,6 +895,20 @@ def _execute_strategy_core(
         if not is_full_ft:
             if use_4bit:
                 model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=grad_ckpt)
+                if use_bf16:
+                    # On BF16 GPUs (CC>=8), prepare_model_for_kbit_training upcasts RMSNorm/q_norm/k_norm
+                    # and embed_tokens to fp32, forcing PyTorch SDPA out of FlashAttention into O(S^2) math
+                    # attention and doubling activation VRAM. Restoring frozen params to BF16 preserves full
+                    # fp32 norm math inside RMSNorm while cutting 6K-8K VRAM in half (~31 GiB -> ~15 GiB).
+                    cast_cnt = 0
+                    for p in model.parameters():
+                        if not p.requires_grad and p.dtype == torch.float32:
+                            p.data = p.data.to(torch.bfloat16)
+                            cast_cnt += 1
+                    lm_head_mod = getattr(model, "lm_head", None)
+                    if lm_head_mod is not None and hasattr(lm_head_mod, "_forward_hooks"):
+                        lm_head_mod._forward_hooks.clear()
+                    log(f"[VRAM] Restored {cast_cnt} frozen fp32 norm/embed params to BF16 (FlashAttention SDPA + chunked CE enabled).")
             elif grad_ckpt:
                 model.gradient_checkpointing_enable()
                 if hasattr(model, "enable_input_require_grads"):
@@ -830,7 +960,7 @@ def _execute_strategy_core(
             method_label=train_method,
         )
 
-        trainer_cls = DpoLoraTrainer if is_dpo else Trainer
+        trainer_cls = DpoLoraTrainer if is_dpo else ChunkedCausalLMTrainer
         trainer_sig = inspect.signature(Trainer.__init__).parameters
         collator = DpoCollator(pad_token_id=tokenizer.pad_token_id) if is_dpo else CausalLMCollator(pad_token_id=tokenizer.pad_token_id)
 

@@ -6,11 +6,15 @@ CUDA VRAM, preventing PyTorch/bitsandbytes allocator fragmentation on tight GPUs
 """
 
 import json
+import os
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 from trainer_engine import run_training
 
