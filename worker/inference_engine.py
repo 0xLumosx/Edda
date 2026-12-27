@@ -23,6 +23,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 import torch
 
+# Prevent transformers >= 5.x from fetching remote kernels from HF Hub on every local model load
+# (causes HTTP 429 stalls on hf-mirror.com and breaks offline/domestic ModelScope deployments).
+os.environ.setdefault("USE_HUB_KERNELS", "0")
+
 EOS_MARKERS = (
     "<|im_end|>",
     "<|endoftext|>",

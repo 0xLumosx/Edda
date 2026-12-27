@@ -12,11 +12,14 @@ import gc
 import inspect
 import json
 import math
+import os
 import random
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 import torch
 import torch.nn.functional as F
