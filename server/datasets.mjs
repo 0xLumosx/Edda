@@ -442,9 +442,41 @@ function normalizeRecord(rec, format) {
   return rec;
 }
 
+function extractCleanOverlapTail(text, maxOverlapChars) {
+  if (!text || maxOverlapChars <= 0) return '';
+  const paras = text
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paras.length === 0) return '';
+
+  // Prefer accumulating whole trailing paragraphs so chunks never start mid-sentence
+  const picked = [];
+  let total = 0;
+  const softCap = Math.round(maxOverlapChars * 1.35);
+  for (let i = paras.length - 1; i >= 0; i--) {
+    const p = paras[i];
+    if (picked.length > 0 && total + p.length + 1 > softCap) break;
+    if (picked.length === 0 && p.length > softCap) {
+      // Single overlong paragraph: snap forward to the first complete sentence boundary inside the tail window
+      const win = p.slice(-Math.min(p.length, Math.round(maxOverlapChars * 1.5)));
+      const m = win.match(/[。！？!?…][”’」』）)]*/);
+      if (m && m.index !== undefined) {
+        const after = win.slice(m.index + m[0].length).trim();
+        return after.length >= 20 ? after : '';
+      }
+      return '';
+    }
+    picked.unshift(p);
+    total += p.length + 1;
+    if (total >= maxOverlapChars) break;
+  }
+  return picked.join('\n').trim();
+}
+
 /**
  * Splits raw novel text (.txt / .md) into clean training chunks by chapter heading
- * or target character length with optional overlap.
+ * or target character length with optional sentence/paragraph-aligned overlap.
  */
 export function chunkRawNovelText(rawText, options = {}) {
   const mode = options.splitMode === 'chapter' ? 'chapter' : 'length';
@@ -484,7 +516,7 @@ export function chunkRawNovelText(rawText, options = {}) {
     for (const para of paragraphs) {
       if (current && current.length + para.length + 1 > chunkChars) {
         chunks.push(current.trim());
-        const tail = overlapChars > 0 ? current.slice(-overlapChars).trim() : '';
+        const tail = overlapChars > 0 ? extractCleanOverlapTail(current, overlapChars) : '';
         current = tail ? `${tail}\n${para}` : para;
       } else {
         current = current ? `${current}\n${para}` : para;

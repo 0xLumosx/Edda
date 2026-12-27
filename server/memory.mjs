@@ -297,6 +297,37 @@ export async function callExternalOpenAi({
   throw lastErr || new Error('外部 API 请求失败');
 }
 
+function stripOverlapPrefix(prevText, curText) {
+  if (!prevText || !curText) return curText;
+  const maxK = Math.min(prevText.length, curText.length, 1000);
+  for (let k = maxK; k >= 12; k--) {
+    if (curText.startsWith(prevText.slice(-k))) {
+      return curText.slice(k).replace(/^[\r\n\s]+/, '');
+    }
+  }
+  return curText;
+}
+
+function extractCleanTailForPrompt(text, maxChars = 500) {
+  const s = String(text || '').trim();
+  if (!s || s.length <= maxChars) return s;
+  const startIdx = s.length - maxChars;
+  const slice = s.slice(startIdx);
+  // If we already landed right at a paragraph boundary, keep as-is
+  if (s[startIdx - 1] === '\n') return slice.trim();
+  // Prefer starting at the first full paragraph inside the tail window
+  const nlIdx = slice.indexOf('\n');
+  if (nlIdx !== -1 && slice.length - nlIdx >= 120) {
+    return slice.slice(nlIdx + 1).trim();
+  }
+  // Otherwise snap to the next complete sentence boundary
+  const m = slice.match(/[。！？!?…][”’」』）)]*/);
+  if (m && m.index !== undefined && slice.length - (m.index + m[0].length) >= 60) {
+    return slice.slice(m.index + m[0].length).trim();
+  }
+  return slice.trim();
+}
+
 /**
  * Reverse-engineers raw novel text_cpt chunks into memory-aligned SFT messages pairs
  * matching Edda's 10-chapter writing prompt structure, with per-chunk disk persistence
@@ -325,7 +356,7 @@ export async function synthesizeMemoryAlignedSft({
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const chunks = [];
+  const rawChunks = [];
   for (const line of lines) {
     try {
       const obj = JSON.parse(line);
@@ -335,9 +366,21 @@ export async function synthesizeMemoryAlignedSft({
           : typeof obj.output === 'string' && obj.output.trim()
             ? obj.output.trim()
             : '';
-      if (txt.length >= 60) chunks.push(txt);
+      if (txt.length >= 60) rawChunks.push(txt);
     } catch {
       // skip malformed line
+    }
+  }
+
+  // Strip sliding-window overlap prefixes inherited from CPT chunking so assistant targets
+  // NEVER copy verbatim from the previous chunk's tail in 【上一段末尾衔接】.
+  const chunks = [];
+  let prevRawChunk = '';
+  for (const raw of rawChunks) {
+    const deduped = prevRawChunk ? stripOverlapPrefix(prevRawChunk, raw) : raw;
+    prevRawChunk = raw;
+    if (deduped.length >= 60) {
+      chunks.push(deduped);
     }
   }
 
@@ -515,7 +558,7 @@ export async function synthesizeMemoryAlignedSft({
 
     const sysParts = [
       '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严格遵守全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不 OOC。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleNote ? `文风要求：${styleNote}` : '',
       `【全书主旨与不可违背底线】\n${theme}`,
       roadmapLines.length > 0 ? `【本章路线目标与禁区】\n${roadmapLines.join('\n')}` : '',
@@ -524,7 +567,7 @@ export async function synthesizeMemoryAlignedSft({
       rollingLedger.length > 0 ? `【前序事件账本】\n${rollingLedger.slice(-6).join('\n')}` : '',
     ].filter(Boolean);
 
-    const prevTail = i > 0 ? targetChunks[i - 1].slice(-500) : '';
+    const prevTail = i > 0 ? extractCleanTailForPrompt(targetChunks[i - 1], 500) : '';
     const userPrompt =
       (prevTail ? `【上一段末尾衔接】\n${prevTail}\n\n` : '') +
       `【本场剧情细纲与指令】\n${sceneOutline}`;

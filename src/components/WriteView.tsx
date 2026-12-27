@@ -678,7 +678,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
     const systemParts = [
       '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleGuide,
       params.targetWords >= 4000
         ? `字数节奏：本章总目标约 ${params.targetWords} 字，本次请专注写透当前场次（约 ${sceneTarget} 中文字符），保留后续场次的展开空间，不要强行草率收尾。`
