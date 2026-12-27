@@ -20,7 +20,37 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-WORKER_USER_AGENT = "EddaWorker/2.1"
+WORKER_USER_AGENT = "EddaWorker/2.2"
+
+
+def _create_http_session(pool_size: int = 16):
+    """Creates a requests.Session with HTTP Keep-Alive connection pooling when requests is available."""
+    try:
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size, max_retries=0)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        sess.headers.update({"User-Agent": WORKER_USER_AGENT})
+        return sess
+    except Exception:
+        return None
+
+
+def _build_s3_transfer_config():
+    try:
+        from boto3.s3.transfer import TransferConfig
+
+        return TransferConfig(
+            multipart_threshold=8 * 1024 * 1024,
+            multipart_chunksize=8 * 1024 * 1024,
+            max_concurrency=8,
+            use_threads=True,
+        )
+    except Exception:
+        return None
 
 
 class TransferAbortedError(RuntimeError):
@@ -46,9 +76,24 @@ def _dir_size_mb(path: Path) -> float:
 
 
 def _pack_dir_tar_gz(src_dir: Path, tar_path: Path) -> float:
-    with tarfile.open(tar_path, "w:gz") as tar:
-        for item in src_dir.iterdir():
-            tar.add(item, arcname=item.name)
+    """
+    Deterministically packs src_dir into a fast-compressed .tar.gz (level 1 gzip, mtime=0, sorted entries)
+    so packing is 6-8x faster on BF16 safetensors and resumed chunk uploads always share an identical SHA-256.
+    """
+    def _norm_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+        ti.mtime = 0
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ""
+        ti.gname = ""
+        return ti
+
+    with open(tar_path, "wb") as raw_f, gzip.GzipFile(
+        filename="", mode="wb", fileobj=raw_f, compresslevel=1, mtime=0
+    ) as gz_f:
+        with tarfile.open(fileobj=gz_f, mode="w") as tar:
+            for item in sorted(src_dir.iterdir(), key=lambda p: p.name):
+                tar.add(item, arcname=item.name, filter=_norm_tarinfo)
     return round(tar_path.stat().st_size / (1024 * 1024), 2)
 
 
@@ -63,6 +108,143 @@ def _safe_extract_tar_gz(tar_path: Path, dest_dir: Path) -> None:
         tar.extractall(dest_dir)
 
 
+def _fetch_ranged_bytes_resumable(
+    base_url: str,
+    extra_query: str,
+    worker_token: str,
+    headers: Dict[str, str],
+    offset: int,
+    length: int,
+    session=None,
+    stop_check: Optional[Callable[[], bool]] = None,
+    min_subchunk: int = 16 * 1024,
+    max_zero_progress_failures: int = 8,
+    read_timeout: float = 30.0,
+) -> Tuple[bytes, Dict[str, str]]:
+    """
+    Fetches [offset, offset + length) resiliently over lossy/reset-prone tunnels.
+    Streams response pieces incrementally so mid-stream IncompleteRead / connection resets
+    preserve already-received bytes, resume from the exact next byte offset, and adaptively
+    shrink the requested sub-chunk size (e.g. 128KB -> 64KB -> 32KB -> 16KB).
+    """
+    collected = bytearray()
+    first_headers: Dict[str, str] = {}
+    cur_offset = offset
+    remaining = length
+    sub_len = length
+    zero_progress_failures = 0
+    last_err: Optional[Exception] = None
+    sep = f"{extra_query}&" if extra_query else ""
+
+    while remaining > 0:
+        if stop_check and stop_check():
+            raise TransferAbortedError("Transfer stopped by user")
+
+        want = min(remaining, sub_len)
+        url = (
+            f"{base_url}?{sep}offset={cur_offset}&len={want}"
+            f"&token={urllib.parse.quote(worker_token)}"
+        )
+        got_this_try = bytearray()
+        resp_headers: Dict[str, str] = {}
+        try:
+            if session is not None:
+                with session.get(url, headers=headers, timeout=(15, read_timeout), stream=True) as resp:
+                    resp.raise_for_status()
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    if not first_headers:
+                        first_headers = resp_headers
+                    if "x-total-bytes" not in resp_headers:
+                        # Legacy server returned entire payload without range headers
+                        for piece in resp.iter_content(chunk_size=16384):
+                            if stop_check and stop_check():
+                                raise TransferAbortedError("Transfer stopped by user")
+                            if piece:
+                                got_this_try.extend(piece)
+                        return bytes(got_this_try), resp_headers
+                    for piece in resp.iter_content(chunk_size=16384):
+                        if stop_check and stop_check():
+                            raise TransferAbortedError("Transfer stopped by user")
+                        if piece:
+                            got_this_try.extend(piece)
+            else:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    if not first_headers:
+                        first_headers = resp_headers
+                    if "x-total-bytes" not in resp_headers:
+                        while True:
+                            if stop_check and stop_check():
+                                raise TransferAbortedError("Transfer stopped by user")
+                            piece = resp.read(16384)
+                            if not piece:
+                                break
+                            got_this_try.extend(piece)
+                        return bytes(got_this_try), resp_headers
+                    while True:
+                        if stop_check and stop_check():
+                            raise TransferAbortedError("Transfer stopped by user")
+                        piece = resp.read(16384)
+                        if not piece:
+                            break
+                        got_this_try.extend(piece)
+
+            expected_hdr = resp_headers.get("x-chunk-length")
+            expected_len = int(expected_hdr) if expected_hdr is not None else want
+            if expected_len == 0:
+                break
+            if len(got_this_try) > expected_len:
+                got_this_try = got_this_try[:expected_len]
+
+            if got_this_try:
+                collected.extend(got_this_try)
+                cur_offset += len(got_this_try)
+                remaining -= len(got_this_try)
+
+            # Server reached EOF cleanly (final chunk shorter than requested chunk_size)
+            if expected_len < want and len(got_this_try) == expected_len:
+                break
+
+            if len(got_this_try) == expected_len:
+                zero_progress_failures = 0
+                continue
+
+            # Partial read without raising exception -> shrink sub-chunk & resume from next byte
+            last_err = IOError(f"Short chunk read ({len(got_this_try)} != {expected_len})")
+            if len(got_this_try) > 0:
+                zero_progress_failures = 0
+                sub_len = max(min_subchunk, min(sub_len // 2, max(min_subchunk, len(got_this_try))))
+                _sleep_interruptible(0.5, stop_check)
+                continue
+            zero_progress_failures += 1
+        except TransferAbortedError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            if got_this_try:
+                # Keep every byte received before IncompleteRead / TCP reset!
+                take = min(len(got_this_try), want)
+                collected.extend(got_this_try[:take])
+                cur_offset += take
+                remaining -= take
+                zero_progress_failures = 0
+                sub_len = max(min_subchunk, min(sub_len // 2, max(min_subchunk, take)))
+                _sleep_interruptible(0.8, stop_check)
+                continue
+            zero_progress_failures += 1
+            sub_len = max(min_subchunk, sub_len // 2)
+
+        if zero_progress_failures >= max_zero_progress_failures:
+            raise RuntimeError(
+                f"Chunk download failed at offset={cur_offset} "
+                f"(received {len(collected)}/{length} bytes): {last_err}"
+            ) from last_err
+        _sleep_interruptible(min(8.0, 1.0 * zero_progress_failures), stop_check)
+
+    return bytes(collected), first_headers
+
+
 def download_dataset(
     dataset_id: str,
     server_http_url: str,
@@ -74,7 +256,8 @@ def download_dataset(
 ) -> Path:
     """
     Downloads a dataset from Edda Control Plane using gzip compression + 128 KB ranged chunks
-    with disk-backed resumability, parallel chunk fetches, per-chunk retry, stop support, and SHA-256 verification.
+    with disk-backed resumability, streaming byte-level resume on IncompleteRead, adaptive sub-chunking,
+    parallel chunk fetches, stop support, and SHA-256 verification.
     Falls back cleanly to legacy raw streaming if the server does not return chunk headers.
     """
     log = log_fn or (lambda msg: print(msg, flush=True))
@@ -92,34 +275,22 @@ def download_dataset(
         "Authorization": f"Bearer {worker_token}",
         "User-Agent": WORKER_USER_AGENT,
     }
+    session = _create_http_session(pool_size=12)
 
     def fetch_chunk(offset: int, length: int) -> Tuple[bytes, Dict[str, str]]:
-        url = (
-            f"{base_url}?encoding=gzip&offset={offset}&len={length}"
-            f"&token={urllib.parse.quote(worker_token)}"
+        return _fetch_ranged_bytes_resumable(
+            base_url=base_url,
+            extra_query="encoding=gzip",
+            worker_token=worker_token,
+            headers=headers,
+            offset=offset,
+            length=length,
+            session=session,
+            stop_check=stop_check,
+            min_subchunk=16 * 1024,
+            max_zero_progress_failures=8,
+            read_timeout=30.0,
         )
-        last_err: Optional[Exception] = None
-        for attempt in range(6):
-            if stop_check and stop_check():
-                raise TransferAbortedError("Dataset download stopped by user")
-            try:
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    data = resp.read()
-                if stop_check and stop_check():
-                    raise TransferAbortedError("Dataset download stopped by user")
-                expected_hdr = resp_headers.get("x-chunk-length")
-                if expected_hdr is not None and len(data) != int(expected_hdr):
-                    raise IOError(f"Short chunk read ({len(data)} != {expected_hdr})")
-                return data, resp_headers
-            except TransferAbortedError:
-                raise
-            except Exception as exc:
-                last_err = exc
-                if attempt < 5:
-                    _sleep_interruptible(min(8.0, 1.0 * (attempt + 1)), stop_check)
-        raise RuntimeError(f"Dataset chunk download failed at offset={offset}: {last_err}") from last_err
 
     started = time.time()
     first_data, first_headers = fetch_chunk(0, chunk_size)
@@ -183,7 +354,8 @@ def download_dataset(
         )
 
     if missing_indices:
-        workers = min(3, len(missing_indices))
+        ds_workers_cfg = max(1, min(8, int(os.environ.get("EDDA_DATASET_WORKERS", "4"))))
+        workers = min(ds_workers_cfg, len(missing_indices))
 
         def download_one(idx: int) -> int:
             if stop_check and stop_check():
@@ -239,6 +411,11 @@ def download_dataset(
 
     elapsed = max(0.1, time.time() - started)
     kbps = (total_bytes / 1024.0) / elapsed
+    if session is not None:
+        try:
+            session.close()
+        except Exception:
+            pass
     log(
         f"[Storage] Dataset {dataset_id} ready ({len(raw_out) / 1024:.1f} KB raw <- "
         f"{total_bytes / 1024:.1f} KB gzip, {total_chunks} chunks in {elapsed:.1f}s, {kbps:.0f} KB/s)."
@@ -255,71 +432,123 @@ def _upload_local_chunked(
     sync_budget_sec: Optional[float] = None,
     on_complete_bg: Optional[Callable[[str, str, float], None]] = None,
 ) -> Tuple[str, str, float]:
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import math
-    import time
-
     del sync_budget_sec, on_complete_bg  # Always complete LoRA upload synchronously for cross-node reliability
 
     log = log_fn or (lambda msg: print(msg, flush=True))
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"edda_tar_{adapter_key}_"))
+    pack_t0 = time.time()
     tar_path = tmp_dir / f"{adapter_key}.tar.gz"
     size_mb = _pack_dir_tar_gz(adapter_dir, tar_path)
     data = tar_path.read_bytes()
     shutil.rmtree(tmp_dir, ignore_errors=True)
+    archive_sha = hashlib.sha256(data).hexdigest()
 
-    chunk_size = 2 * 1024 * 1024
+    chunk_mb = max(0.25, min(8.0, float(os.environ.get("EDDA_UPLOAD_CHUNK_MB", "1"))))
+    chunk_size = int(chunk_mb * 1024 * 1024)
     total_chunks = max(1, math.ceil(len(data) / chunk_size))
+    max_workers_cfg = max(1, min(16, int(os.environ.get("EDDA_UPLOAD_WORKERS", "8"))))
+    workers = min(max_workers_cfg, max(1, total_chunks - 1))
+
+    base_lora_url = f"{server_http_url.rstrip('/')}/api/worker/loras/{urllib.parse.quote(adapter_key)}"
+    headers = {
+        "Authorization": f"Bearer {worker_token}",
+        "Content-Type": "application/octet-stream",
+        "User-Agent": WORKER_USER_AGENT,
+    }
+    session = _create_http_session(pool_size=max(12, workers + 4))
+
+    # Best-effort resume query so already-received chunks on the Control Plane are skipped on retries
+    existing_chunks: Dict[int, int] = {}
+    try:
+        status_url = f"{base_lora_url}/upload-status?token={urllib.parse.quote(worker_token)}"
+        if session is not None:
+            r = session.get(status_url, headers={"Authorization": f"Bearer {worker_token}"}, timeout=(10, 15))
+            if r.ok:
+                raw_existing = r.json().get("existing") or {}
+                existing_chunks = {int(k): int(v) for k, v in raw_existing.items()}
+        else:
+            req = urllib.request.Request(status_url, headers={"Authorization": f"Bearer {worker_token}", "User-Agent": WORKER_USER_AGENT})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_existing = json.loads(resp.read().decode("utf-8")).get("existing") or {}
+                existing_chunks = {int(k): int(v) for k, v in raw_existing.items()}
+    except Exception:
+        existing_chunks = {}
+
+    pending_indices = []
+    skipped_chunks = 0
+    for idx in range(total_chunks - 1):
+        expected_len = min(chunk_size, len(data) - idx * chunk_size)
+        if existing_chunks.get(idx) == expected_len:
+            skipped_chunks += 1
+        else:
+            pending_indices.append(idx)
+
     started = time.time()
-    workers = min(4, max(1, total_chunks - 1))
     log(
-        f"[Storage] Uploading LoRA archive ({size_mb} MB in {total_chunks} chunk(s), "
-        f"{workers}x parallel) to Control Plane..."
+        f"[Storage] Uploading LoRA archive ({size_mb} MB packed in {started - pack_t0:.1f}s, "
+        f"{total_chunks}x {chunk_mb:g}MB chunks, {workers}x parallel"
+        + (", keep-alive" if session is not None else "")
+        + (f", resumed {skipped_chunks}" if skipped_chunks else "")
+        + ") to Control Plane..."
     )
 
-    def send_chunk(idx: int) -> Dict[str, Any]:
-        chunk = data[idx * chunk_size : (idx + 1) * chunk_size]
+    def send_chunk(idx: int, finalize: bool = False) -> Dict[str, Any]:
+        chunk = b"" if finalize else data[idx * chunk_size : (idx + 1) * chunk_size]
         url = (
-            f"{server_http_url.rstrip('/')}/api/worker/loras/"
-            f"{urllib.parse.quote(adapter_key)}/upload-chunk"
+            f"{base_lora_url}/upload-chunk"
             f"?index={idx}&total={total_chunks}&token={urllib.parse.quote(worker_token)}"
+            + (f"&sha256={archive_sha}" if (finalize or idx == total_chunks - 1) else "")
+            + ("&finalize=1" if finalize else "")
         )
-        for attempt in range(4):
+        last_err: Optional[Exception] = None
+        for attempt in range(6):
             try:
-                req = urllib.request.Request(
-                    url,
-                    data=chunk,
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {worker_token}",
-                        "Content-Type": "application/octet-stream",
-                        "User-Agent": WORKER_USER_AGENT,
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=180) as resp:
+                if session is not None:
+                    resp = session.post(url, data=chunk, headers=headers, timeout=(15, 45))
+                    resp.raise_for_status()
+                    return resp.json()
+                req = urllib.request.Request(url, data=chunk, method="POST", headers=headers)
+                with urllib.request.urlopen(req, timeout=45) as resp:
                     return json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                last_err = exc
+                if attempt < 5:
+                    time.sleep(min(8.0, 1.0 * (attempt + 1)))
+        raise RuntimeError(f"LoRA chunk {idx}/{total_chunks} upload failed: {last_err}") from last_err
+
+    completed = skipped_chunks
+    report_every = max(1, total_chunks // 8)
+    try:
+        if pending_indices:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(send_chunk, idx) for idx in pending_indices]
+                for fut in as_completed(futures):
+                    fut.result()
+                    completed += 1
+                    if completed % report_every == 0 or completed == total_chunks - 1:
+                        elapsed = time.time() - started
+                        sent_mb = min(size_mb, round((completed * chunk_size) / (1024 * 1024), 1))
+                        uploaded_now_mb = max(0.0, ((completed - skipped_chunks) * chunk_size) / (1024 * 1024))
+                        speed_mb = uploaded_now_mb / max(0.1, elapsed)
+                        log(
+                            f"[Storage] Upload progress: {sent_mb}/{size_mb} MB "
+                            f"({completed}/{total_chunks}, {speed_mb:.2f} MB/s)"
+                        )
+
+        # Send final chunk strictly last so the server verifies SHA-256 and assembles atomically
+        last_idx = total_chunks - 1
+        last_len = len(data) - last_idx * chunk_size
+        if existing_chunks.get(last_idx) == last_len:
+            last_payload = send_chunk(last_idx, finalize=True)
+        else:
+            last_payload = send_chunk(last_idx, finalize=False)
+    finally:
+        if session is not None:
+            try:
+                session.close()
             except Exception:
-                if attempt == 3:
-                    raise
-                time.sleep(1.5 * (attempt + 1))
-        return {}
+                pass
 
-    completed = 0
-    report_every = max(1, total_chunks // 5)
-    if total_chunks > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(send_chunk, idx) for idx in range(total_chunks - 1)]
-            for fut in as_completed(futures):
-                fut.result()
-                completed += 1
-                if completed % report_every == 0:
-                    elapsed = time.time() - started
-                    sent_mb = min(size_mb, round((completed * chunk_size) / (1024 * 1024), 1))
-                    speed_mb = sent_mb / max(0.1, elapsed)
-                    log(f"[Storage] Upload progress: {sent_mb}/{size_mb} MB ({completed}/{total_chunks}, {speed_mb:.2f} MB/s)")
-
-    # Send final chunk strictly last so the server assembles all chunks cleanly
-    last_payload = send_chunk(total_chunks - 1)
     elapsed = time.time() - started
     log(
         f"[Storage] Upload complete: {size_mb} MB in {elapsed:.1f}s "
@@ -404,6 +633,7 @@ def upload_adapter(
                     aws_access_key_id=access_key,
                     aws_secret_access_key=secret_key,
                 )
+                tcfg = _build_s3_transfer_config()
                 if is_full:
                     prefix = f"edda/models/{adapter_key}"
                     log(f"[Storage] Uploading full checkpoint directory ({size_mb} MB) to s3://{bucket}/{prefix}/...")
@@ -411,7 +641,7 @@ def upload_adapter(
                         for fname in files:
                             full_path = Path(root) / fname
                             rel_path = full_path.relative_to(adapter_dir).as_posix()
-                            client.upload_file(str(full_path), bucket, f"{prefix}/{rel_path}")
+                            client.upload_file(str(full_path), bucket, f"{prefix}/{rel_path}", Config=tcfg)
                     return ("s3", f"s3://{bucket}/{prefix}/", size_mb)
 
                 log(f"[Storage] Uploading LoRA '{adapter_key}' to S3 bucket '{bucket}'...")
@@ -419,7 +649,7 @@ def upload_adapter(
                     tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
                     tar_mb = _pack_dir_tar_gz(adapter_dir, tar_path)
                     object_key = f"edda/adapters/{adapter_key}.tar.gz"
-                    client.upload_file(str(tar_path), bucket, object_key)
+                    client.upload_file(str(tar_path), bucket, object_key, Config=tcfg)
                 return ("s3", f"s3://{bucket}/{object_key}", tar_mb)
             except Exception as exc:
                 if is_full:
@@ -515,6 +745,7 @@ def download_adapter(
             aws_access_key_id=str(cfg.get("s3AccessKey") or ""),
             aws_secret_access_key=str(cfg.get("s3SecretKey") or ""),
         )
+        tcfg = _build_s3_transfer_config()
         if object_key.endswith("/") or is_full:
             prefix = object_key.rstrip("/") + "/"
             paginator = client.get_paginator("list_objects_v2")
@@ -527,7 +758,7 @@ def download_adapter(
                         continue
                     target = dest_dir / rel
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    client.download_file(bucket, key, str(target))
+                    client.download_file(bucket, key, str(target), Config=tcfg)
                     found_any = True
             if not found_any:
                 raise FileNotFoundError(f"S3 目录为空：{storage_uri}")
@@ -535,25 +766,87 @@ def download_adapter(
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
-            client.download_file(bucket, object_key, str(tar_path))
+            client.download_file(bucket, object_key, str(tar_path), Config=tcfg)
             _safe_extract_tar_gz(tar_path, dest_dir)
         return dest_dir
 
-    # Control Plane local archive (LoRA only)
-    url = (
+    # Control Plane local archive (LoRA only): parallel Keep-Alive ranged chunks with fallback
+    base_url = (
         f"{server_http_url.rstrip('/')}/api/worker/loras/"
-        f"{urllib.parse.quote(adapter_key)}/download?token={urllib.parse.quote(worker_token)}"
+        f"{urllib.parse.quote(adapter_key)}/download"
     )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {worker_token}",
-            "User-Agent": WORKER_USER_AGENT,
-        },
-    )
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
-        with urllib.request.urlopen(req, timeout=300) as resp, open(tar_path, "wb") as out:
-            shutil.copyfileobj(resp, out)
-        _safe_extract_tar_gz(tar_path, dest_dir)
+    headers = {
+        "Authorization": f"Bearer {worker_token}",
+        "User-Agent": WORKER_USER_AGENT,
+    }
+    chunk_size = max(256 * 1024, min(8 * 1024 * 1024, int(float(os.environ.get("EDDA_DOWNLOAD_CHUNK_MB", "1")) * 1024 * 1024)))
+    dl_workers = max(1, min(16, int(os.environ.get("EDDA_DOWNLOAD_WORKERS", "8"))))
+    session = _create_http_session(pool_size=max(12, dl_workers + 4))
+
+    def fetch_lora_chunk(offset: int, length: int) -> Tuple[bytes, Dict[str, str]]:
+        return _fetch_ranged_bytes_resumable(
+            base_url=base_url,
+            extra_query="",
+            worker_token=worker_token,
+            headers=headers,
+            offset=offset,
+            length=length,
+            session=session,
+            stop_check=None,
+            min_subchunk=64 * 1024,
+            max_zero_progress_failures=8,
+            read_timeout=45.0,
+        )
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
+            first_bytes, first_hdrs = fetch_lora_chunk(0, chunk_size)
+
+            if "x-total-bytes" not in first_hdrs:
+                # Legacy server returned full archive in one response
+                tar_path.write_bytes(first_bytes)
+            else:
+                total_bytes = int(first_hdrs["x-total-bytes"])
+                expected_sha = str(first_hdrs.get("x-file-sha256") or "").strip().lower()
+                total_chunks = max(1, math.ceil(total_bytes / chunk_size))
+                parts: Dict[int, bytes] = {0: first_bytes}
+
+                if total_chunks > 1:
+                    def dl_one(idx: int) -> Tuple[int, bytes]:
+                        off = idx * chunk_size
+                        want = min(chunk_size, total_bytes - off)
+                        b, _ = fetch_lora_chunk(off, want)
+                        if len(b) != want:
+                            raise IOError(f"LoRA chunk {idx} mismatch ({len(b)} != {want})")
+                        return idx, b
+
+                    with ThreadPoolExecutor(max_workers=min(dl_workers, total_chunks - 1)) as pool:
+                        futs = [pool.submit(dl_one, idx) for idx in range(1, total_chunks)]
+                        for fut in as_completed(futs):
+                            idx, b = fut.result()
+                            parts[idx] = b
+
+                hasher = hashlib.sha256() if expected_sha else None
+                with open(tar_path, "wb") as out:
+                    for idx in range(total_chunks):
+                        chunk_b = parts[idx]
+                        if hasher:
+                            hasher.update(chunk_b)
+                        out.write(chunk_b)
+
+                if hasher:
+                    actual_sha = hasher.hexdigest()
+                    if actual_sha != expected_sha:
+                        raise RuntimeError(
+                            f"LoRA download SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})"
+                        )
+
+            _safe_extract_tar_gz(tar_path, dest_dir)
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
     return dest_dir

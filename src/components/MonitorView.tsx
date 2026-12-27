@@ -41,12 +41,15 @@ interface MonitorViewProps {
   onLoadAdapterInWrite: (adapterKey: string) => void;
   onContinueTrainingAdapter: (adapterId: string) => void;
   onEditQueuedRun: (runId: string) => void;
-  liveEventCounter: {
-    metric?: { runId: string; item: TrainingMetric };
-    log?: { runId: string; item: TrainingLog };
-    sample?: { runId: string; item: TrainingSample };
-    updateTick: number;
-  };
+  runUpdateTick: number;
+  subscribeLiveEvent: (
+    fn: (
+      ev:
+        | { type: 'metric'; runId: string; item: TrainingMetric }
+        | { type: 'log'; runId: string; item: TrainingLog }
+        | { type: 'sample'; runId: string; item: TrainingSample }
+    ) => void
+  ) => () => void;
   showToast: (msg: string) => void;
 }
 
@@ -94,7 +97,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onLoadAdapterInWrite,
   onContinueTrainingAdapter,
   onEditQueuedRun,
-  liveEventCounter,
+  runUpdateTick,
+  subscribeLiveEvent,
   showToast,
 }) => {
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
@@ -104,6 +108,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [queueBusy, setQueueBusy] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef(0);
 
   const activeRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
   const queuedRuns = useMemo(
@@ -124,14 +129,58 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   }, [selectedRunId, runs, activeRuns, queuedRuns]);
 
   const fetchDetail = async (runId: string) => {
+    const seq = ++fetchSeqRef.current;
     setLoadingDetail(true);
     try {
       const res = await api.runDetail(runId);
-      setDetail(res);
+      if (seq !== fetchSeqRef.current) return;
+      setDetail((prev) => {
+        if (!prev || prev.run.id !== res.run.id) return res;
+
+        const mergedMetrics = [...res.metrics];
+        for (const m of prev.metrics) {
+          const exists = mergedMetrics.some(
+            (x) =>
+              x.step === m.step &&
+              x.ts === m.ts &&
+              x.trainLoss === m.trainLoss &&
+              x.evalLoss === m.evalLoss
+          );
+          if (!exists) mergedMetrics.push(m);
+        }
+        mergedMetrics.sort((a, b) => a.step - b.step || a.ts - b.ts);
+
+        const mergedSamples = [...res.samples];
+        for (const s of prev.samples) {
+          const exists = mergedSamples.some(
+            (x) => x.step === s.step && (x.ts === s.ts || x.output === s.output)
+          );
+          if (!exists) mergedSamples.push(s);
+        }
+        mergedSamples.sort((a, b) => a.step - b.step || a.ts - b.ts);
+
+        const mergedLogs = [...res.logs];
+        for (const l of prev.logs) {
+          const exists = mergedLogs.some((x) => x.ts === l.ts && x.line === l.line);
+          if (!exists) mergedLogs.push(l);
+        }
+        mergedLogs.sort((a, b) => a.ts - b.ts);
+
+        return {
+          ...res,
+          run: {
+            ...res.run,
+            currentStep: Math.max(res.run.currentStep, prev.run.currentStep),
+          },
+          metrics: mergedMetrics,
+          samples: mergedSamples,
+          logs: mergedLogs.slice(-500),
+        };
+      });
     } catch {
       // ignore transient
     } finally {
-      setLoadingDetail(false);
+      if (seq === fetchSeqRef.current) setLoadingDetail(false);
     }
   };
 
@@ -141,52 +190,60 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       return;
     }
     fetchDetail(activeRunId);
-  }, [activeRunId, liveEventCounter.updateTick]);
+  }, [activeRunId, runUpdateTick]);
 
   useEffect(() => {
-    const m = liveEventCounter.metric;
-    if (!m || !detail || m.runId !== detail.run.id) return;
-    setDetail((prev) => {
-      if (!prev) return prev;
-      const exists = prev.metrics.some((x) => x.step === m.item.step && x.ts === m.item.ts);
-      if (exists) return prev;
-      return {
-        ...prev,
-        metrics: [...prev.metrics, m.item],
-        run: {
-          ...prev.run,
-          currentStep: m.item.step,
-          latestLoss: m.item.trainLoss ?? prev.run.latestLoss,
-          evalLoss: m.item.evalLoss ?? prev.run.evalLoss,
-          latestLr: m.item.lr ?? prev.run.latestLr,
-        },
-      };
+    return subscribeLiveEvent((ev) => {
+      setDetail((prev) => {
+        if (!prev || ev.runId !== prev.run.id) return prev;
+        if (ev.type === 'metric') {
+          const item = ev.item;
+          const exists = prev.metrics.some(
+            (x) =>
+              x.step === item.step &&
+              x.ts === item.ts &&
+              x.trainLoss === item.trainLoss &&
+              x.evalLoss === item.evalLoss
+          );
+          if (exists) return prev;
+          const nextMetrics = [...prev.metrics, item].sort((a, b) => a.step - b.step || a.ts - b.ts);
+          const isForward = item.step >= prev.run.currentStep;
+          return {
+            ...prev,
+            metrics: nextMetrics,
+            run: {
+              ...prev.run,
+              currentStep: Math.max(prev.run.currentStep, item.step),
+              latestLoss: isForward ? (item.trainLoss ?? prev.run.latestLoss) : prev.run.latestLoss,
+              evalLoss: isForward ? (item.evalLoss ?? prev.run.evalLoss) : prev.run.evalLoss,
+              latestLr: isForward ? (item.lr ?? prev.run.latestLr) : prev.run.latestLr,
+            },
+          };
+        }
+        if (ev.type === 'log') {
+          const item = ev.item;
+          const dup = prev.logs.some((x) => x.ts === item.ts && x.line === item.line);
+          if (dup) return prev;
+          return {
+            ...prev,
+            logs: [...prev.logs.slice(-499), item],
+          };
+        }
+        if (ev.type === 'sample') {
+          const item = ev.item;
+          const dup = prev.samples.some(
+            (x) => x.step === item.step && (x.ts === item.ts || x.output === item.output)
+          );
+          if (dup) return prev;
+          return {
+            ...prev,
+            samples: [...prev.samples, item].sort((a, b) => a.step - b.step || a.ts - b.ts),
+          };
+        }
+        return prev;
+      });
     });
-  }, [liveEventCounter.metric]);
-
-  useEffect(() => {
-    const l = liveEventCounter.log;
-    if (!l || !detail || l.runId !== detail.run.id) return;
-    setDetail((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        logs: [...prev.logs.slice(-199), l.item],
-      };
-    });
-  }, [liveEventCounter.log]);
-
-  useEffect(() => {
-    const s = liveEventCounter.sample;
-    if (!s || !detail || s.runId !== detail.run.id) return;
-    setDetail((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        samples: [...prev.samples, s.item],
-      };
-    });
-  }, [liveEventCounter.sample]);
+  }, [subscribeLiveEvent]);
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });

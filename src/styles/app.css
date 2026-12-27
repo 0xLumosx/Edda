@@ -2173,6 +2173,10 @@ textarea:focus-visible {
   gap: 5px;
 }
 
+.slider-item.is-disabled {
+  opacity: 0.48;
+}
+
 .slider-head {
   display: flex;
   justify-content: space-between;

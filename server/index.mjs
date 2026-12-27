@@ -45,6 +45,33 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const activeSynthAborts = new Map();
+const loraFileHashCache = new Map();
+
+function getCachedFileSha256(filePath) {
+  const stat = fs.statSync(filePath);
+  const cached = loraFileHashCache.get(filePath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return { size: stat.size, sha256: cached.sha256 };
+  }
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const sha256 = hash.digest('hex');
+  loraFileHashCache.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, sha256 });
+  if (loraFileHashCache.size > 64) {
+    const oldest = loraFileHashCache.keys().next().value;
+    if (oldest) loraFileHashCache.delete(oldest);
+  }
+  return { size: stat.size, sha256 };
+}
 
 const PORT = Number(process.env.EDDA_PORT || process.env.PORT || 3880);
 const HOST = process.env.EDDA_HOST || '0.0.0.0';
@@ -449,9 +476,7 @@ const server = http.createServer(async (req, res) => {
         servePath = gzPath;
       }
 
-      const stat = fs.statSync(servePath);
-      const totalBytes = stat.size;
-      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(servePath)).digest('hex');
+      const { size: totalBytes, sha256 } = getCachedFileSha256(servePath);
 
       const offsetParam = urlObj.searchParams.get('offset');
       const lenParam = urlObj.searchParams.get('len');
@@ -521,35 +546,87 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const workerLoraStatusMatch = pathname.match(/^\/api\/worker\/loras\/([a-zA-Z0-9_-]+)\/upload-status$/);
+    if (workerLoraStatusMatch && method === 'GET') {
+      if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
+      const key = workerLoraStatusMatch[1];
+      const chunkDir = path.join(LORAS_DIR, `${key}.chunks`);
+      const existing = {};
+      if (fs.existsSync(chunkDir)) {
+        for (const fname of fs.readdirSync(chunkDir)) {
+          const m = fname.match(/^(\d+)\.bin$/);
+          if (!m) continue;
+          try {
+            const st = fs.statSync(path.join(chunkDir, fname));
+            if (st.isFile() && st.size > 0) existing[m[1]] = st.size;
+          } catch {
+            // ignore transient file
+          }
+        }
+      }
+      return sendJson(res, 200, { ok: true, existing });
+    }
+
     const workerLoraChunkMatch = pathname.match(/^\/api\/worker\/loras\/([a-zA-Z0-9_-]+)\/upload-chunk$/);
     if (workerLoraChunkMatch && method === 'POST') {
       if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
       const key = workerLoraChunkMatch[1];
       const index = Number(urlObj.searchParams.get('index') || 0);
       const total = Math.max(1, Number(urlObj.searchParams.get('total') || 1));
+      const finalizeOnly = urlObj.searchParams.get('finalize') === '1';
+      const expectedSha = String(urlObj.searchParams.get('sha256') || '').trim().toLowerCase();
       const chunkDir = path.join(LORAS_DIR, `${key}.chunks`);
       const destPath = path.join(LORAS_DIR, `${key}.tar.gz`);
-      fs.mkdirSync(chunkDir, { recursive: true });
-      const chunks = [];
-      await new Promise((resolve, reject) => {
-        req.on('data', (c) => chunks.push(c));
-        req.on('end', resolve);
-        req.on('error', reject);
-      });
-      fs.writeFileSync(path.join(chunkDir, `${index}.bin`), Buffer.concat(chunks));
-      if (index + 1 >= total) {
-        const outFd = fs.openSync(destPath, 'w');
+      await fs.promises.mkdir(chunkDir, { recursive: true });
+
+      if (!finalizeOnly) {
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', resolve);
+          req.on('error', reject);
+        });
+        const buf = Buffer.concat(chunks);
+        const tmpChunkPath = path.join(chunkDir, `${index}.bin.tmp_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`);
+        const finalChunkPath = path.join(chunkDir, `${index}.bin`);
+        await fs.promises.writeFile(tmpChunkPath, buf);
+        await fs.promises.rename(tmpChunkPath, finalChunkPath);
+      }
+
+      if (finalizeOnly || index + 1 >= total) {
+        const tmpDest = `${destPath}.tmp_${Date.now()}`;
+        const hash = expectedSha ? crypto.createHash('sha256') : null;
+        const outHandle = await fs.promises.open(tmpDest, 'w');
         try {
           for (let i = 0; i < total; i++) {
             const p = path.join(chunkDir, `${i}.bin`);
             if (!fs.existsSync(p)) throw new Error(`Missing chunk ${i}/${total}`);
-            fs.writeSync(outFd, fs.readFileSync(p));
+            const part = await fs.promises.readFile(p);
+            if (hash) hash.update(part);
+            await outHandle.write(part);
           }
-        } finally {
-          fs.closeSync(outFd);
+        } catch (err) {
+          await outHandle.close().catch(() => {});
+          await fs.promises.rm(tmpDest, { force: true }).catch(() => {});
+          throw err;
         }
-        fs.rmSync(chunkDir, { recursive: true, force: true });
-        const stat = fs.statSync(destPath);
+        await outHandle.close();
+
+        if (hash) {
+          const actualSha = hash.digest('hex');
+          if (actualSha !== expectedSha) {
+            await fs.promises.rm(tmpDest, { force: true }).catch(() => {});
+            await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+            return sendJson(res, 400, {
+              error: `LoRA archive SHA-256 mismatch (${actualSha.slice(0, 12)} != ${expectedSha.slice(0, 12)})`,
+            });
+          }
+        }
+
+        await fs.promises.rename(tmpDest, destPath);
+        loraFileHashCache.delete(destPath);
+        await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+        const stat = await fs.promises.stat(destPath);
         return sendJson(res, 200, {
           ok: true,
           done: true,
@@ -573,6 +650,7 @@ const server = http.createServer(async (req, res) => {
         ws.on('error', reject);
         req.on('error', reject);
       });
+      loraFileHashCache.delete(destPath);
       const stat = fs.statSync(destPath);
       return sendJson(res, 200, {
         ok: true,
@@ -588,7 +666,54 @@ const server = http.createServer(async (req, res) => {
       const key = workerLoraDownloadMatch[1];
       const filePath = path.join(LORAS_DIR, `${key}.tar.gz`);
       if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: 'Adapter archive not found' });
-      res.writeHead(200, { 'Content-Type': 'application/gzip' });
+
+      const offsetParam = urlObj.searchParams.get('offset');
+      const lenParam = urlObj.searchParams.get('len');
+      if (offsetParam !== null || lenParam !== null) {
+        const { size: totalBytes, sha256 } = getCachedFileSha256(filePath);
+        const start = Math.max(0, Number(offsetParam || 0));
+        const maxLen = Math.max(1, Math.min(8 * 1024 * 1024, Number(lenParam || 1024 * 1024)));
+        if (start >= totalBytes) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': '0',
+            'Cache-Control': 'no-store',
+            'X-Total-Bytes': String(totalBytes),
+            'X-Chunk-Offset': String(start),
+            'X-Chunk-Length': '0',
+            'X-File-Sha256': sha256,
+          });
+          res.end();
+          return;
+        }
+        const chunkLen = Math.min(maxLen, totalBytes - start);
+        const buf = Buffer.allocUnsafe(chunkLen);
+        const fh = await fs.promises.open(filePath, 'r');
+        try {
+          await fh.read(buf, 0, chunkLen, start);
+        } finally {
+          await fh.close();
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(chunkLen),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+          'X-Total-Bytes': String(totalBytes),
+          'X-Chunk-Offset': String(start),
+          'X-Chunk-Length': String(chunkLen),
+          'X-File-Sha256': sha256,
+        });
+        res.end(buf);
+        return;
+      }
+
+      const stat = fs.statSync(filePath);
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Length': String(stat.size),
+        'Accept-Ranges': 'bytes',
+      });
       fs.createReadStream(filePath).pipe(res);
       return;
     }
@@ -1065,9 +1190,12 @@ const server = http.createServer(async (req, res) => {
           modelId: requestedModel,
           adapterInfo: adapterInfo || null,
           messages: Array.isArray(body.messages) ? body.messages : [],
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.8,
-          topP: typeof body.top_p === 'number' ? body.top_p : 0.9,
+          temperature: typeof body.temperature === 'number' ? body.temperature : 0.75,
+          topP: typeof body.top_p === 'number' ? body.top_p : 0.85,
+          topK: typeof body.top_k === 'number' ? body.top_k : 20,
           repetitionPenalty: typeof body.repetition_penalty === 'number' ? body.repetition_penalty : 1.05,
+          presencePenalty: typeof body.presence_penalty === 'number' ? body.presence_penalty : 0.6,
+          loraScale: typeof body.lora_scale === 'number' ? body.lora_scale : 1.0,
           maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : 3200,
           enableThinking: typeof body.enable_thinking === 'boolean' ? body.enable_thinking : true,
         });
@@ -1731,14 +1859,14 @@ const server = http.createServer(async (req, res) => {
 
         const metrics = db
           .prepare(
-            'SELECT step, epoch, train_loss, eval_loss, lr, grad_norm, created_at FROM training_metrics WHERE run_id = ? ORDER BY step ASC'
+            'SELECT step, epoch, train_loss, eval_loss, lr, grad_norm, created_at FROM training_metrics WHERE run_id = ? ORDER BY step ASC, id ASC'
           )
           .all(row.id);
         const samples = db
-          .prepare('SELECT step, prompt, output, created_at FROM training_samples WHERE run_id = ? ORDER BY step ASC')
+          .prepare('SELECT step, prompt, output, created_at FROM training_samples WHERE run_id = ? ORDER BY step ASC, id ASC')
           .all(row.id);
         const logs = db
-          .prepare('SELECT line, created_at FROM training_logs WHERE run_id = ? ORDER BY id DESC LIMIT 200')
+          .prepare('SELECT line, created_at FROM training_logs WHERE run_id = ? ORDER BY id DESC LIMIT 500')
           .all(row.id)
           .reverse();
         const adapter = db

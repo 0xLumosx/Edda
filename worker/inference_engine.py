@@ -47,6 +47,29 @@ def _clean_chunk(txt: str) -> str:
     return txt
 
 
+def _apply_presence_penalty_scores(
+    input_ids,
+    scores,
+    penalty: float,
+    prompt_len: int,
+    exempt_ids: Optional[set] = None,
+):
+    """Apply OpenAI/vLLM-style additive presence penalty strictly to generated tokens."""
+    if penalty <= 0.0 or input_ids.shape[1] <= prompt_len:
+        return scores
+    gen_ids = input_ids[:, prompt_len:]
+    for b in range(gen_ids.shape[0]):
+        unique_ids = torch.unique(gen_ids[b])
+        if exempt_ids:
+            mask = torch.ones_like(unique_ids, dtype=torch.bool)
+            for eid in exempt_ids:
+                mask &= unique_ids != eid
+            unique_ids = unique_ids[mask]
+        if unique_ids.numel() > 0:
+            scores[b, unique_ids] = scores[b, unique_ids] - penalty
+    return scores
+
+
 def estimate_param_billions(model_id: str) -> float:
     m = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", str(model_id or ""))
     return float(m.group(1)) if m else 14.0
@@ -180,6 +203,7 @@ class EddaInferenceEngine:
         self.model = None
         self.has_peft_wrapper = False
         self.loaded_loras: Dict[str, str] = {}
+        self.adapter_base_scalings: Dict[str, Dict[str, float]] = {}
         self.precision_mode = "unloaded"
         self.gpu_lock = threading.Lock()
 
@@ -241,6 +265,7 @@ class EddaInferenceEngine:
         self.model.eval()
         self.has_peft_wrapper = False
         self.loaded_loras = {}
+        self.adapter_base_scalings = {}
         dtype_name = str(compute_dtype).replace("torch.", "")
         self.precision_mode = f"4bit-nf4-{dtype_name}" if use_4bit else dtype_name
         print(f"[Edda Infer:transformers] Ready ({self.precision_mode}).", flush=True)
@@ -253,6 +278,7 @@ class EddaInferenceEngine:
         self.tokenizer = None
         self.has_peft_wrapper = False
         self.loaded_loras = {}
+        self.adapter_base_scalings = {}
         self.precision_mode = "unloaded"
         gc.collect()
         if torch.cuda.is_available():
@@ -309,7 +335,45 @@ class EddaInferenceEngine:
                 self.model.load_adapter(path_str, adapter_name=adapter_key)
             self.model.eval()
             self.loaded_loras[adapter_key] = path_str
+            base_scales: Dict[str, float] = {}
+            for mod_name, mod in self.model.named_modules():
+                sc = getattr(mod, "scaling", None)
+                if isinstance(sc, dict) and adapter_key in sc:
+                    base_scales[mod_name] = float(sc[adapter_key])
+            self.adapter_base_scalings[adapter_key] = base_scales
             return list(self.loaded_loras.keys())
+
+    def _apply_adapter_scale(self, adapter_key: str, scale: float) -> None:
+        base_scales = self.adapter_base_scalings.get(adapter_key)
+        if not base_scales or self.model is None:
+            return
+        for mod_name, mod in self.model.named_modules():
+            if mod_name in base_scales:
+                sc = getattr(mod, "scaling", None)
+                if isinstance(sc, dict) and adapter_key in sc:
+                    sc[adapter_key] = base_scales[mod_name] * scale
+
+    def _collect_presence_exempt_ids(self) -> set:
+        exempt = set()
+        if self.tokenizer is None:
+            return exempt
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, int):
+            exempt.add(raw_eos)
+        elif isinstance(raw_eos, (list, tuple)):
+            exempt.update(x for x in raw_eos if isinstance(x, int))
+        for sid in getattr(self.tokenizer, "all_special_ids", []) or []:
+            if isinstance(sid, int):
+                exempt.add(sid)
+        # Never penalize newlines or core Chinese punctuation so paragraph breaks and sentence endings stay natural.
+        for sym in ("\n", "\n\n", "\r\n", "。", "，", "“", "”", "？", "！"):
+            try:
+                ids = self.tokenizer.encode(sym, add_special_tokens=False)
+                if len(ids) == 1:
+                    exempt.add(ids[0])
+            except Exception:
+                pass
+        return exempt
 
     def stream_chat(
         self,
@@ -322,12 +386,36 @@ class EddaInferenceEngine:
         enable_thinking: bool,
         stop_event: threading.Event,
         on_chunk: Callable[[str], None],
+        top_k: int = 20,
+        presence_penalty: float = 0.6,
+        lora_scale: float = 1.0,
     ) -> None:
-        from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
+        from transformers import (
+            LogitsProcessor,
+            LogitsProcessorList,
+            StoppingCriteria,
+            StoppingCriteriaList,
+            TextIteratorStreamer,
+        )
 
         class _EventStop(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs) -> bool:
                 return stop_event.is_set()
+
+        class _PresencePenaltyProcessor(LogitsProcessor):
+            def __init__(self, penalty: float, prompt_len: int, exempt_ids: set):
+                self.penalty = float(penalty)
+                self.prompt_len = max(0, int(prompt_len))
+                self.exempt_ids = exempt_ids
+
+            def __call__(self, input_ids, scores):
+                return _apply_presence_penalty_scores(
+                    input_ids,
+                    scores,
+                    self.penalty,
+                    self.prompt_len,
+                    self.exempt_ids,
+                )
 
         with self.gpu_lock:
             if self.model is None or self.tokenizer is None:
@@ -355,6 +443,7 @@ class EddaInferenceEngine:
                 max_length=self.max_model_len,
             )
             inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
+            prompt_len = int(inputs["input_ids"].shape[1])
 
             streamer = TextIteratorStreamer(
                 self.tokenizer,
@@ -374,16 +463,29 @@ class EddaInferenceEngine:
             if do_sample:
                 gen_kwargs["temperature"] = max(0.05, min(float(temperature), 2.0))
                 gen_kwargs["top_p"] = max(0.1, min(float(top_p), 1.0))
+                if top_k and int(top_k) > 0:
+                    gen_kwargs["top_k"] = max(1, min(int(top_k), 200))
             if repetition_penalty and repetition_penalty > 1.0:
                 gen_kwargs["repetition_penalty"] = float(repetition_penalty)
 
+            eff_presence = max(0.0, min(2.0, float(presence_penalty or 0.0)))
+            if eff_presence > 0.0:
+                exempt_ids = self._collect_presence_exempt_ids()
+                gen_kwargs["logits_processor"] = LogitsProcessorList(
+                    [_PresencePenaltyProcessor(eff_presence, prompt_len, exempt_ids)]
+                )
+
+            eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
             gen_error: List[Exception] = []
 
             def run_gen():
+                scaled_adapter = None
                 try:
                     if self.has_peft_wrapper:
-                        if model_id in self.loaded_loras:
+                        if model_id in self.loaded_loras and eff_lora_scale > 0.001:
                             self.model.set_adapter(model_id)
+                            self._apply_adapter_scale(model_id, eff_lora_scale)
+                            scaled_adapter = model_id
                             with torch.inference_mode():
                                 self.model.generate(**gen_kwargs)
                         else:
@@ -395,6 +497,9 @@ class EddaInferenceEngine:
                 except Exception as exc:
                     gen_error.append(exc)
                     streamer.end()
+                finally:
+                    if scaled_adapter is not None:
+                        self._apply_adapter_scale(scaled_adapter, 1.0)
 
             thread = threading.Thread(target=run_gen, daemon=True)
             thread.start()
@@ -589,7 +694,11 @@ class VllmInferenceEngine:
         enable_thinking: bool,
         stop_event: threading.Event,
         on_chunk: Callable[[str], None],
+        top_k: int = 20,
+        presence_penalty: float = 0.6,
+        lora_scale: float = 1.0,
     ) -> None:
+        del lora_scale  # vLLM OpenAI API does not support per-request adapter alpha scaling
         if not self.is_loaded():
             raise RuntimeError("vLLM server is not running")
 
@@ -603,6 +712,10 @@ class VllmInferenceEngine:
             "max_tokens": max(16, min(int(max_tokens), 8192)),
             "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         }
+        if top_k and int(top_k) > 0:
+            body["top_k"] = max(1, min(int(top_k), 200))
+        if presence_penalty and float(presence_penalty) > 0.0:
+            body["presence_penalty"] = max(0.0, min(2.0, float(presence_penalty)))
         if repetition_penalty and repetition_penalty > 1.0:
             body["repetition_penalty"] = float(repetition_penalty)
 

@@ -442,6 +442,15 @@ function normalizeRecord(rec, format) {
   return rec;
 }
 
+export function normalizeParagraphBreaks(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function extractCleanOverlapTail(text, maxOverlapChars) {
   if (!text || maxOverlapChars <= 0) return '';
   const paras = text
@@ -456,7 +465,7 @@ function extractCleanOverlapTail(text, maxOverlapChars) {
   const softCap = Math.round(maxOverlapChars * 1.35);
   for (let i = paras.length - 1; i >= 0; i--) {
     const p = paras[i];
-    if (picked.length > 0 && total + p.length + 1 > softCap) break;
+    if (picked.length > 0 && total + p.length + 2 > softCap) break;
     if (picked.length === 0 && p.length > softCap) {
       // Single overlong paragraph: snap forward to the first complete sentence boundary inside the tail window
       const win = p.slice(-Math.min(p.length, Math.round(maxOverlapChars * 1.5)));
@@ -468,15 +477,16 @@ function extractCleanOverlapTail(text, maxOverlapChars) {
       return '';
     }
     picked.unshift(p);
-    total += p.length + 1;
+    total += p.length + 2;
     if (total >= maxOverlapChars) break;
   }
-  return picked.join('\n').trim();
+  return picked.join('\n\n').trim();
 }
 
 /**
  * Splits raw novel text (.txt / .md) into clean training chunks by chapter heading
- * or target character length with optional sentence/paragraph-aligned overlap.
+ * or target character length with optional sentence/paragraph-aligned overlap,
+ * always preserving standard double-newline (\n\n) paragraph breaks.
  */
 export function chunkRawNovelText(rawText, options = {}) {
   const mode = options.splitMode === 'chapter' ? 'chapter' : 'length';
@@ -508,18 +518,18 @@ export function chunkRawNovelText(rawText, options = {}) {
 
   for (const src of sources) {
     if (src.length <= chunkChars * 1.35 && mode === 'chapter') {
-      chunks.push(src);
+      chunks.push(normalizeParagraphBreaks(src));
       continue;
     }
     const paragraphs = src.split(/\n+/).map((p) => p.trim()).filter(Boolean);
     let current = '';
     for (const para of paragraphs) {
-      if (current && current.length + para.length + 1 > chunkChars) {
+      if (current && current.length + para.length + 2 > chunkChars) {
         chunks.push(current.trim());
         const tail = overlapChars > 0 ? extractCleanOverlapTail(current, overlapChars) : '';
-        current = tail ? `${tail}\n${para}` : para;
+        current = tail ? `${tail}\n\n${para}` : para;
       } else {
-        current = current ? `${current}\n${para}` : para;
+        current = current ? `${current}\n\n${para}` : para;
       }
     }
     if (current.trim().length >= 40) {

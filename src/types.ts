@@ -206,7 +206,10 @@ export interface WritingParams {
   enableThinking: boolean;
   temperature: number;
   topP: number;
+  topK: number;
   repetitionPenalty: number;
+  presencePenalty: number;
+  loraScale: number;
   includePrevEnding: boolean;
   enableMemoryRetrieval: boolean;
 }

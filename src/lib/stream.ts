@@ -3,7 +3,10 @@ export interface StreamChatParams {
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature: number;
   topP: number;
+  topK?: number;
   repetitionPenalty: number;
+  presencePenalty?: number;
+  loraScale?: number;
   maxTokens: number;
   enableThinking: boolean;
   signal: AbortSignal;
@@ -31,7 +34,10 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
       messages: params.messages,
       temperature: params.temperature,
       top_p: params.topP,
+      top_k: params.topK ?? 20,
       repetition_penalty: params.repetitionPenalty,
+      presence_penalty: params.presencePenalty ?? 0.6,
+      lora_scale: params.loraScale ?? 1.0,
       max_tokens: params.maxTokens,
       enable_thinking: params.enableThinking,
     }),

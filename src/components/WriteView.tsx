@@ -98,6 +98,15 @@ function stripJsonFence(raw: string): string {
   return trimmed;
 }
 
+function formatProseParagraphs(raw: string): string {
+  return String(raw || '')
+    .replace(/\r\n?/g, '\n')
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 export const WriteView: React.FC<WriteViewProps> = ({
   modelsData,
   onRefreshModels,
@@ -118,9 +127,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
     customStyle: '',
     targetWords: 2000,
     enableThinking: true,
-    temperature: 0.8,
-    topP: 0.9,
+    temperature: 0.75,
+    topP: 0.85,
+    topK: 20,
     repetitionPenalty: 1.05,
+    presencePenalty: 0.6,
+    loraScale: 0.6,
     includePrevEnding: true,
     enableMemoryRetrieval: true,
   });
@@ -900,7 +912,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       isShort
         ? '你是 Edda，一位注重结构完整、人物鲜活与文学质感的中文短篇小说作家。'
         : '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现、段落之间用空行清晰分段；严禁复述提示词或照抄上文衔接内容，严格遵守全书主旨与每位角色的性格底线、说话口癖，绝不 OOC。',
       styleGuide,
       isShort
         ? mode === 'continue'
@@ -1224,7 +1236,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
         messages: buildMessages(promptText, mode, retrieved),
         temperature: params.temperature,
         topP: params.topP,
+        topK: params.topK,
         repetitionPenalty: params.repetitionPenalty,
+        presencePenalty: params.presencePenalty,
+        loraScale: currentModelDisplay.kind === 'lora' ? params.loraScale : 1.0,
         maxTokens: estimatedMaxTokens,
         enableThinking: params.enableThinking,
         signal: controller.signal,
@@ -1688,8 +1703,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
     if (!activeChapter?.content.trim()) return;
     const isShort = novel?.workMode === 'short';
     const heading = isShort ? novel?.title || '' : activeChapter.title;
+    const formatted = formatProseParagraphs(activeChapter.content);
     try {
-      await navigator.clipboard.writeText(heading ? `${heading}\n\n${activeChapter.content}` : activeChapter.content);
+      await navigator.clipboard.writeText(heading ? `${heading}\n\n${formatted}` : formatted);
       setCopied(true);
       showToast(isShort ? '已复制短篇正文' : '已复制本章正文');
       setTimeout(() => setCopied(false), 1800);
@@ -1706,13 +1722,18 @@ export const WriteView: React.FC<WriteViewProps> = ({
           `# ${novel.title}`,
           novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
           '',
-          activeChapter?.content.trim() || '（待撰写）',
+          formatProseParagraphs(activeChapter?.content || '') || '（待撰写）',
           '',
         ].join('\n')
       : [
           `# ${novel.title}`,
           novel.theme ? `\n> 主旨：${novel.theme}\n` : '',
-          ...chapters.flatMap((c) => [`## ${c.title}`, '', c.content.trim() || '（待撰写）', '']),
+          ...chapters.flatMap((c) => [
+            `## ${c.title}`,
+            '',
+            formatProseParagraphs(c.content) || '（待撰写）',
+            '',
+          ]),
         ].join('\n');
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -2918,6 +2939,20 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     onChange={(e) => setParams((p) => ({ ...p, topP: parseFloat(e.target.value) }))}
                   />
                 </div>
+                <div className="slider-item" title="Qwen3 官方建议 Top-K = 20；设为 0 则关闭截断">
+                  <div className="slider-head">
+                    <span>Top-K</span>
+                    <span className="mono">{params.topK > 0 ? params.topK : '关闭'}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={params.topK}
+                    onChange={(e) => setParams((p) => ({ ...p, topK: parseInt(e.target.value, 10) }))}
+                  />
+                </div>
                 <div className="slider-item">
                   <div className="slider-head">
                     <span>Repetition Penalty</span>
@@ -2933,6 +2968,55 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       setParams((p) => ({
                         ...p,
                         repetitionPenalty: parseFloat(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div
+                  className="slider-item"
+                  title="存在惩罚（Presence Penalty）：压制 Qwen3 非思考模式与 LoRA 复读循环，不惩罚换行和基础标点"
+                >
+                  <div className="slider-head">
+                    <span>Presence Penalty</span>
+                    <span className="mono">{params.presencePenalty.toFixed(2)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={params.presencePenalty}
+                    onChange={(e) =>
+                      setParams((p) => ({
+                        ...p,
+                        presencePenalty: parseFloat(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+                <div
+                  className={`slider-item ${currentModelDisplay.kind !== 'lora' ? 'is-disabled' : ''}`}
+                  title="实时缩放 LoRA 适配器注入强度（推荐 0.45–0.65，保留文风同时保持底座逻辑与分段能力）"
+                >
+                  <div className="slider-head">
+                    <span>LoRA 风格强度</span>
+                    <span className="mono">
+                      {currentModelDisplay.kind === 'lora'
+                        ? params.loraScale.toFixed(2)
+                        : '仅 LoRA'}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.2}
+                    step={0.05}
+                    disabled={currentModelDisplay.kind !== 'lora'}
+                    value={params.loraScale}
+                    onChange={(e) =>
+                      setParams((p) => ({
+                        ...p,
+                        loraScale: parseFloat(e.target.value),
                       }))
                     }
                   />

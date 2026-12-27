@@ -55,13 +55,23 @@ export default function App() {
   const [editingQueuedRunId, setEditingQueuedRunId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [datasetsVersion, setDatasetsVersion] = useState(0);
+  const [runUpdateTick, setRunUpdateTick] = useState(0);
 
-  const [liveEvents, setLiveEvents] = useState<{
-    metric?: { runId: string; item: TrainingMetric };
-    log?: { runId: string; item: TrainingLog };
-    sample?: { runId: string; item: TrainingSample };
-    updateTick: number;
-  }>({ updateTick: 0 });
+  type LiveRunEvent =
+    | { type: 'metric'; runId: string; item: TrainingMetric }
+    | { type: 'log'; runId: string; item: TrainingLog }
+    | { type: 'sample'; runId: string; item: TrainingSample };
+
+  const liveListenersRef = useRef<Set<(ev: LiveRunEvent) => void>>(new Set());
+  const emitLiveEvent = useCallback((ev: LiveRunEvent) => {
+    liveListenersRef.current.forEach((fn) => fn(ev));
+  }, []);
+  const subscribeLiveEvent = useCallback((fn: (ev: LiveRunEvent) => void) => {
+    liveListenersRef.current.add(fn);
+    return () => {
+      liveListenersRef.current.delete(fn);
+    };
+  }, []);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -124,6 +134,15 @@ export default function App() {
     refreshRuns();
 
     const es = new EventSource('/api/events', { withCredentials: true });
+    let sseOpenedOnce = false;
+    es.onopen = () => {
+      if (sseOpenedOnce) {
+        refreshRuns();
+        refreshModels();
+        setRunUpdateTick((t) => t + 1);
+      }
+      sseOpenedOnce = true;
+    };
 
     es.addEventListener('workers', (e) => {
       try {
@@ -190,7 +209,7 @@ export default function App() {
         const msg = JSON.parse((e as MessageEvent).data);
         refreshRuns();
         refreshModels();
-        setLiveEvents((prev) => ({ ...prev, updateTick: prev.updateTick + 1 }));
+        setRunUpdateTick((t) => t + 1);
         if (msg.status === 'completed') {
           showToast('模型训练完成，已自动入库并可供全员试写');
         } else if (msg.status === 'failed') {
@@ -205,36 +224,34 @@ export default function App() {
       try {
         const msg = JSON.parse((e as MessageEvent).data);
         setRuns((prev) =>
-          prev.map((r) =>
-            r.id === msg.runId
-              ? {
-                  ...r,
-                  currentStep: msg.step,
-                  totalSteps: msg.totalSteps || r.totalSteps,
-                  currentEpoch: msg.epoch ?? r.currentEpoch,
-                  latestLoss: msg.trainLoss ?? r.latestLoss,
-                  evalLoss: msg.evalLoss ?? r.evalLoss,
-                  latestLr: msg.lr ?? r.latestLr,
-                  etaSec: msg.etaSec ?? r.etaSec,
-                }
-              : r
-          )
+          prev.map((r) => {
+            if (r.id !== msg.runId) return r;
+            const isForward = msg.step >= r.currentStep;
+            return {
+              ...r,
+              currentStep: Math.max(r.currentStep, msg.step),
+              totalSteps: msg.totalSteps || r.totalSteps,
+              currentEpoch: isForward ? (msg.epoch ?? r.currentEpoch) : r.currentEpoch,
+              latestLoss: isForward ? (msg.trainLoss ?? r.latestLoss) : r.latestLoss,
+              evalLoss: isForward ? (msg.evalLoss ?? r.evalLoss) : r.evalLoss,
+              latestLr: isForward ? (msg.lr ?? r.latestLr) : r.latestLr,
+              etaSec: isForward ? (msg.etaSec ?? r.etaSec) : r.etaSec,
+            };
+          })
         );
-        setLiveEvents((prev) => ({
-          ...prev,
-          metric: {
-            runId: msg.runId,
-            item: {
-              step: msg.step,
-              epoch: msg.epoch,
-              trainLoss: msg.trainLoss,
-              evalLoss: msg.evalLoss,
-              lr: msg.lr,
-              gradNorm: msg.gradNorm,
-              ts: msg.ts,
-            },
+        emitLiveEvent({
+          type: 'metric',
+          runId: msg.runId,
+          item: {
+            step: msg.step,
+            epoch: msg.epoch,
+            trainLoss: msg.trainLoss,
+            evalLoss: msg.evalLoss,
+            lr: msg.lr,
+            gradNorm: msg.gradNorm,
+            ts: msg.ts,
           },
-        }));
+        });
       } catch {
         // ignore
       }
@@ -243,10 +260,11 @@ export default function App() {
     es.addEventListener('run_log', (e) => {
       try {
         const msg = JSON.parse((e as MessageEvent).data);
-        setLiveEvents((prev) => ({
-          ...prev,
-          log: { runId: msg.runId, item: { line: msg.line, ts: msg.ts } },
-        }));
+        emitLiveEvent({
+          type: 'log',
+          runId: msg.runId,
+          item: { line: msg.line, ts: msg.ts },
+        });
       } catch {
         // ignore
       }
@@ -255,13 +273,11 @@ export default function App() {
     es.addEventListener('run_sample', (e) => {
       try {
         const msg = JSON.parse((e as MessageEvent).data);
-        setLiveEvents((prev) => ({
-          ...prev,
-          sample: {
-            runId: msg.runId,
-            item: { step: msg.step, prompt: msg.prompt, output: msg.output, ts: msg.ts },
-          },
-        }));
+        emitLiveEvent({
+          type: 'sample',
+          runId: msg.runId,
+          item: { step: msg.step, prompt: msg.prompt, output: msg.output, ts: msg.ts },
+        });
       } catch {
         // ignore
       }
@@ -270,7 +286,7 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, [user, refreshModels, refreshRuns, showToast]);
+  }, [user, refreshModels, refreshRuns, showToast, emitLiveEvent]);
 
   const handleLogout = async () => {
     await api.logout().catch(() => {});
@@ -466,7 +482,8 @@ export default function App() {
               setEditingQueuedRunId(runId);
               setActiveTab('train');
             }}
-            liveEventCounter={liveEvents}
+            runUpdateTick={runUpdateTick}
+            subscribeLiveEvent={subscribeLiveEvent}
             showToast={showToast}
           />
         )}

@@ -5,6 +5,17 @@ import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker, setSetti
 
 const MAX_TELEMETRY_POINTS = 120;
 const DISCONNECT_GRACE_MS = Math.max(1_000, Number(process.env.EDDA_WORKER_GRACE_MS || 120_000));
+const SERVER_WS_PING_MS = Math.max(5_000, Number(process.env.EDDA_WS_PING_MS || 25_000));
+const RELIABLE_EVENT_TYPES = new Set([
+  'train_started',
+  'train_metric',
+  'train_log',
+  'train_sample',
+  'train_complete',
+  'train_stopped',
+  'train_failed',
+  'adapter_synced',
+]);
 
 class WorkerHub {
   constructor() {
@@ -16,6 +27,8 @@ class WorkerHub {
     this.sseClientsByUser = new Map();
     /** @type {Map<string, any>} */
     this.activeInferences = new Map();
+    /** @type {Map<string, number>} */
+    this.lastEventSeqByBoot = new Map();
   }
 
   _clearDisconnectedRunByRunId(runId) {
@@ -68,8 +81,34 @@ class WorkerHub {
 
   handleWorkerSocket(ws) {
     let workerId = null;
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+    const pingTimer = setInterval(() => {
+      if (ws.readyState !== 1) return;
+      if (!ws.isAlive) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      ws.isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        // ignore
+      }
+    }, SERVER_WS_PING_MS);
+
+    ws.on('error', () => {
+      clearInterval(pingTimer);
+    });
 
     ws.on('message', (raw) => {
+      ws.isAlive = true;
       let msg;
       try {
         msg = JSON.parse(raw.toString('utf8'));
@@ -142,6 +181,7 @@ class WorkerHub {
 
         const worker = {
           id: workerId,
+          bootId: msg.bootId ? String(msg.bootId) : prev?.bootId || null,
           ws,
           name: String(msg.name || workerId),
           role: ['both', 'train', 'infer'].includes(msg.role) ? msg.role : 'both',
@@ -163,6 +203,13 @@ class WorkerHub {
           latestTelemetry: prev?.latestTelemetry || null,
         };
         this.workers.set(workerId, worker);
+        if (prev && prev.ws && prev.ws !== ws) {
+          try {
+            prev.ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
         console.log(
           `[Edda Hub] Worker connected: ${worker.name} (${worker.gpuName}, role=${worker.role}, engine=${worker.engine}, model=${worker.baseModel})`
         );
@@ -175,6 +222,44 @@ class WorkerHub {
       const worker = this.workers.get(workerId);
       if (!worker) return;
       worker.lastSeenAt = Date.now();
+
+      // Reliable ordered training event deduplication & acknowledgment
+      const isReliableEvent = RELIABLE_EVENT_TYPES.has(type);
+      const rawSeq = msg.eventSeq != null ? Number(msg.eventSeq) : 0;
+      const hasEventSeq = isReliableEvent && Number.isFinite(rawSeq) && rawSeq > 0;
+      const bootKey = hasEventSeq ? `${workerId}:${msg.bootId || worker.bootId || 'legacy'}` : null;
+      const ackEvent = () => {
+        if (!hasEventSeq) return;
+        const prevSeq = this.lastEventSeqByBoot.get(bootKey) || 0;
+        if (rawSeq > prevSeq) {
+          this.lastEventSeqByBoot.set(bootKey, rawSeq);
+          if (this.lastEventSeqByBoot.size > 200) {
+            const oldestKey = this.lastEventSeqByBoot.keys().next().value;
+            if (oldestKey) this.lastEventSeqByBoot.delete(oldestKey);
+          }
+        }
+        if (ws.readyState === 1) {
+          try {
+            ws.send(JSON.stringify({ type: 'event_ack', eventSeq: rawSeq }));
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      if (hasEventSeq) {
+        const lastAcked = this.lastEventSeqByBoot.get(bootKey) || 0;
+        if (rawSeq <= lastAcked) {
+          if (ws.readyState === 1) {
+            try {
+              ws.send(JSON.stringify({ type: 'event_ack', eventSeq: rawSeq }));
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+      }
 
       if (type === 'telemetry') {
         const incomingStatus = String(msg.status || worker.status);
@@ -303,10 +388,14 @@ class WorkerHub {
 
       if (type === 'train_started') {
         const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
+        if (!run) {
+          ackEvent();
+          return;
+        }
+        const eventTs = Number(msg.eventTs) || Date.now();
         db.prepare(
-          "UPDATE training_runs SET status = 'running', total_steps = ?, started_at = ?, worker_id = ?, worker_gpu = ? WHERE id = ?"
-        ).run(Number(msg.totalSteps || 0), Date.now(), worker.id, worker.gpuName, run.id);
+          "UPDATE training_runs SET status = 'running', total_steps = ?, started_at = COALESCE(started_at, ?), worker_id = ?, worker_gpu = ? WHERE id = ?"
+        ).run(Number(msg.totalSteps || 0), eventTs, worker.id, worker.gpuName, run.id);
         this.broadcastToAll('run_update', {
           runId: run.id,
           status: 'running',
@@ -314,13 +403,17 @@ class WorkerHub {
           workerGpu: worker.gpuName,
         });
         this.broadcastWorkersToAll();
+        ackEvent();
         return;
       }
 
       if (type === 'train_metric') {
-        const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
-        const now = Date.now();
+        const run = db.prepare('SELECT id, user_id, current_step FROM training_runs WHERE id = ?').get(msg.runId);
+        if (!run) {
+          ackEvent();
+          return;
+        }
+        const eventTs = Number(msg.eventTs) || Date.now();
         const step = Number(msg.step || 0);
         const totalSteps = Number(msg.totalSteps || 0);
         const epoch = msg.epoch != null ? Number(msg.epoch) : null;
@@ -332,19 +425,35 @@ class WorkerHub {
 
         db.prepare(
           'INSERT INTO training_metrics (run_id, step, epoch, train_loss, eval_loss, lr, grad_norm, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(run.id, step, epoch, trainLoss, evalLoss, lr, gradNorm, now);
+        ).run(run.id, step, epoch, trainLoss, evalLoss, lr, gradNorm, eventTs);
 
         db.prepare(
           `UPDATE training_runs
-           SET current_step = ?,
+           SET current_step = CASE WHEN ? >= current_step THEN ? ELSE current_step END,
                total_steps = CASE WHEN ? > 0 THEN ? ELSE total_steps END,
-               current_epoch = COALESCE(?, current_epoch),
-               latest_loss = COALESCE(?, latest_loss),
-               eval_loss = COALESCE(?, eval_loss),
-               latest_lr = COALESCE(?, latest_lr),
-               eta_sec = ?
+               current_epoch = CASE WHEN ? >= current_step THEN COALESCE(?, current_epoch) ELSE current_epoch END,
+               latest_loss = CASE WHEN ? >= current_step THEN COALESCE(?, latest_loss) ELSE latest_loss END,
+               eval_loss = CASE WHEN ? >= current_step THEN COALESCE(?, eval_loss) ELSE eval_loss END,
+               latest_lr = CASE WHEN ? >= current_step THEN COALESCE(?, latest_lr) ELSE latest_lr END,
+               eta_sec = CASE WHEN ? >= current_step THEN ? ELSE eta_sec END
            WHERE id = ?`
-        ).run(step, totalSteps, totalSteps, epoch, trainLoss, evalLoss, lr, etaSec, run.id);
+        ).run(
+          step,
+          step,
+          totalSteps,
+          totalSteps,
+          step,
+          epoch,
+          step,
+          trainLoss,
+          step,
+          evalLoss,
+          step,
+          lr,
+          step,
+          etaSec,
+          run.id
+        );
 
         this.broadcastToAll('run_metric', {
           runId: run.id,
@@ -356,43 +465,63 @@ class WorkerHub {
           lr,
           gradNorm,
           etaSec,
-          ts: now,
+          ts: eventTs,
         });
+        ackEvent();
         return;
       }
 
       if (type === 'train_log') {
         const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
-        const now = Date.now();
+        if (!run) {
+          ackEvent();
+          return;
+        }
+        const eventTs = Number(msg.eventTs) || Date.now();
         const line = String(msg.line || '').slice(0, 2000);
-        if (!line) return;
+        if (!line) {
+          ackEvent();
+          return;
+        }
         db.prepare('INSERT INTO training_logs (run_id, line, created_at) VALUES (?, ?, ?)').run(
           run.id,
           line,
-          now
+          eventTs
         );
-        this.broadcastToAll('run_log', { runId: run.id, line, ts: now });
+        this.broadcastToAll('run_log', { runId: run.id, line, ts: eventTs });
+        ackEvent();
         return;
       }
 
       if (type === 'train_sample') {
         const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
-        const now = Date.now();
+        if (!run) {
+          ackEvent();
+          return;
+        }
+        const eventTs = Number(msg.eventTs) || Date.now();
         const step = Number(msg.step || 0);
         const prompt = String(msg.prompt || '');
         const output = String(msg.output || '');
-        db.prepare(
-          'INSERT INTO training_samples (run_id, step, prompt, output, created_at) VALUES (?, ?, ?, ?, ?)'
-        ).run(run.id, step, prompt, output, now);
-        this.broadcastToAll('run_sample', { runId: run.id, step, prompt, output, ts: now });
+        const dupSample = db
+          .prepare('SELECT id FROM training_samples WHERE run_id = ? AND step = ? AND output = ? LIMIT 1')
+          .get(run.id, step, output);
+        if (!dupSample) {
+          db.prepare(
+            'INSERT INTO training_samples (run_id, step, prompt, output, created_at) VALUES (?, ?, ?, ?, ?)'
+          ).run(run.id, step, prompt, output, eventTs);
+          this.broadcastToAll('run_sample', { runId: run.id, step, prompt, output, ts: eventTs });
+        }
+        ackEvent();
         return;
       }
 
       if (type === 'train_complete' || type === 'train_stopped') {
         const run = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
+        if (!run) {
+          ackEvent();
+          return;
+        }
         this._clearDisconnectedRunByRunId(run.id);
         const finalStatus = type === 'train_stopped' ? 'stopped' : 'completed';
         const now = Date.now();
@@ -465,6 +594,7 @@ class WorkerHub {
           adapter: createdAdapter,
         });
         this.broadcastWorkersToAll();
+        ackEvent();
         this.dispatchQueue();
         return;
       }
@@ -481,12 +611,16 @@ class WorkerHub {
           );
           console.log(`[Edda Hub] Adapter synced in background: ${msg.adapterKey} -> ${msg.storageUri}`);
         }
+        ackEvent();
         return;
       }
 
       if (type === 'train_failed') {
         const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
-        if (!run) return;
+        if (!run) {
+          ackEvent();
+          return;
+        }
         this._clearDisconnectedRunByRunId(run.id);
         const now = Date.now();
         const errText = String(msg.error || 'Training failed');
@@ -506,11 +640,13 @@ class WorkerHub {
           finishedAt: now,
         });
         this.broadcastWorkersToAll();
+        ackEvent();
         this.dispatchQueue();
       }
     });
 
     ws.on('close', () => {
+      clearInterval(pingTimer);
       if (!workerId) return;
       const worker = this.workers.get(workerId);
       if (worker && worker.ws === ws) {
@@ -1040,7 +1176,10 @@ class WorkerHub {
     messages,
     temperature,
     topP,
+    topK = 20,
     repetitionPenalty,
+    presencePenalty = 0.6,
+    loraScale = 1.0,
     maxTokens,
     enableThinking,
   }) {
@@ -1130,7 +1269,10 @@ class WorkerHub {
         messages,
         temperature,
         topP,
+        topK,
         repetitionPenalty,
+        presencePenalty,
+        loraScale,
         maxTokens,
         enableThinking,
       })

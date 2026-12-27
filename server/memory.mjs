@@ -388,7 +388,6 @@ export function stripFootnoteAnnotations(text) {
   for (const rawLine of rawLines) {
     const trimmed = rawLine.trim();
     if (!trimmed) {
-      if (kept.length > 0 && kept[kept.length - 1] !== '') kept.push('');
       continue;
     }
 
@@ -426,7 +425,8 @@ export function stripFootnoteAnnotations(text) {
     }
   }
 
-  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  // Always separate kept prose paragraphs with double newlines (\n\n) so SFT targets preserve clean paragraphing.
+  return kept.join('\n\n').trim();
 }
 
 function extractCleanTailForPrompt(text, maxChars = 500) {
@@ -739,7 +739,7 @@ export async function synthesizeMemoryAlignedSft({
 
     const sysParts = [
       '你是 Edda，一位注重长篇连贯性、人物性格一致性与文学细节的中文小说作家。',
-      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现；严禁复述提示词或照抄上文衔接内容，严格遵守指定叙事人称、全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不擅自切换人称或 OOC。',
+      '写作准则：直接输出高质量小说正文，不要写开场白或结尾总结，不要用 Markdown 标题或列表符号，以自然段落呈现、段落之间用空行清晰分段；严禁复述提示词或照抄上文衔接内容，严格遵守指定叙事人称、全书主旨、本章禁区与每位角色的性格底线、说话口癖，绝不擅自切换人称或 OOC。',
       `叙事人称与视角：${narrativePov}`,
       styleNote ? `文风要求：${styleNote}` : '',
       `【全书主旨与不可违背底线】\n${theme}`,

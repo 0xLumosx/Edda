@@ -21,8 +21,9 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import websockets
 
@@ -30,6 +31,19 @@ from inference_engine import create_inference_engine
 from storage_client import TransferAbortedError, download_adapter, download_dataset, upload_adapter
 
 SUBPROC_EVENT_PREFIX = "@@EDDA_EVENT@@"
+RELIABLE_EVENT_TYPES = frozenset(
+    {
+        "train_started",
+        "train_metric",
+        "train_log",
+        "train_sample",
+        "train_complete",
+        "train_stopped",
+        "train_failed",
+        "adapter_synced",
+    }
+)
+MAX_RELIABLE_OUTBOX = 10000
 
 
 def ws_to_http_base(ws_url: str) -> str:
@@ -120,12 +134,69 @@ class EddaWorkerAgent:
         self.active_train_stop_flag: Optional[Path] = None
         self.active_run_id: Optional[str] = None
 
+        self.boot_id = f"boot_{uuid.uuid4().hex[:8]}"
+        self._outbox_lock = threading.Lock()
+        self._reliable_seq = 0
+        self._reliable_outbox: List[Dict[str, Any]] = []
+        self._outbox_wakeup: Optional[asyncio.Event] = None
+
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.send_queue: Optional[asyncio.Queue] = None
 
+    def emit_reliable_threadsafe(self, payload: Dict[str, Any]) -> int:
+        with self._outbox_lock:
+            self._reliable_seq += 1
+            seq = self._reliable_seq
+            item = dict(payload)
+            item["eventSeq"] = seq
+            item["bootId"] = self.boot_id
+            item.setdefault("eventTs", int(time.time() * 1000))
+            self._reliable_outbox.append(item)
+            if len(self._reliable_outbox) > MAX_RELIABLE_OUTBOX:
+                self._reliable_outbox = self._reliable_outbox[-MAX_RELIABLE_OUTBOX:]
+
+        loop = self.loop
+        wakeup = self._outbox_wakeup
+        if loop and wakeup:
+            try:
+                loop.call_soon_threadsafe(wakeup.set)
+            except RuntimeError:
+                pass
+        return seq
+
+    def _ack_reliable_events(self, acked_seq: int) -> None:
+        if acked_seq <= 0:
+            return
+        with self._outbox_lock:
+            if self._reliable_outbox:
+                self._reliable_outbox = [
+                    ev for ev in self._reliable_outbox if int(ev.get("eventSeq", 0)) > acked_seq
+                ]
+
+    def _enqueue_ephemeral(self, payload: Dict[str, Any], drop_if_congested: bool = False) -> None:
+        loop = self.loop
+        queue = self.send_queue
+        if not loop or not queue:
+            return
+
+        def _put():
+            if drop_if_congested and queue.qsize() >= 16:
+                return
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(_put)
+        except RuntimeError:
+            pass
+
     def emit_threadsafe(self, payload: Dict[str, Any]) -> None:
-        if self.loop and self.send_queue:
-            self.loop.call_soon_threadsafe(self.send_queue.put_nowait, payload)
+        if payload.get("type") in RELIABLE_EVENT_TYPES:
+            self.emit_reliable_threadsafe(payload)
+            return
+        self._enqueue_ephemeral(payload, drop_if_congested=(payload.get("type") == "telemetry"))
 
     def _preload_inference_bg(self) -> None:
         if self.role not in ("both", "infer"):
@@ -140,20 +211,21 @@ class EddaWorkerAgent:
             traceback.print_exc()
             self.status = "error"
 
+    def _build_telemetry_payload(self, stats: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "type": "telemetry",
+            "status": self.status,
+            "engine": self.engine,
+            "baseModel": self.infer_engine.base_model_id,
+            "activeModelKey": self.infer_engine.active_model_key,
+            "precision": self.infer_engine.precision_mode,
+            "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
+            **stats,
+        }
+
     def _emit_telemetry_now(self) -> None:
         stats = query_gpu_telemetry()
-        self.emit_threadsafe(
-            {
-                "type": "telemetry",
-                "status": self.status,
-                "engine": self.engine,
-                "baseModel": self.infer_engine.base_model_id,
-                "activeModelKey": self.infer_engine.active_model_key,
-                "precision": self.infer_engine.precision_mode,
-                "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
-                **stats,
-            }
-        )
+        self.emit_threadsafe(self._build_telemetry_payload(stats))
 
     def _handle_switch_model(self, msg: Dict[str, Any]) -> None:
         req_id = str(msg.get("requestId") or "")
@@ -263,9 +335,12 @@ class EddaWorkerAgent:
                 self.infer_engine.stream_chat(
                     model_id=str(msg.get("model", self.infer_engine.base_model_id)),
                     messages=msg.get("messages") or [],
-                    temperature=float(msg.get("temperature", 0.8)),
-                    top_p=float(msg.get("topP", 0.9)),
+                    temperature=float(msg.get("temperature", 0.75)),
+                    top_p=float(msg.get("topP", 0.85)),
+                    top_k=int(msg.get("topK", 20)),
                     repetition_penalty=float(msg.get("repetitionPenalty", 1.05)),
+                    presence_penalty=float(msg.get("presencePenalty", 0.6)),
+                    lora_scale=float(msg.get("loraScale", 1.0)),
                     max_tokens=int(msg.get("maxTokens", 3200)),
                     enable_thinking=bool(msg.get("enableThinking", True)),
                     stop_event=stop_event,
@@ -550,51 +625,96 @@ class EddaWorkerAgent:
                 )
                 async with websockets.connect(
                     connect_url,
-                    ping_interval=30,
-                    ping_timeout=90,
+                    ping_interval=15,
+                    ping_timeout=20,
                     max_size=16 * 1024 * 1024,
                 ) as ws:
                     backoff = 2
                     self.send_queue = asyncio.Queue()
+                    self._outbox_wakeup = asyncio.Event()
+                    self._outbox_wakeup.set()
+                    ws_send_lock = asyncio.Lock()
 
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "register",
-                                "workerId": self.worker_id,
-                                "name": self.name,
-                                "role": self.role,
-                                "engine": self.engine,
-                                "gpuName": self.hw["gpuName"],
-                                "vramTotalMb": self.hw["vramTotalMb"],
-                                "computeCap": self.hw["computeCap"],
-                                "baseModel": self.infer_engine.base_model_id,
-                                "activeModelKey": self.infer_engine.active_model_key,
-                                "precision": self.infer_engine.precision_mode,
-                                "status": self.status,
-                                "activeRunId": self.active_run_id,
-                                "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
-                            },
-                            ensure_ascii=False,
-                        )
+                    async def ws_send_json(obj: Dict[str, Any]) -> None:
+                        data = json.dumps(obj, ensure_ascii=False)
+                        async with ws_send_lock:
+                            await ws.send(data)
+
+                    await ws_send_json(
+                        {
+                            "type": "register",
+                            "workerId": self.worker_id,
+                            "bootId": self.boot_id,
+                            "name": self.name,
+                            "role": self.role,
+                            "engine": self.engine,
+                            "gpuName": self.hw["gpuName"],
+                            "vramTotalMb": self.hw["vramTotalMb"],
+                            "computeCap": self.hw["computeCap"],
+                            "baseModel": self.infer_engine.base_model_id,
+                            "activeModelKey": self.infer_engine.active_model_key,
+                            "precision": self.infer_engine.precision_mode,
+                            "status": self.status,
+                            "activeRunId": self.active_run_id,
+                            "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
+                        }
                     )
-                    print(f"[Edda Worker] Registered on Control Plane ({self.hw['gpuName']}).", flush=True)
+                    with self._outbox_lock:
+                        pending_cnt = len(self._reliable_outbox)
+                    print(
+                        f"[Edda Worker] Registered on Control Plane ({self.hw['gpuName']})"
+                        + (f"; replaying {pending_cnt} buffered training events." if pending_cnt else "."),
+                        flush=True,
+                    )
+
+                    async def reliable_sender_loop():
+                        last_sent_seq = 0
+                        while True:
+                            with self._outbox_lock:
+                                batch = [
+                                    ev
+                                    for ev in self._reliable_outbox
+                                    if int(ev.get("eventSeq", 0)) > last_sent_seq
+                                ]
+                            if batch:
+                                for ev in batch:
+                                    await ws_send_json(ev)
+                                    last_sent_seq = int(ev.get("eventSeq", last_sent_seq))
+                                continue
+                            self._outbox_wakeup.clear()
+                            with self._outbox_lock:
+                                has_more = any(
+                                    int(ev.get("eventSeq", 0)) > last_sent_seq
+                                    for ev in self._reliable_outbox
+                                )
+                            if has_more:
+                                continue
+                            await self._outbox_wakeup.wait()
 
                     async def sender_loop():
                         while True:
                             item = await self.send_queue.get()
-                            await ws.send(json.dumps(item, ensure_ascii=False))
+                            await ws_send_json(item)
 
                     async def telemetry_loop():
                         while True:
-                            self._emit_telemetry_now()
+                            stats = await asyncio.to_thread(query_gpu_telemetry)
+                            self._enqueue_ephemeral(
+                                self._build_telemetry_payload(stats),
+                                drop_if_congested=True,
+                            )
                             await asyncio.sleep(2.0)
 
                     async def receiver_loop():
                         async for raw in ws:
                             msg = json.loads(raw)
                             mtype = msg.get("type")
-                            if mtype == "infer_start":
+                            if mtype == "event_ack":
+                                try:
+                                    self._ack_reliable_events(int(msg.get("eventSeq") or 0))
+                                except (TypeError, ValueError):
+                                    pass
+                            elif mtype == "infer_start":
                                 self._handle_infer_start(msg)
                             elif mtype == "infer_abort":
                                 ev = self.active_infer_stops.get(str(msg.get("requestId")))
@@ -611,6 +731,7 @@ class EddaWorkerAgent:
                                     self.active_train_stop_flag.write_text("stop", encoding="utf-8")
 
                     tasks = [
+                        asyncio.create_task(reliable_sender_loop()),
                         asyncio.create_task(sender_loop()),
                         asyncio.create_task(telemetry_loop()),
                         asyncio.create_task(receiver_loop()),
@@ -622,6 +743,8 @@ class EddaWorkerAgent:
                         if t.exception():
                             raise t.exception()
             except Exception as exc:
+                self.send_queue = None
+                self._outbox_wakeup = None
                 print(f"[Edda Worker] Connection dropped ({exc}); retrying in {backoff}s...", flush=True)
                 await asyncio.sleep(backoff)
                 backoff = min(15, backoff * 2)
