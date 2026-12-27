@@ -6,11 +6,13 @@ import type {
   DatasetCleaningStats,
   DatasetContentResponse,
   DatasetItem,
+  EditorBrainConfig,
   GpuWorker,
   ModelsResponse,
   NovelWorkspace,
   RetrievedSnippet,
   RunDetailResponse,
+  SynthCheckpointInfo,
   TrainMethod,
   TrainingConfig,
   TrainingRun,
@@ -90,6 +92,19 @@ export const api = {
   deleteChapter: (chapterId: string) =>
     request<{ ok: boolean }>(`/api/chapters/${chapterId}`, { method: 'DELETE' }),
 
+  // Editor Brain API (DeepSeek / OpenAI-compatible, server-managed)
+  editorStatus: () => request<{ editorBrain: EditorBrainConfig }>('/api/editor/status'),
+  editorComplete: (payload: {
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    temperature?: number;
+    maxTokens?: number;
+    prefer?: 'editor_api' | 'worker';
+  }) =>
+    request<{ content: string; provider: 'editor_api' | 'worker'; model: string }>('/api/editor/complete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   // Shared Team Datasets
   datasets: () => request<{ datasets: DatasetItem[] }>('/api/datasets'),
   uploadDataset: (payload: {
@@ -124,6 +139,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  synthCheckpoints: () =>
+    request<{ checkpoints: Record<string, SynthCheckpointInfo> }>('/api/datasets/synth-checkpoints'),
+  clearSynthCheckpoint: (id: string) =>
+    request<{ ok: boolean }>(`/api/datasets/${id}/synth-checkpoint`, { method: 'DELETE' }),
+  stopSynthesizeSft: (id: string) =>
+    request<{ ok: boolean; stopped: boolean }>(`/api/datasets/${id}/synthesize-stop`, { method: 'POST', body: '{}' }),
+
   synthesizeSftStream: async (
     datasetId: string,
     payload: {
@@ -132,23 +154,30 @@ export const api = {
       styleHint?: string;
       maxSamples?: number;
       extraTags?: string[];
-      provider: 'worker' | 'external';
+      resume?: boolean;
+      provider: 'editor_api' | 'worker' | 'external';
       externalConfig?: { baseUrl: string; apiKey: string; model: string };
     },
     onEvent: (evt: {
-      type: 'progress' | 'done' | 'error';
+      type: 'progress' | 'done' | 'paused' | 'error';
+      stage?: string;
       current?: number;
       total?: number;
       completed?: number;
+      resumedFrom?: number;
+      completedCount?: number;
+      totalTarget?: number;
       dataset?: DatasetItem;
       error?: string;
-    }) => void
+    }) => void,
+    signal?: AbortSignal
   ) => {
     const res = await fetch(`/api/datasets/${datasetId}/synthesize-sft`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!res.ok) {
       const errJson = await res.json().catch(() => ({}));
@@ -222,6 +251,22 @@ export const api = {
     sharedFsDir?: string;
   }) =>
     request<{ ok: boolean; storage: AdminOverview['storage'] }>('/api/admin/storage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateEditorApi: (payload: {
+    enabled?: boolean;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }) =>
+    request<{ ok: boolean; editorBrain: EditorBrainConfig }>('/api/admin/editor-api', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testEditorApi: (payload: { baseUrl?: string; model?: string; apiKey?: string }) =>
+    request<{ ok: boolean; model: string; latencyMs: number; reply: string }>('/api/admin/editor-api/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

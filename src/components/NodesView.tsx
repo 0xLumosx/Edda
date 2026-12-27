@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowsClockwise,
+  Brain,
   Check,
   Copy,
   HardDrives,
@@ -40,6 +41,15 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
   const [sharedFsDir, setSharedFsDir] = useState('');
   const [savingStorage, setSavingStorage] = useState(false);
 
+  // External Editor Brain API (DeepSeek / OpenAI-compatible)
+  const [editorEnabled, setEditorEnabled] = useState(true);
+  const [editorBaseUrl, setEditorBaseUrl] = useState('https://api.deepseek.com/v1');
+  const [editorModel, setEditorModel] = useState('deepseek-chat');
+  const [editorApiKey, setEditorApiKey] = useState('');
+  const [savingEditor, setSavingEditor] = useState(false);
+  const [testingEditor, setTestingEditor] = useState(false);
+  const [editorTestMsg, setEditorTestMsg] = useState<string | null>(null);
+
   const loadOverview = async () => {
     try {
       const res = await api.adminOverview();
@@ -49,6 +59,11 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
       setS3Endpoint(res.storage.s3Endpoint);
       setS3Bucket(res.storage.s3Bucket);
       setSharedFsDir(res.storage.sharedFsDir || '');
+      if (res.editorBrain) {
+        setEditorEnabled(res.editorBrain.hasApiKey ? res.editorBrain.enabled : true);
+        setEditorBaseUrl(res.editorBrain.baseUrl || 'https://api.deepseek.com/v1');
+        setEditorModel(res.editorBrain.model || 'deepseek-chat');
+      }
       if (res.defaultBaseModel) {
         setJoinModel((prev) => prev || res.defaultBaseModel);
       }
@@ -148,6 +163,64 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
       showToast(err?.message || '保存失败');
     } finally {
       setSavingStorage(false);
+    }
+  };
+
+  const handleSaveEditorApi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingEditor(true);
+    setEditorTestMsg(null);
+    try {
+      const res = await api.updateEditorApi({
+        enabled: editorEnabled,
+        baseUrl: editorBaseUrl.trim() || 'https://api.deepseek.com/v1',
+        model: editorModel.trim() || 'deepseek-chat',
+        apiKey: editorApiKey.trim() || undefined,
+      });
+      setOverview((prev) => (prev ? { ...prev, editorBrain: res.editorBrain } : prev));
+      setEditorApiKey('');
+      showToast(
+        res.editorBrain.ready
+          ? `已启用强模型编辑脑：${res.editorBrain.model}`
+          : '已保存编辑脑配置'
+      );
+    } catch (err: any) {
+      showToast(err?.message || '保存编辑脑配置失败');
+    } finally {
+      setSavingEditor(false);
+    }
+  };
+
+  const handleClearEditorKey = async () => {
+    if (!window.confirm('确定清除已保存的编辑脑 API Key 吗？清除后编辑任务将回退到本地推理卡。')) {
+      return;
+    }
+    try {
+      const res = await api.updateEditorApi({ clearApiKey: true });
+      setOverview((prev) => (prev ? { ...prev, editorBrain: res.editorBrain } : prev));
+      setEditorApiKey('');
+      setEditorTestMsg(null);
+      showToast('已清除编辑脑 API Key');
+    } catch (err: any) {
+      showToast(err?.message || '清除失败');
+    }
+  };
+
+  const handleTestEditorApi = async () => {
+    setTestingEditor(true);
+    setEditorTestMsg(null);
+    try {
+      const res = await api.testEditorApi({
+        baseUrl: editorBaseUrl.trim() || 'https://api.deepseek.com/v1',
+        model: editorModel.trim() || 'deepseek-chat',
+        apiKey: editorApiKey.trim() || undefined,
+      });
+      setEditorTestMsg(`连通正常 · ${res.model} · ${res.latencyMs} ms`);
+      showToast(`编辑脑 API 测试通过（${res.latencyMs} ms）`);
+    } catch (err: any) {
+      setEditorTestMsg(`测试失败：${err?.message || '请检查 Key 与 Base URL'}`);
+    } finally {
+      setTestingEditor(false);
     }
   };
 
@@ -561,6 +634,141 @@ python3 -u worker/edda_worker.py \\
             </form>
           </section>
         </div>
+
+        {/* External Strong-Model Editor Brain API (DeepSeek default) */}
+        <section className="panel" style={{ marginTop: 18 }}>
+          <div className="panel-head">
+            <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Brain size={15} />
+              <span>强模型编辑脑 API（默认 DeepSeek）</span>
+            </h2>
+            <div className="worker-pill-static">
+              <span
+                className={`status-dot ${
+                  overview.editorBrain?.ready ? 'status-dot--ok' : 'status-dot--warn'
+                }`}
+              />
+              <span>
+                {overview.editorBrain?.ready
+                  ? `已生效 · ${overview.editorBrain.model}`
+                  : '未配置（编辑脑将回退本地推理卡）'}
+              </span>
+            </div>
+          </div>
+
+          <p className="field-hint" style={{ marginBottom: 12 }}>
+            将「反向提炼 SFT」「10 章路线图规划」「自动归档账本/伏笔」「写后防穿帮审校」交由外部强模型 API 处理，本地 14B LoRA 推理卡专心写正文、不被打断也不混入外部文风。API Key 仅保存在控制面服务端，不向前端泄露。
+          </p>
+
+          <form className="form-stack" onSubmit={handleSaveEditorApi}>
+            <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`tag-filter-pill ${
+                  editorBaseUrl.includes('deepseek') && editorModel === 'deepseek-chat' ? 'is-active' : ''
+                }`}
+                onClick={() => {
+                  setEditorBaseUrl('https://api.deepseek.com/v1');
+                  setEditorModel('deepseek-chat');
+                }}
+              >
+                DeepSeek V3 (deepseek-chat · 推荐)
+              </button>
+              <button
+                type="button"
+                className={`tag-filter-pill ${
+                  editorBaseUrl.includes('deepseek') && editorModel === 'deepseek-reasoner' ? 'is-active' : ''
+                }`}
+                onClick={() => {
+                  setEditorBaseUrl('https://api.deepseek.com/v1');
+                  setEditorModel('deepseek-reasoner');
+                }}
+              >
+                DeepSeek R1 (deepseek-reasoner · 深度推理)
+              </button>
+            </div>
+
+            <div className="form-row-2">
+              <div className="field-group">
+                <label className="field-label" htmlFor="ed-base-url">
+                  API Base URL（兼容 OpenAI 协议）
+                </label>
+                <input
+                  id="ed-base-url"
+                  className="minimal-input mono"
+                  value={editorBaseUrl}
+                  onChange={(e) => setEditorBaseUrl(e.target.value)}
+                  placeholder="https://api.deepseek.com/v1"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="ed-model">
+                  模型名称
+                </label>
+                <input
+                  id="ed-model"
+                  className="minimal-input mono"
+                  value={editorModel}
+                  onChange={(e) => setEditorModel(e.target.value)}
+                  placeholder="deepseek-chat"
+                />
+              </div>
+            </div>
+
+            <div className="field-group">
+              <div className="field-label-row">
+                <label className="field-label" htmlFor="ed-api-key">
+                  API Key
+                  {overview.editorBrain?.hasApiKey
+                    ? `（已保存 ${overview.editorBrain.keyPreview}，留空则保持不变）`
+                    : ''}
+                </label>
+                {overview.editorBrain?.hasApiKey && (
+                  <button type="button" className="link-btn" onClick={handleClearEditorKey}>
+                    清除已存 Key
+                  </button>
+                )}
+              </div>
+              <input
+                id="ed-api-key"
+                type="password"
+                className="minimal-input mono"
+                value={editorApiKey}
+                onChange={(e) => setEditorApiKey(e.target.value)}
+                placeholder={overview.editorBrain?.hasApiKey ? '留空保持已保存的 API Key' : 'sk-...'}
+              />
+            </div>
+
+            <label className="check-pill" style={{ display: 'inline-flex', width: 'fit-content' }}>
+              <input
+                type="checkbox"
+                checked={editorEnabled}
+                onChange={(e) => setEditorEnabled(e.target.checked)}
+              />
+              <span>启用强模型编辑脑（写作台路线/归档/防穿帮审校 + 语料库提炼 SFT 默认使用此 API）</span>
+            </label>
+
+            {editorTestMsg && (
+              <div className="field-hint mono" style={{ color: editorTestMsg.startsWith('测试失败') ? 'var(--status-error)' : 'var(--status-online, #1b7352)' }}>
+                {editorTestMsg}
+              </div>
+            )}
+
+            <div className="toolbar-group">
+              <button type="submit" className="btn btn--primary" disabled={savingEditor}>
+                {savingEditor ? '保存中…' : '保存编辑脑配置'}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={testingEditor}
+                onClick={handleTestEditorApi}
+              >
+                {testingEditor ? '测试中…' : '测试连通性'}
+              </button>
+            </div>
+          </form>
+        </section>
       </div>
     </div>
   );

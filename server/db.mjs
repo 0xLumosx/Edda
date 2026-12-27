@@ -256,11 +256,49 @@ if (!getSetting('s3_secret_key') && process.env.EDDA_S3_SECRET_KEY) {
 if (!getSetting('shared_fs_dir') && process.env.EDDA_SHARED_FS_DIR) {
   setSetting('shared_fs_dir', process.env.EDDA_SHARED_FS_DIR);
 }
+if (!getSetting('editor_api_base_url')) {
+  setSetting('editor_api_base_url', process.env.EDDA_EDITOR_API_BASE_URL || 'https://api.deepseek.com/v1');
+}
+if (!getSetting('editor_api_model')) {
+  setSetting('editor_api_model', process.env.EDDA_EDITOR_API_MODEL || 'deepseek-chat');
+}
+if (!getSetting('editor_api_key') && process.env.EDDA_EDITOR_API_KEY) {
+  setSetting('editor_api_key', process.env.EDDA_EDITOR_API_KEY);
+  if (!getSetting('editor_api_enabled')) setSetting('editor_api_enabled', '1');
+}
 
 // Recover any stale 'running' jobs left over after a server restart
 db.prepare(
   "UPDATE training_runs SET status = 'failed', error_msg = 'Server restarted before training completed', finished_at = ? WHERE status = 'running'"
 ).run(Date.now());
+
+export function getEditorBrainConfigForServer() {
+  const enabled = getSetting('editor_api_enabled', '0') === '1';
+  const baseUrl = getSetting('editor_api_base_url', 'https://api.deepseek.com/v1').trim();
+  const model = getSetting('editor_api_model', 'deepseek-chat').trim();
+  const apiKey = getSetting('editor_api_key', '').trim();
+  const ready = Boolean(enabled && baseUrl && model && apiKey);
+  return { enabled, baseUrl, model, apiKey, ready };
+}
+
+export function getPublicEditorBrainConfig() {
+  const cfg = getEditorBrainConfigForServer();
+  let keyPreview = '';
+  if (cfg.apiKey) {
+    keyPreview =
+      cfg.apiKey.length >= 10
+        ? `${cfg.apiKey.slice(0, 5)}…${cfg.apiKey.slice(-4)}`
+        : `${cfg.apiKey.slice(0, 2)}…`;
+  }
+  return {
+    enabled: cfg.enabled,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    hasApiKey: Boolean(cfg.apiKey),
+    keyPreview,
+    ready: cfg.ready,
+  };
+}
 
 export function getStorageConfigForWorker() {
   const mode = getSetting('storage_mode', 'hf');

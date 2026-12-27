@@ -35,6 +35,7 @@ import type {
   CharacterCard,
   ConsistencyIssue,
   DraftSnapshot,
+  EditorBrainConfig,
   ForeshadowingItem,
   ForeshadowingStatus,
   LoraAdapter,
@@ -123,6 +124,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState(false);
   const [isCritiquing, setIsCritiquing] = useState(false);
+  const [editorBrain, setEditorBrain] = useState<EditorBrainConfig | null>(null);
   const [fixingIssueId, setFixingIssueId] = useState<string | null>(null);
   const [criticResult, setCriticResult] = useState<{
     chapterId: string;
@@ -177,6 +179,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
       .finally(() => {
         if (alive) setLoading(false);
       });
+    api
+      .editorStatus()
+      .then((res) => {
+        if (alive) setEditorBrain(res.editorBrain);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
@@ -460,8 +468,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         .filter((c) => c.name.trim())
         .map((c) => `${c.name}（${c.coreTraits || c.currentState || '主角'}）`)
         .join('；');
-      const res = await streamNovelCompletion({
-        model: activeBaseModel,
+      const res = await api.editorComplete({
         messages: [
           {
             role: 'system',
@@ -487,12 +494,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
           },
         ],
         temperature: 0.45,
-        topP: 0.9,
-        repetitionPenalty: 1.02,
         maxTokens: 2400,
-        enableThinking: false,
-        signal: new AbortController().signal,
-        onDelta: () => {},
       });
 
       const parsed = JSON.parse(stripJsonFence(res.content));
@@ -1030,13 +1032,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
     archivingChapterIdsRef.current.add(ch.id);
     if (!opts.silent) setIsSummarizing(true);
 
-    const controller = new AbortController();
     const existingCardNames = (novel.characterCards || []).map((c) => c.name).filter(Boolean);
     const activeFs = (novel.foreshadowingItems || []).filter((f) => f.status !== 'dropped');
 
     try {
-      const res = await streamNovelCompletion({
-        model: activeBaseModel,
+      const res = await api.editorComplete({
         messages: [
           {
             role: 'system',
@@ -1064,12 +1064,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
           },
         ],
         temperature: 0.2,
-        topP: 0.85,
-        repetitionPenalty: 1.0,
         maxTokens: 1100,
-        enableThinking: false,
-        signal: controller.signal,
-        onDelta: () => {},
       });
 
       const parsed = JSON.parse(stripJsonFence(res.content));
@@ -1236,8 +1231,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         .join('\n\n');
 
       const proseSlice = ch.content.trim().slice(-5000);
-      const res = await streamNovelCompletion({
-        model: activeBaseModel,
+      const res = await api.editorComplete({
         messages: [
           {
             role: 'system',
@@ -1258,12 +1252,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
           },
         ],
         temperature: 0.1,
-        topP: 0.85,
-        repetitionPenalty: 1.0,
         maxTokens: 1100,
-        enableThinking: false,
-        signal: new AbortController().signal,
-        onDelta: () => {},
       });
 
       const parsed = JSON.parse(stripJsonFence(res.content));
@@ -1656,6 +1645,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         onChange={(e) => updateNovelField({ autoCritic: e.target.checked })}
                       />
                     </label>
+                    <div className="field-hint" style={{ marginTop: 4, fontSize: 11 }}>
+                      {editorBrain?.ready
+                        ? `编辑脑：${editorBrain.model}（外部 API）· 正文：本地 14B`
+                        : '编辑脑：本地推理卡（可在「节点与权限」接入 DeepSeek API 分离编辑与正文）'}
+                    </div>
                   </div>
                 </div>
               )}

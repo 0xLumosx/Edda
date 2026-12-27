@@ -737,19 +737,43 @@ class WorkerHub {
     };
   }
 
-  runCompletionOnce({ messages, temperature = 0.3, topP = 0.9, maxTokens = 900, enableThinking = false }) {
+  runCompletionOnce({ messages, temperature = 0.3, topP = 0.9, maxTokens = 900, enableThinking = false, signal = null }) {
     const worker = this.pickInferenceWorker();
     if (!worker) {
       return Promise.reject(new Error('当前没有空闲的推理 GPU 节点'));
     }
+    if (signal?.aborted) {
+      const abortErr = new Error('请求已中止');
+      abortErr.name = 'AbortError';
+      return Promise.reject(abortErr);
+    }
     const requestId = `int_${crypto.randomBytes(8).toString('hex')}`;
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (this.activeInferences.has(requestId)) {
+          this.activeInferences.delete(requestId);
+          if (worker.ws.readyState === 1) {
+            worker.ws.send(JSON.stringify({ type: 'infer_abort', requestId }));
+          }
+          cleanup();
+          const abortErr = new Error('请求已中止');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       const timer = setTimeout(() => {
         if (this.activeInferences.has(requestId)) {
           this.activeInferences.delete(requestId);
           if (worker.ws.readyState === 1) {
             worker.ws.send(JSON.stringify({ type: 'infer_abort', requestId }));
           }
+          cleanup();
           reject(new Error('在线推理节点响应超时'));
         }
       }, 180_000);
@@ -759,11 +783,11 @@ class WorkerHub {
         workerId: worker.id,
         chunks: [],
         resolve: (val) => {
-          clearTimeout(timer);
+          cleanup();
           resolve(val);
         },
         reject: (err) => {
-          clearTimeout(timer);
+          cleanup();
           reject(err);
         },
       });
@@ -857,8 +881,8 @@ class WorkerHub {
       res,
     });
 
-    req.on('close', () => {
-      if (this.activeInferences.has(requestId)) {
+    res.on('close', () => {
+      if (!res.writableEnded && this.activeInferences.has(requestId)) {
         this.activeInferences.delete(requestId);
         if (worker.ws.readyState === 1) {
           worker.ws.send(JSON.stringify({ type: 'infer_abort', requestId }));

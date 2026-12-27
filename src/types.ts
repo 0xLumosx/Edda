@@ -349,6 +349,25 @@ export interface RunDetailResponse {
   } | null;
 }
 
+export interface EditorBrainConfig {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  keyPreview: string;
+  ready: boolean;
+}
+
+export interface SynthCheckpointInfo {
+  datasetId: string;
+  datasetName: string;
+  outputName: string;
+  completedCount: number;
+  totalTarget: number;
+  maxSamples: number;
+  updatedAt: number;
+}
+
 export interface AdminOverview {
   workerToken: string;
   defaultBaseModel: string;
@@ -361,6 +380,7 @@ export interface AdminOverview {
     hasS3Keys: boolean;
     sharedFsDir: string;
   };
+  editorBrain: EditorBrainConfig;
   invites: Array<{
     code: string;
     created_at: number;

@@ -12,6 +12,8 @@ import {
   setSetting,
   getPublicStorageSettings,
   getStorageConfigForWorker,
+  getEditorBrainConfigForServer,
+  getPublicEditorBrainConfig,
   ensureDefaultNovelForUser,
 } from './db.mjs';
 import {
@@ -26,13 +28,20 @@ import {
   loginUser,
 } from './auth.mjs';
 import { ingestDataset, readDatasetRecords } from './datasets.mjs';
-import { retrieveHistoricalContext, synthesizeMemoryAlignedSft } from './memory.mjs';
+import {
+  callExternalOpenAi,
+  clearSynthCheckpoint,
+  listSynthCheckpoints,
+  retrieveHistoricalContext,
+  synthesizeMemoryAlignedSft,
+} from './memory.mjs';
 import { workerHub } from './workerHub.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const activeSynthAborts = new Map();
 
 const PORT = Number(process.env.EDDA_PORT || process.env.PORT || 3880);
 const HOST = process.env.EDDA_HOST || '0.0.0.0';
@@ -682,6 +691,47 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      // ───────── Editor Brain API (DeepSeek / OpenAI-Compatible) ─────────
+      if (pathname === '/api/editor/status' && method === 'GET') {
+        return sendJson(res, 200, { editorBrain: getPublicEditorBrainConfig() });
+      }
+
+      if (pathname === '/api/editor/complete' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        if (messages.length === 0) return sendJson(res, 400, { error: 'messages 不能为空' });
+        const temperature = typeof body.temperature === 'number' ? body.temperature : 0.25;
+        const maxTokens = Math.max(64, Math.min(4096, Number(body.maxTokens || 1400)));
+        const prefer = body.prefer === 'worker' ? 'worker' : 'editor_api';
+
+        const brainCfg = getEditorBrainConfigForServer();
+        if (prefer !== 'worker' && brainCfg.ready) {
+          const content = await callExternalOpenAi({
+            baseUrl: brainCfg.baseUrl,
+            apiKey: brainCfg.apiKey,
+            model: brainCfg.model,
+            messages,
+            temperature,
+            maxTokens,
+          });
+          return sendJson(res, 200, { content, provider: 'editor_api', model: brainCfg.model });
+        }
+
+        const content = await workerHub.runCompletionOnce({
+          messages,
+          temperature,
+          topP: 0.85,
+          maxTokens,
+          enableThinking: false,
+        });
+        const activeInfer = workerHub.pickInferenceWorker();
+        return sendJson(res, 200, {
+          content,
+          provider: 'worker',
+          model: activeInfer?.baseModel || DEFAULT_BASE_MODEL,
+        });
+      }
+
       // ───────── Streaming Inference (Base-model agnostic + Team trained models) ─────────
       if (pathname === '/api/chat/stream' && method === 'POST') {
         const body = await readJsonBody(req);
@@ -824,11 +874,58 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      if (pathname === '/api/datasets/synth-checkpoints' && method === 'GET') {
+        return sendJson(res, 200, { checkpoints: listSynthCheckpoints() });
+      }
+
+      const dsCkptMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synth-checkpoint$/);
+      if (dsCkptMatch && method === 'DELETE') {
+        clearSynthCheckpoint(dsCkptMatch[1]);
+        workerHub.broadcastToAll('datasets_changed', {
+          action: 'updated',
+          datasetIds: [dsCkptMatch[1]],
+          ownerName: user.displayName,
+          ts: Date.now(),
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const dsSynthStopMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-stop$/);
+      if (dsSynthStopMatch && method === 'POST') {
+        const ctrl = activeSynthAborts.get(dsSynthStopMatch[1]);
+        if (ctrl) {
+          ctrl.abort();
+          return sendJson(res, 200, { ok: true, stopped: true });
+        }
+        return sendJson(res, 200, { ok: true, stopped: false });
+      }
+
       const dsSynthMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-sft$/);
       if (dsSynthMatch && method === 'POST') {
         const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(dsSynthMatch[1]);
         if (!row) return sendJson(res, 404, { error: '源数据集不存在' });
         const body = await readJsonBody(req);
+
+        const reqProvider =
+          body.provider === 'external'
+            ? 'external'
+            : body.provider === 'editor_api'
+              ? 'editor_api'
+              : 'worker';
+        let effectiveExternal = body.externalConfig || null;
+        if (reqProvider === 'editor_api') {
+          const brainCfg = getEditorBrainConfigForServer();
+          if (!brainCfg.ready) {
+            return sendJson(res, 400, {
+              error: '尚未配置或启用全局强模型编辑脑 API（请管理员在「节点与权限」填写 DeepSeek API Key）',
+            });
+          }
+          effectiveExternal = {
+            baseUrl: brainCfg.baseUrl,
+            apiKey: brainCfg.apiKey,
+            model: brainCfg.model,
+          };
+        }
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -843,26 +940,54 @@ const server = http.createServer(async (req, res) => {
           }
         };
 
+        // Abort any prior stale synth on the same dataset and bind to res close (true client disconnect)
+        const prevCtrl = activeSynthAborts.get(row.id);
+        if (prevCtrl) prevCtrl.abort();
+        const abortCtrl = new AbortController();
+        activeSynthAborts.set(row.id, abortCtrl);
+        res.on('close', () => {
+          if (!res.writableEnded) abortCtrl.abort();
+        });
+
         try {
-          const saved = await synthesizeMemoryAlignedSft({
+          const result = await synthesizeMemoryAlignedSft({
             datasetRow: row,
             userId: user.id,
             outputName: body.outputName,
             bookTheme: body.bookTheme,
             styleHint: body.styleHint,
             maxSamples: body.maxSamples,
-            provider: body.provider === 'external' ? 'external' : 'worker',
-            externalConfig: body.externalConfig || null,
+            provider: reqProvider,
+            externalConfig: effectiveExternal,
+            resume: body.resume !== false,
+            signal: abortCtrl.signal,
             runWorkerCompletion: (messages) =>
               workerHub.runCompletionOnce({
                 messages,
                 temperature: 0.3,
-                maxTokens: 900,
+                maxTokens: 1100,
                 enableThinking: false,
+                signal: abortCtrl.signal,
               }),
             onProgress: (p) => sendEvt({ type: 'progress', ...p }),
           });
 
+          if (result.paused) {
+            workerHub.broadcastToAll('datasets_changed', {
+              action: 'updated',
+              datasetIds: [row.id],
+              ownerName: user.displayName,
+              ts: Date.now(),
+            });
+            sendEvt({
+              type: 'paused',
+              completedCount: result.completedCount,
+              totalTarget: result.totalTarget,
+            });
+            return;
+          }
+
+          const saved = result.saved;
           const now = Date.now();
           const inheritedTags = safeParseJson(row.tags_json || '[]', []);
           const extraTags = Array.isArray(body.extraTags)
@@ -922,8 +1047,17 @@ const server = http.createServer(async (req, res) => {
             },
           });
         } catch (err) {
-          sendEvt({ type: 'error', error: err?.message || '反向提炼失败' });
+          workerHub.broadcastToAll('datasets_changed', {
+            action: 'updated',
+            datasetIds: [row.id],
+            ownerName: user.displayName,
+            ts: Date.now(),
+          });
+          sendEvt({ type: 'error', error: err?.message || '反向提炼失败（已完成片段已落盘保存，可随时断点续传）' });
         } finally {
+          if (activeSynthAborts.get(row.id) === abortCtrl) {
+            activeSynthAborts.delete(row.id);
+          }
           if (!res.writableEnded) res.end();
         }
         return;
@@ -946,6 +1080,7 @@ const server = http.createServer(async (req, res) => {
             continue;
           }
           db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+          clearSynthCheckpoint(existing.id);
           if (existing.file_path && fs.existsSync(existing.file_path)) {
             try {
               fs.unlinkSync(existing.file_path);
@@ -1031,6 +1166,7 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { error: '仅上传者本人可删除该数据集' });
         }
         db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+        clearSynthCheckpoint(existing.id);
         if (existing.file_path && fs.existsSync(existing.file_path)) {
           fs.unlinkSync(existing.file_path);
         }
@@ -1353,6 +1489,7 @@ const server = http.createServer(async (req, res) => {
             workerToken: getSetting('worker_token'),
             defaultBaseModel: DEFAULT_BASE_MODEL,
             storage: getPublicStorageSettings(),
+            editorBrain: getPublicEditorBrainConfig(),
             invites,
             members: members.map((m) => ({
               id: m.id,
@@ -1361,6 +1498,53 @@ const server = http.createServer(async (req, res) => {
               role: m.role,
               createdAt: m.created_at,
             })),
+          });
+        }
+
+        if (pathname === '/api/admin/editor-api' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (body.baseUrl !== undefined) {
+            setSetting('editor_api_base_url', String(body.baseUrl || '').trim() || 'https://api.deepseek.com/v1');
+          }
+          if (body.model !== undefined) {
+            setSetting('editor_api_model', String(body.model || '').trim() || 'deepseek-chat');
+          }
+          if (body.clearApiKey) {
+            setSetting('editor_api_key', '');
+            setSetting('editor_api_enabled', '0');
+          } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+            setSetting('editor_api_key', body.apiKey.trim());
+          }
+          if (body.enabled !== undefined) {
+            setSetting('editor_api_enabled', body.enabled ? '1' : '0');
+          }
+          return sendJson(res, 200, { ok: true, editorBrain: getPublicEditorBrainConfig() });
+        }
+
+        if (pathname === '/api/admin/editor-api/test' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const saved = getEditorBrainConfigForServer();
+          const baseUrl = String(body.baseUrl || saved.baseUrl || 'https://api.deepseek.com/v1').trim();
+          const model = String(body.model || saved.model || 'deepseek-chat').trim();
+          const apiKey =
+            typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : saved.apiKey;
+          if (!apiKey) {
+            return sendJson(res, 400, { error: '请先填写 API Key 再测试连通性' });
+          }
+          const t0 = Date.now();
+          const reply = await callExternalOpenAi({
+            baseUrl,
+            apiKey,
+            model,
+            messages: [{ role: 'user', content: '请只回复 OK' }],
+            temperature: 0,
+            maxTokens: 16,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            model,
+            latencyMs: Date.now() - t0,
+            reply: reply.slice(0, 60),
           });
         }
 

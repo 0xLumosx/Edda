@@ -1,5 +1,67 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { DATASETS_DIR } from './db.mjs';
 import { saveDatasetRecords } from './datasets.mjs';
+
+const SYNTH_CKPT_DIR = path.join(DATASETS_DIR, '.synth_checkpoints');
+
+function ensureCkptDir() {
+  fs.mkdirSync(SYNTH_CKPT_DIR, { recursive: true });
+}
+
+function getCkptPaths(datasetId) {
+  const safe = String(datasetId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return {
+    jsonlPath: path.join(SYNTH_CKPT_DIR, `${safe}.ckpt.jsonl`),
+    metaPath: path.join(SYNTH_CKPT_DIR, `${safe}.meta.json`),
+  };
+}
+
+export function listSynthCheckpoints() {
+  ensureCkptDir();
+  const out = {};
+  for (const name of fs.readdirSync(SYNTH_CKPT_DIR)) {
+    if (!name.endsWith('.meta.json')) continue;
+    const metaPath = path.join(SYNTH_CKPT_DIR, name);
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (!meta?.datasetId) continue;
+      const { jsonlPath } = getCkptPaths(meta.datasetId);
+      if (!fs.existsSync(jsonlPath)) continue;
+      const lines = fs
+        .readFileSync(jsonlPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      if (lines.length === 0) continue;
+      out[meta.datasetId] = {
+        datasetId: meta.datasetId,
+        datasetName: meta.datasetName || '',
+        outputName: meta.outputName || '',
+        completedCount: lines.length,
+        totalTarget: Number(meta.totalTarget || lines.length),
+        maxSamples: Number(meta.maxSamples || meta.totalTarget || lines.length),
+        updatedAt: Number(meta.updatedAt || Date.now()),
+      };
+    } catch {
+      // ignore corrupted meta
+    }
+  }
+  return out;
+}
+
+export function clearSynthCheckpoint(datasetId) {
+  const { jsonlPath, metaPath } = getCkptPaths(datasetId);
+  try {
+    if (fs.existsSync(jsonlPath)) fs.unlinkSync(jsonlPath);
+  } catch {
+    // ignore
+  }
+  try {
+    if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+  } catch {
+    // ignore
+  }
+}
 
 const STOP_TERMS = new Set([
   '章节', '剧情', '细纲', '描写', '对话', '场景', '段落', '推进', '继续', '续写',
@@ -163,32 +225,82 @@ function stripJsonFence(raw) {
   return cleaned;
 }
 
-async function callExternalOpenAi({ baseUrl, apiKey, model, messages, temperature = 0.3, maxTokens = 900 }) {
+export async function callExternalOpenAi({
+  baseUrl,
+  apiKey,
+  model,
+  messages,
+  temperature = 0.3,
+  maxTokens = 1200,
+  signal,
+}) {
   const endpoint = `${String(baseUrl || '').replace(/\/+$/, '')}/chat/completions`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature,
-      max_tokens: maxTokens,
-      stream: false,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error?.message || data?.error || `外部 API 请求失败 (HTTP ${res.status})`);
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) {
+      const err = new Error('请求已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(), 90_000);
+    const onOuterAbort = () => timeoutCtrl.abort();
+    signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+          stream: false,
+        }),
+        signal: timeoutCtrl.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return String(data?.choices?.[0]?.message?.content || '').trim();
+      }
+      const msg = data?.error?.message || data?.error || `外部 API 请求失败 (HTTP ${res.status})`;
+      // Only retry transient 429/5xx
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        lastErr = new Error(msg);
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(msg);
+    } catch (err) {
+      if (signal?.aborted) {
+        const abortErr = new Error('请求已取消');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onOuterAbort);
+    }
   }
-  return String(data?.choices?.[0]?.message?.content || '').trim();
+  throw lastErr || new Error('外部 API 请求失败');
 }
 
 /**
  * Reverse-engineers raw novel text_cpt chunks into memory-aligned SFT messages pairs
- * matching Edda's 4-layer memory writing prompt structure.
+ * matching Edda's 10-chapter writing prompt structure, with per-chunk disk persistence
+ * and automatic checkpoint resume across restarts or disconnects.
  */
 export async function synthesizeMemoryAlignedSft({
   datasetRow,
@@ -197,8 +309,10 @@ export async function synthesizeMemoryAlignedSft({
   bookTheme = '',
   styleHint = '',
   maxSamples = 50,
-  provider = 'worker', // 'worker' | 'external'
+  provider = 'worker', // 'editor_api' | 'external' | 'worker'
   externalConfig = null,
+  resume = true,
+  signal = null,
   runWorkerCompletion,
   onProgress,
 }) {
@@ -231,19 +345,88 @@ export async function synthesizeMemoryAlignedSft({
     throw new Error('源数据集中没有可用于反向提炼的纯文本正文片段');
   }
 
-  const limit = Math.max(1, Math.min(200, Number(maxSamples) || 50));
+  const limit = Math.max(1, Math.min(500, Number(maxSamples) || 50));
   const targetChunks = chunks.slice(0, limit);
-  const synthesized = [];
+  const finalName = String(outputName || `${datasetRow.name}-记忆对齐SFT`).trim();
+
+  ensureCkptDir();
+  const { jsonlPath, metaPath } = getCkptPaths(datasetRow.id);
+  if (!resume) {
+    clearSynthCheckpoint(datasetRow.id);
+  }
+
+  // Restore any persisted per-chunk progress from disk
+  const byIndex = new Map();
+  if (resume && fs.existsSync(jsonlPath)) {
+    const rawCkpt = fs.readFileSync(jsonlPath, 'utf8').split(/\r?\n/);
+    for (const line of rawCkpt) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const entry = JSON.parse(trimmed);
+        if (typeof entry.index === 'number' && entry.index >= 0 && entry.index < targetChunks.length && entry.record) {
+          byIndex.set(entry.index, entry);
+        }
+      } catch {
+        // ignore truncated tail line if process died mid-write
+      }
+    }
+  }
+
   const rollingLedger = [];
   const rollingForeshadowing = [];
+  const sortedDone = [...byIndex.keys()].sort((a, b) => a - b);
+  for (const idx of sortedDone) {
+    const entry = byIndex.get(idx);
+    if (entry.sceneSummary) rollingLedger.push(`[片段${idx + 1}] ${entry.sceneSummary}`);
+    if (entry.foreshadowingNote) rollingForeshadowing.push(entry.foreshadowingNote);
+  }
+
+  const writeMeta = () => {
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({
+        datasetId: datasetRow.id,
+        datasetName: datasetRow.name,
+        outputName: finalName,
+        totalTarget: targetChunks.length,
+        maxSamples: limit,
+        completedCount: byIndex.size,
+        updatedAt: Date.now(),
+        userId,
+      }),
+      'utf8'
+    );
+  };
+
+  if (byIndex.size > 0) {
+    writeMeta();
+    onProgress?.({
+      stage: 'resumed',
+      current: byIndex.size,
+      total: targetChunks.length,
+      completed: byIndex.size,
+      resumedFrom: byIndex.size,
+    });
+  }
 
   for (let i = 0; i < targetChunks.length; i++) {
+    if (byIndex.has(i)) continue;
+    if (signal?.aborted) {
+      writeMeta();
+      return {
+        paused: true,
+        completedCount: byIndex.size,
+        totalTarget: targetChunks.length,
+      };
+    }
+
     const prose = targetChunks[i];
     onProgress?.({
       stage: 'running',
-      current: i + 1,
+      current: byIndex.size + 1,
       total: targetChunks.length,
-      completed: synthesized.length,
+      completed: byIndex.size,
     });
 
     const extractMessages = [
@@ -276,18 +459,32 @@ export async function synthesizeMemoryAlignedSft({
     ];
 
     let rawReply = '';
-    if (provider === 'external') {
-      if (!externalConfig?.baseUrl || !externalConfig?.model) {
-        throw new Error('请填写完整的外部 OpenAI 兼容 API Base URL 与模型名称');
+    try {
+      if (provider === 'external' || provider === 'editor_api') {
+        if (!externalConfig?.baseUrl || !externalConfig?.model) {
+          throw new Error('请先在「节点与权限」配置强模型编辑脑 API（如 DeepSeek），或手动填写外部 API 参数');
+        }
+        rawReply = await callExternalOpenAi({
+          baseUrl: externalConfig.baseUrl,
+          apiKey: externalConfig.apiKey || '',
+          model: externalConfig.model,
+          messages: extractMessages,
+          signal,
+        });
+      } else {
+        rawReply = await runWorkerCompletion(extractMessages);
       }
-      rawReply = await callExternalOpenAi({
-        baseUrl: externalConfig.baseUrl,
-        apiKey: externalConfig.apiKey || '',
-        model: externalConfig.model,
-        messages: extractMessages,
-      });
-    } else {
-      rawReply = await runWorkerCompletion(extractMessages);
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        writeMeta();
+        return {
+          paused: true,
+          completedCount: byIndex.size,
+          totalTarget: targetChunks.length,
+        };
+      }
+      writeMeta();
+      throw err;
     }
 
     let parsed = null;
@@ -332,37 +529,51 @@ export async function synthesizeMemoryAlignedSft({
       (prevTail ? `【上一段末尾衔接】\n${prevTail}\n\n` : '') +
       `【本场剧情细纲与指令】\n${sceneOutline}`;
 
-    synthesized.push({
+    const record = {
       messages: [
         { role: 'system', content: sysParts.join('\n\n') },
         { role: 'user', content: userPrompt },
         { role: 'assistant', content: prose },
       ],
-    });
+    };
 
-    if (sceneSummary) {
-      rollingLedger.push(`[片段${i + 1}] ${sceneSummary}`);
-    }
-    if (foreshadowingNote) {
-      rollingForeshadowing.push(foreshadowingNote);
-    }
+    const ckptEntry = { index: i, record, sceneSummary, foreshadowingNote };
+    fs.appendFileSync(jsonlPath, JSON.stringify(ckptEntry) + '\n', 'utf8');
+    byIndex.set(i, ckptEntry);
+    writeMeta();
+
+    if (sceneSummary) rollingLedger.push(`[片段${i + 1}] ${sceneSummary}`);
+    if (foreshadowingNote) rollingForeshadowing.push(foreshadowingNote);
+
+    onProgress?.({
+      stage: 'saved_chunk',
+      current: byIndex.size,
+      total: targetChunks.length,
+      completed: byIndex.size,
+    });
   }
 
-  const finalName = String(outputName || `${datasetRow.name}-记忆对齐SFT`).trim();
+  const orderedRecords = [...byIndex.keys()]
+    .sort((a, b) => a - b)
+    .slice(0, targetChunks.length)
+    .map((idx) => byIndex.get(idx).record);
+
   const saved = saveDatasetRecords({
     userId,
     name: finalName,
     filename: `${finalName.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.jsonl`,
     format: 'messages',
-    records: synthesized,
+    records: orderedRecords,
   });
+
+  clearSynthCheckpoint(datasetRow.id);
 
   onProgress?.({
     stage: 'done',
     current: targetChunks.length,
     total: targetChunks.length,
-    completed: synthesized.length,
+    completed: orderedRecords.length,
   });
 
-  return saved;
+  return { paused: false, saved };
 }
