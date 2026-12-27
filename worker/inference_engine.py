@@ -48,6 +48,55 @@ def estimate_param_billions(model_id: str) -> float:
     return float(m.group(1)) if m else 14.0
 
 
+def resolve_model_source(model_source: str) -> str:
+    """
+    Resolves a HuggingFace model ID to a local directory via ModelScope when
+    EDDA_MODEL_SOURCE=modelscope (fast domestic CDN in mainland China), while
+    keeping the logical baseModel ID (e.g. 'Qwen/Qwen3-14B') unchanged.
+    Falls back cleanly to HuggingFace / HF_ENDPOINT if ModelScope is unavailable
+    or does not host the requested repo.
+    """
+    src = str(model_source or "").strip()
+    if not src or Path(src).exists():
+        return src
+
+    mode = os.environ.get("EDDA_MODEL_SOURCE", "hf").strip().lower()
+    if mode not in ("modelscope", "auto"):
+        return src
+
+    models_root = Path(
+        os.environ.get("EDDA_MODELS_DIR")
+        or os.environ.get("HF_HOME")
+        or "./edda_models"
+    ).expanduser()
+    safe_dir_name = src.replace("/", "__").replace("\\", "__")
+    local_dir = models_root / safe_dir_name
+
+    # Fast path only after a prior complete download marker is present
+    complete_marker = local_dir / ".edda_complete"
+    if complete_marker.is_file() and (local_dir / "config.json").is_file():
+        print(f"[Edda Model] Using cached local weights: {local_dir}", flush=True)
+        return str(local_dir)
+
+    try:
+        from modelscope.hub.snapshot_download import snapshot_download as ms_snapshot_download
+
+        local_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[Edda Model] Downloading '{src}' via ModelScope -> {local_dir} ...", flush=True)
+        resolved = ms_snapshot_download(model_id=src, local_dir=str(local_dir))
+        resolved_path = Path(resolved)
+        if (resolved_path / "config.json").is_file():
+            (resolved_path / ".edda_complete").write_text(src, encoding="utf-8")
+        print(f"[Edda Model] ModelScope download complete: {resolved}", flush=True)
+        return str(resolved)
+    except Exception as exc:
+        print(
+            f"[Edda Model] ModelScope fetch for '{src}' skipped ({exc}); falling back to HuggingFace/HF_ENDPOINT.",
+            flush=True,
+        )
+        return src
+
+
 def load_pretrained_text_model(model_source: str, load_kwargs: Dict[str, Any]):
     """
     Loads a HuggingFace text/multimodal checkpoint cleanly via AutoModelForCausalLM,
@@ -122,13 +171,14 @@ class EddaInferenceEngine:
         vram_gb = info["vramTotalMb"] / 1024.0
         cc_major = int(str(info["computeCap"]).split(".")[0]) if info["computeCap"] else 0
 
+        resolved_source = resolve_model_source(self.active_model_path)
         print(
-            f"[Edda Infer:transformers] Loading {self.active_model_path} (base={self.base_model_id}) "
+            f"[Edda Infer:transformers] Loading {resolved_source} (base={self.base_model_id}) "
             f"on {info['gpuName']} ({vram_gb:.1f}GB, CC {info['computeCap']})...",
             flush=True,
         )
 
-        self.tokenizer = AutoTokenizer.from_pretrained(self.active_model_path, trust_remote_code=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(resolved_source, trust_remote_code=True)
         if self.tokenizer.pad_token is None and self.tokenizer.eos_token is not None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
@@ -153,7 +203,7 @@ class EddaInferenceEngine:
                 bnb_4bit_compute_dtype=compute_dtype,
             )
 
-        self.model = load_pretrained_text_model(self.active_model_path, load_kwargs)
+        self.model = load_pretrained_text_model(resolved_source, load_kwargs)
         self.model.eval()
         self.has_peft_wrapper = False
         self.loaded_loras = {}
@@ -367,13 +417,14 @@ class VllmInferenceEngine:
         min_full_vram_gb = max(22.0, param_b * 2.4)
         use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
 
+        resolved_source = resolve_model_source(self.active_model_path)
         self.port = _find_free_port()
         cmd = [
             sys.executable,
             "-m",
             "vllm.entrypoints.openai.api_server",
             "--model",
-            self.active_model_path,
+            resolved_source,
             "--served-model-name",
             self.active_model_key or self.base_model_id,
             "--host",

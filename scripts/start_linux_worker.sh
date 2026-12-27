@@ -20,6 +20,12 @@ BASE_MODEL="${5:-Qwen/Qwen3-14B}"
 ENGINE="${6:-transformers}"
 GPU_INDEX="${7:-}"
 
+# Prefer conda Python when present (common in domestic cloud GPU images)
+if [[ -x "/opt/conda/bin/python3" && ":${PATH}:" != *":/opt/conda/bin:"* ]]; then
+  export PATH="/opt/conda/bin:${PATH}"
+fi
+PYTHON_BIN="$(command -v python3)"
+
 # Auto-detect common domestic cloud data disks (AutoDL / CompShare / general Linux)
 if [[ -z "${EDDA_DATA_ROOT:-}" ]]; then
   if [[ -d "/root/autodl-tmp" ]]; then
@@ -35,6 +41,8 @@ fi
 
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export HF_HOME="${HF_HOME:-${EDDA_DATA_ROOT}/hf_cache}"
+export EDDA_MODEL_SOURCE="${EDDA_MODEL_SOURCE:-modelscope}"
+export EDDA_MODELS_DIR="${EDDA_MODELS_DIR:-${EDDA_DATA_ROOT}/models}"
 CACHE_DIR="${EDDA_CACHE_DIR:-${EDDA_DATA_ROOT}/edda_cache}"
 MAX_MODEL_LEN="${EDDA_MAX_MODEL_LEN:-24576}"
 
@@ -42,16 +50,17 @@ if [[ -n "${GPU_INDEX}" ]]; then
   export CUDA_VISIBLE_DEVICES="${GPU_INDEX}"
 fi
 
-mkdir -p "${HF_HOME}" "${CACHE_DIR}"
+mkdir -p "${HF_HOME}" "${EDDA_MODELS_DIR}" "${CACHE_DIR}"
 
-echo "[Edda Linux Worker] Checking lightweight Python dependencies..."
-python3 - <<'EOF'
+echo "[Edda Linux Worker] Checking lightweight Python dependencies (${PYTHON_BIN})..."
+"${PYTHON_BIN}" - <<'EOF'
 import importlib.util, subprocess, sys
 
 required = [
     ("websockets", "websockets>=13.0"),
     ("bitsandbytes", "bitsandbytes"),
     ("huggingface_hub", "huggingface_hub"),
+    ("modelscope", "modelscope"),
     ("boto3", "boto3"),
 ]
 missing = [pkg for mod, pkg in required if importlib.util.find_spec(mod) is None]
@@ -75,7 +84,7 @@ EOF
 
 LOG_FILE="${CACHE_DIR}/worker_${NODE_NAME}.log"
 CMD=(
-  python3 -u "${PROJECT_DIR}/worker/edda_worker.py"
+  "${PYTHON_BIN}" -u "${PROJECT_DIR}/worker/edda_worker.py"
   --server "${SERVER_WS_URL}"
   --token "${WORKER_TOKEN}"
   --name "${NODE_NAME}"
@@ -93,7 +102,7 @@ if command -v tmux >/dev/null 2>&1; then
   TMUX_NAME="edda_${NODE_NAME//[^a-zA-Z0-9_-]/_}"
   tmux kill-session -t "${TMUX_NAME}" 2>/dev/null || true
   printf -v QUOTED_CMD '%q ' "${CMD[@]}"
-  ENV_PREFIX="HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}'"
+  ENV_PREFIX="HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}' EDDA_MODEL_SOURCE='${EDDA_MODEL_SOURCE}' EDDA_MODELS_DIR='${EDDA_MODELS_DIR}'"
   if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     ENV_PREFIX="${ENV_PREFIX} CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}'"
   fi

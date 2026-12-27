@@ -30,7 +30,7 @@ from transformers import (
     TrainingArguments,
 )
 
-from inference_engine import load_pretrained_text_model
+from inference_engine import load_pretrained_text_model, resolve_model_source
 
 STANDARD_TEXT_LINEAR_TARGETS = [
     "q_proj",
@@ -711,7 +711,8 @@ def _execute_strategy_core(
     records = _load_records(dataset_path)
     log(f"[Dataset] Loaded {len(records)} raw records from {dataset_path.name}.")
 
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    resolved_base_model = resolve_model_source(base_model)
+    tokenizer = AutoTokenizer.from_pretrained(resolved_base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -768,8 +769,8 @@ def _execute_strategy_core(
                 bnb_4bit_compute_dtype=compute_dtype,
             )
 
-        log(f"[Model] Loading base weights {base_model}...")
-        model = load_pretrained_text_model(base_model, load_kwargs)
+        log(f"[Model] Loading base weights {base_model} ({resolved_base_model})...")
+        model = load_pretrained_text_model(resolved_base_model, load_kwargs)
         model.config.use_cache = False
 
         if not is_full_ft:
