@@ -24,6 +24,8 @@ GPU_INDEX="${7:-}"
 if [[ -z "${EDDA_DATA_ROOT:-}" ]]; then
   if [[ -d "/root/autodl-tmp" ]]; then
     EDDA_DATA_ROOT="/root/autodl-tmp"
+  elif [[ -d "/root/gpufree-data" ]]; then
+    EDDA_DATA_ROOT="/root/gpufree-data"
   elif [[ -d "/data" && -w "/data" ]]; then
     EDDA_DATA_ROOT="/data"
   else
@@ -44,7 +46,7 @@ mkdir -p "${HF_HOME}" "${CACHE_DIR}"
 
 echo "[Edda Linux Worker] Checking lightweight Python dependencies..."
 python3 - <<'EOF'
-import importlib, subprocess, sys
+import importlib.util, subprocess, sys
 
 required = [
     ("websockets", "websockets>=13.0"),
