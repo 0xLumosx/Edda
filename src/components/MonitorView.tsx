@@ -15,6 +15,7 @@ import {
   TerminalWindow,
   Trash,
   WarningCircle,
+  X,
 } from '@phosphor-icons/react';
 import { api } from '../lib/api';
 import type {
@@ -107,8 +108,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [clearingQueue, setClearingQueue] = useState(false);
   const [queueBusy, setQueueBusy] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingSaving, setRenamingSaving] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
   const fetchSeqRef = useRef(0);
+  const isAdmin = currentUser.role === 'admin';
 
   const activeRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
   const queuedRuns = useMemo(
@@ -379,6 +384,55 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     setTimeout(() => setCopiedLogs(false), 1600);
   };
 
+  const startRenamingRun = (target: TrainingRun, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!isAdmin) return;
+    if (target.id !== activeRunId) {
+      onSelectRunId(target.id);
+    }
+    setRenamingRunId(target.id);
+    setRenameDraft(target.name);
+  };
+
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!runObj || !isAdmin || renamingSaving) return;
+    const nextName = renameDraft.trim().slice(0, 80);
+    if (!nextName) {
+      showToast('训练任务名不能为空');
+      return;
+    }
+    if (nextName === runObj.name) {
+      setRenamingRunId(null);
+      return;
+    }
+    setRenamingSaving(true);
+    try {
+      const res = await api.renameRun(runObj.id, nextName);
+      setDetail((prev) =>
+        prev && prev.run.id === runObj.id
+          ? {
+              ...prev,
+              run: { ...prev.run, name: res.run.name },
+              adapter: prev.adapter ? { ...prev.adapter, name: res.run.name } : null,
+            }
+          : prev
+      );
+      setRenamingRunId(null);
+      onRefreshRuns();
+      if (res.adapterUpdated) onRefreshModels();
+      showToast(
+        res.adapterUpdated
+          ? `已重命名为「${res.run.name}」（关联模型名已同步）`
+          : `已重命名为「${res.run.name}」`
+      );
+    } catch (err: any) {
+      showToast(err?.message || '修改训练任务名失败');
+    } finally {
+      setRenamingSaving(false);
+    }
+  };
+
   const selectedRunSummary = useMemo(
     () => runs.find((r) => r.id === activeRunId) || detail?.run || null,
     [runs, activeRunId, detail]
@@ -619,10 +673,14 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           role="button"
                           tabIndex={0}
                           className={`run-item ${isAct ? 'is-active' : ''}`}
-                          onClick={() => onSelectRunId(r.id)}
+                          onClick={() => {
+                            setRenamingRunId(null);
+                            onSelectRunId(r.id);
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
+                              setRenamingRunId(null);
                               onSelectRunId(r.id);
                             }
                           }}
@@ -640,6 +698,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                             </span>
                             {canDel && (
                               <div className="run-item-tools" onClick={(e) => e.stopPropagation()}>
+                                {r.status === 'running' && isAdmin && (
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: 22, height: 22 }}
+                                    onClick={(e) => startRenamingRun(r, e)}
+                                    aria-label={`重命名 ${r.name}`}
+                                    title="重命名训练任务"
+                                  >
+                                    <PencilSimple size={12} />
+                                  </button>
+                                )}
                                 {r.status === 'queued' && (
                                   <>
                                     <button
@@ -738,10 +808,14 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           role="button"
                           tabIndex={0}
                           className={`run-item ${isAct ? 'is-active' : ''}`}
-                          onClick={() => onSelectRunId(r.id)}
+                          onClick={() => {
+                            setRenamingRunId(null);
+                            onSelectRunId(r.id);
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
+                              setRenamingRunId(null);
                               onSelectRunId(r.id);
                             }
                           }}
@@ -752,16 +826,30 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                               <span>{r.name}</span>
                             </span>
                             {canDel && (
-                              <button
-                                type="button"
-                                className="icon-btn"
-                                style={{ width: 24, height: 24 }}
-                                onClick={(e) => handleDeleteRun(r, e)}
-                                aria-label={`删除 ${r.name}`}
-                                title="删除训练记录"
-                              >
-                                <Trash size={13} />
-                              </button>
+                              <div className="run-item-tools" onClick={(e) => e.stopPropagation()}>
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: 24, height: 24 }}
+                                    onClick={(e) => startRenamingRun(r, e)}
+                                    aria-label={`重命名 ${r.name}`}
+                                    title="重命名训练任务"
+                                  >
+                                    <PencilSimple size={13} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ width: 24, height: 24 }}
+                                  onClick={(e) => handleDeleteRun(r, e)}
+                                  aria-label={`删除 ${r.name}`}
+                                  title="删除训练记录"
+                                >
+                                  <Trash size={13} />
+                                </button>
+                              </div>
                             )}
                           </div>
                           <div className="run-item-sub">
@@ -797,10 +885,66 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 <div className="panel">
                   <div className="run-detail-head">
                     <div>
-                      <div className="run-detail-title-row">
-                        <h2 className="panel-title" style={{ fontSize: 17 }}>
-                          {runObj.name}
-                        </h2>
+                      <div className="run-detail-title-row" style={{ flexWrap: 'wrap' }}>
+                        {isAdmin && renamingRunId === runObj.id ? (
+                          <form
+                            onSubmit={handleRenameSubmit}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                          >
+                            <input
+                              className="minimal-input"
+                              style={{ height: 30, minWidth: 220, fontSize: 15, fontWeight: 600 }}
+                              value={renameDraft}
+                              maxLength={80}
+                              autoFocus
+                              disabled={renamingSaving}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setRenamingRunId(null);
+                                }
+                              }}
+                              aria-label="新的训练任务名"
+                            />
+                            <button
+                              type="submit"
+                              className="btn btn--primary"
+                              style={{ height: 28, padding: '0 10px' }}
+                              disabled={renamingSaving || !renameDraft.trim()}
+                            >
+                              <Check size={13} />
+                              <span>{renamingSaving ? '保存中…' : '保存'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              style={{ height: 28, padding: '0 8px' }}
+                              disabled={renamingSaving}
+                              onClick={() => setRenamingRunId(null)}
+                            >
+                              <X size={13} />
+                              <span>取消</span>
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <h2 className="panel-title" style={{ fontSize: 17 }}>
+                              {runObj.name}
+                            </h2>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                onClick={(e) => startRenamingRun(runObj, e)}
+                                aria-label={`重命名 ${runObj.name}`}
+                                title="管理员重命名训练任务"
+                              >
+                                <PencilSimple size={13} />
+                              </button>
+                            )}
+                          </>
+                        )}
                         <span className="model-tag">
                           <span
                             className={`status-dot ${(STATUS_META[runObj.status] || { dot: '' }).dot}`}

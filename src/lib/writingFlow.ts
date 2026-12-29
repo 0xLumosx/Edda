@@ -410,10 +410,10 @@ export function buildSceneBeatMessages(opts: {
 // ───────── Scheme A: Two-Stage Decoupled Writing Flow (Editor Brain Logic Draft -> LoRA Style Rewrite) ─────────
 
 export const STYLE_REWRITE_SYSTEM_BASE =
-  '你是资深中文小说文风精修作家。请将给定的「剧情逻辑初稿」完整改写为目标文风的小说正文。\n' +
+  '你是资深中文小说文风精修作家。请将给定的「压缩剧情逻辑草稿」展开并改写为目标文风的完整小说正文。\n' +
   '改写铁律：\n' +
-  '1. 100% 忠实保留初稿中的全部事件顺序、因果逻辑、科学/设定推演步骤、人物性格与对话原意，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
-  '2. 重点重塑语言质感、句式节奏、画面意象、叙事视角与克制氛围，彻底消除套话与AI腔。\n' +
+  '1. 100% 忠实保留草稿中的全部人物、事件顺序、因果逻辑、数字参数与科学/设定推演步骤，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
+  '2. 严禁逐字照搬草稿原句！必须彻底重组句式与叙事节奏，补足贴合目标文风的现场画面、动作细节、冷峻质感与自然对话（将草稿中的间接转述还原为贴合人物性格的现场对白），成稿篇幅通常为草稿的 1.6～2.4 倍。\n' +
   '3. 直接输出改写后的小说正文，不要写标题、开场白或解释，自然段落之间用空行分隔，严禁重复情节或复读句子。';
 
 export function inferNarrativePovFromText(text: string): string {
@@ -440,12 +440,13 @@ export function buildLogicDraftMessages(opts: {
   prevEnding?: string;
   existingContent?: string;
 }): ChatMsg[] {
+  const compactDraftTarget = Math.max(300, Math.round(opts.targetWords * 0.5));
   const sysParts = [
-    '你是资深中文长篇小说编剧与科学逻辑架构师。请严格依据给定的记忆锚点、物理/世界观硬公理、角色性格底线、信息差矩阵与伏笔状态机，写出逻辑严密、因果扎实、绝不穿帮的「剧情逻辑初稿」。',
+    '你是资深中文长篇小说编剧与科学逻辑架构师。请严格依据给定的记忆锚点、物理/世界观硬公理、角色性格底线、信息差矩阵与伏笔状态机，写出一份紧凑、客观平实、因果严密的「压缩剧情逻辑草稿」（后续将由微调文风模型展开精修至约 2 倍篇幅的正文）。',
     '重要原则：\n' +
-      '1. 优先保证事件因果链严谨、硬设定/物理推演自洽、人物不 OOC、严格遵守「不知情」信息差禁区与伏笔推进。\n' +
-      '2. 语言保持清晰平实流畅即可（后续会交由风格精修模型进行文风润色），切忌堆砌空洞辞藻、抒情套话或原地复读凑字数。\n' +
-      '3. 每个自然段都要推动实质性的动作、信息揭示或心理/推演变化，段落之间用空行分隔，不要写章节标题或幕标题。',
+      '1. 优先保证事件因果链严谨、硬设定/物理推演与数字参数自洽、人物不 OOC、严格遵守「不知情」信息差禁区与伏笔推进。\n' +
+      '2. 采用紧凑干瘪的客观事实叙述（字数控制在最终正文的 45%–55%），人物对话用间接转述交代核心意思与情绪立场即可，严禁堆砌华丽修辞、比喻渲染、抒情套话或原地复读。\n' +
+      '3. 每个自然段推进一个清晰的事件/推演节点，段落之间用空行分隔，不要写章节标题或幕标题。',
     opts.compiledMemoryText ? `\n【本场精准编译记忆锚点】\n${opts.compiledMemoryText}` : '',
   ].filter(Boolean);
 
@@ -465,7 +466,7 @@ export function buildLogicDraftMessages(opts: {
   }
 
   userParts.push(
-    `【本场剧情细纲与推进指令（目标约 ${opts.targetWords} 字，请用扎实的细节与推演写满，不水字数）】\n${opts.userPrompt.trim() || '顺接前文自然推进下一场核心冲突。'}`
+    `【本场剧情细纲与推进指令（最终成稿目标约 ${opts.targetWords} 字，请先输出约 ${compactDraftTarget} 字的紧凑剧情逻辑草稿）】\n${opts.userPrompt.trim() || '顺接前文自然推进下一场核心冲突。'}`
   );
 
   return [
@@ -474,7 +475,7 @@ export function buildLogicDraftMessages(opts: {
   ];
 }
 
-export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 900): string[] {
+export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 500): string[] {
   const cleaned = String(draftText || '').replace(/\r\n?/g, '\n').trim();
   if (!cleaned) return [];
   if (cleaned.length <= targetChunkChars * 1.35) return [cleaned];

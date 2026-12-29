@@ -1570,7 +1570,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
         const draftThinkingBanner = `[方案 A · 阶段 1 编辑脑（${draftRes.model}）剧情逻辑初稿]\n\n${logicDraft}`;
         syncLiveChapter(baseContent, draftThinkingBanner);
 
-        const rewriteChunks = splitDraftForStyleRewrite(logicDraft, 900);
+        const rewriteChunks = splitDraftForStyleRewrite(logicDraft, 500);
         const inferredPov = inferNarrativePovFromText(`${promptText}\n${logicDraft}`);
         const customStyleNote = params.customStyle.trim();
 
@@ -1590,7 +1590,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             title: `阶段 2/2 · ${currentModelDisplay.label} 同构文风重写`,
           });
 
-          const prevStyledTail = accumulatedStyled ? accumulatedStyled.slice(-240) : '';
+          const prevStyledTail = accumulatedStyled ? accumulatedStyled.slice(-160) : '';
           const rewriteMsgs = buildStyleRewriteMessages({
             plainDraft: plainChunk,
             prevStyledTail,
@@ -1598,7 +1598,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             styleNote: customStyleNote,
           });
 
-          const chunkMaxTokens = Math.min(3200, Math.round(plainChunk.length * 1.65) + 250);
+          const chunkMaxTokens = Math.min(3200, Math.round(plainChunk.length * 2.8) + 350);
           const prefixBeforeChunk = accumulatedStyled;
           const tokensBefore = totalGenTokens;
 

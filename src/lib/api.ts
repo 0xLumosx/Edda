@@ -362,6 +362,11 @@ export const api = {
       body: JSON.stringify({ paused }),
     }),
   runDetail: (id: string) => request<RunDetailResponse>(`/api/runs/${id}`),
+  renameRun: (id: string, name: string) =>
+    request<{ ok: boolean; run: TrainingRun; adapterUpdated: boolean }>(`/api/runs/${id}/name`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
   stopRun: (id: string) => request<{ ok: boolean; status?: string; stopping?: boolean }>(`/api/runs/${id}/stop`, { method: 'POST' }),
   deleteRun: (id: string, force = false) =>
     request<{ ok: boolean }>(`/api/runs/${id}${force ? '?force=1' : ''}`, { method: 'DELETE' }),

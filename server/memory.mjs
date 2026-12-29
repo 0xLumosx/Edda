@@ -504,10 +504,10 @@ export function normalizeNarrativePov(rawPov, prose) {
 }
 
 export const STYLE_REWRITE_SYSTEM_BASE =
-  '你是资深中文小说文风精修作家。请将给定的「剧情逻辑初稿」完整改写为目标文风的小说正文。\n' +
+  '你是资深中文小说文风精修作家。请将给定的「压缩剧情逻辑草稿」展开并改写为目标文风的完整小说正文。\n' +
   '改写铁律：\n' +
-  '1. 100% 忠实保留初稿中的全部事件顺序、因果逻辑、科学/设定推演步骤、人物性格与对话原意，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
-  '2. 重点重塑语言质感、句式节奏、画面意象、叙事视角与克制氛围，彻底消除套话与AI腔。\n' +
+  '1. 100% 忠实保留草稿中的全部人物、事件顺序、因果逻辑、数字参数与科学/设定推演步骤，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
+  '2. 严禁逐字照搬草稿原句！必须彻底重组句式与叙事节奏，补足贴合目标文风的现场画面、动作细节、冷峻质感与自然对话（将草稿中的间接转述还原为贴合人物性格的现场对白），成稿篇幅通常为草稿的 1.6～2.4 倍。\n' +
   '3. 直接输出改写后的小说正文，不要写标题、开场白或解释，自然段落之间用空行分隔，严禁重复情节或复读句子。';
 
 export function buildStyleRewriteSystemPrompt({ narrativePov = '第三人称', styleNote = '' } = {}) {
@@ -555,23 +555,56 @@ function splitOverlongChunkForRewrite(text, targetChars = 950, maxChars = 1350) 
   return out.length > 0 ? out : [clean];
 }
 
-function computeVerbatimCopyRatio(draft, original) {
-  const cleanA = String(draft || '').replace(/\s+/g, '');
-  const cleanB = String(original || '').replace(/\s+/g, '');
-  if (cleanA.length < 30 || cleanB.length < 30) return 0;
-  const gramLen = 10;
-  const origGrams = new Set();
-  for (let i = 0; i <= cleanB.length - gramLen; i += 2) {
-    origGrams.add(cleanB.slice(i, i + gramLen));
+const PUNCT_AND_SPACE_RE =
+  /[\s，。！？、；：“”‘’「」『』《》〈〉（）()【】\[\]—…·\-~`.,!?;:'"<>\/\\|_+=@#$%^&*]+/g;
+
+export function measureDraftCopyOverlap(draft, original) {
+  const cleanA = String(draft || '').replace(PUNCT_AND_SPACE_RE, '');
+  const cleanB = String(original || '').replace(PUNCT_AND_SPACE_RE, '');
+  if (cleanA.length < 24 || cleanB.length < 24) {
+    return { overlap4: 0, overlap6: 0, copiedSnippets: [] };
   }
-  if (origGrams.size === 0) return 0;
-  let hits = 0;
-  let total = 0;
-  for (let i = 0; i <= cleanA.length - gramLen; i += 2) {
-    total += 1;
-    if (origGrams.has(cleanA.slice(i, i + gramLen))) hits += 1;
+
+  const calcNgramOverlap = (n) => {
+    if (cleanA.length < n || cleanB.length < n) return 0;
+    const origSet = new Set();
+    for (let i = 0; i <= cleanB.length - n; i += 1) {
+      origSet.add(cleanB.slice(i, i + n));
+    }
+    let hits = 0;
+    const total = cleanA.length - n + 1;
+    for (let i = 0; i <= cleanA.length - n; i += 1) {
+      if (origSet.has(cleanA.slice(i, i + n))) hits += 1;
+    }
+    return total > 0 ? hits / total : 0;
+  };
+
+  const overlap4 = calcNgramOverlap(4);
+  const overlap6 = calcNgramOverlap(6);
+
+  // Collect up to 3 verbatim copied 7+ char spans so retry feedback names exact leaks
+  const copiedSnippets = [];
+  if (cleanA.length >= 7 && cleanB.length >= 7) {
+    const orig7 = new Set();
+    for (let i = 0; i <= cleanB.length - 7; i += 1) {
+      orig7.add(cleanB.slice(i, i + 7));
+    }
+    let i = 0;
+    while (i <= cleanA.length - 7 && copiedSnippets.length < 3) {
+      if (orig7.has(cleanA.slice(i, i + 7))) {
+        let end = i + 7;
+        while (end < cleanA.length && cleanB.includes(cleanA.slice(i, end + 1))) {
+          end += 1;
+        }
+        copiedSnippets.push(cleanA.slice(i, Math.min(end, i + 18)));
+        i = end + 1;
+      } else {
+        i += 1;
+      }
+    }
   }
-  return total > 0 ? hits / total : 0;
+
+  return { overlap4, overlap6, copiedSnippets };
 }
 
 /**
@@ -687,13 +720,17 @@ export async function synthesizeMemoryAlignedSft({
     clearSynthCheckpoint(datasetRow.id);
   }
 
-  // Restore any persisted per-chunk progress from disk (invalidate automatically if synthMode changed)
+  // Restore any persisted per-chunk progress from disk (invalidate automatically if synthMode or prompt version changed)
+  const STYLE_REWRITE_PROMPT_VERSION = 2;
   const byIndex = new Map();
   let ckptModeMatches = true;
   if (resume && fs.existsSync(metaPath)) {
     try {
       const prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-      if (prevMeta?.synthMode && prevMeta.synthMode !== effectiveMode) {
+      if (
+        (prevMeta?.synthMode && prevMeta.synthMode !== effectiveMode) ||
+        (effectiveMode === 'style_rewrite' && prevMeta?.synthPromptVersion !== STYLE_REWRITE_PROMPT_VERSION)
+      ) {
         ckptModeMatches = false;
         clearSynthCheckpoint(datasetRow.id);
       }
@@ -763,6 +800,7 @@ export async function synthesizeMemoryAlignedSft({
         datasetName: datasetRow.name,
         outputName: finalName,
         synthMode: effectiveMode,
+        synthPromptVersion: effectiveMode === 'style_rewrite' ? STYLE_REWRITE_PROMPT_VERSION : 1,
         totalTarget: targetChunks.length,
         maxSamples: limit,
         completedCount: byIndex.size,
@@ -834,18 +872,20 @@ export async function synthesizeMemoryAlignedSft({
     });
 
     if (effectiveMode === 'style_rewrite') {
-      const targetMaxTokens = Math.min(4096, Math.max(1800, Math.round(prose.length * 2.2) + 500));
+      const targetMaxTokens = Math.min(3072, Math.max(1200, Math.round(prose.length * 1.4) + 400));
       const extractMessages = [
         {
           role: 'system',
           content:
-            '你是中文小说语料工程专家，正在为「同构文风迁移微调（普通逻辑初稿 → 目标作家原著）」构造高质量训练对。\n' +
+            '你是中文小说语料工程专家，正在为「文风迁移微调（压缩剧情逻辑草稿 → 目标作家原著）」构造高质量训练对。\n' +
             '请阅读给定的原著小说片段，完成两件事，并严格只输出一个合法 JSON 对象（不要任何 Markdown 解释文字）：\n' +
             '1. 质量把关：判断该片段是否具有清晰的情节/场景/描写/推演价值且值得用于文风训练。如果全是过场废话、乱码、目录、单纯碎片对话且无文风价值，设 "keep": false。\n' +
-            '2. 去风格化改写（plainDraft）：将原著改写成一份【普通流畅、略偏平实白话的剧情逻辑初稿】。\n' +
-            '   - 必须 100% 保留原著中所有人物名、事件先后顺序、因果关系、科学/世界观推演步骤、动作细节与对话的核心意思。\n' +
-            '   - 必须彻底剥离原作者标志性的文学修辞、诗意比喻、冷峻节奏与宏大句式，换成通俗平直的常规白话叙述（切忌直接照抄原句）。\n' +
-            '   - 字数控制在原著的 75%～115% 之间，保持自然分段（\\n\\n）。\n' +
+            '2. 信息瓶颈压缩去风格改写（plainDraft）：将原著改写并压缩成一份【干瘪、紧凑、平实客观的剧情事实骨架草稿】，刻意拉开与原著的表达差距，防止微调模型学成照抄输入。\n' +
+            '   - 篇幅硬要求：plainDraft 字数必须压缩在原著的 35%～60% 之间（严禁写成与原著等长！）。\n' +
+            '   - 彻底打碎句式（严禁逐句同义替换）：先通读全段，再按事件因果顺序用自己的平直白话重述，严禁沿用原句语序或连续照抄原著词句。\n' +
+            '   - 删光修辞与意象：把原著里的比喻、环境渲染、镜头质感与作者特色节奏全部剥离，只写客观事实结果（例如「象一只凶猛的鳄鱼」「如同一道栅栏」一律改为「直升机俯冲扫射雪地」）。\n' +
+            '   - 直接对话改间接转述：原著中带引号的人物原话必须改成简洁的间接转述（例如「中尉命令林云立刻躺倒在车轮旁装死，并提醒她睁眼更逼真」），严禁整句照搬原台词。\n' +
+            '   - 100% 保留硬事实：全部人名、地名、装备/科技/物理专有名词、关键数字、因果推演链与情节转折顺序必须完整保留，不可遗漏或瞎编。\n' +
             'JSON 字段定义：\n' +
             '{\n' +
             '  "keep": true或false,\n' +
@@ -853,7 +893,7 @@ export async function synthesizeMemoryAlignedSft({
             '  "skipReason": "若 keep 为 false 或分数低于 3，简述原因；否则留空",\n' +
             '  "narrativePov": "仅看引号外叙述正文，以「第一人称」「第三人称」或「第二人称」开头",\n' +
             '  "styleNote": "用15-30字精准概括这段原著最突出的文风与节奏特征",\n' +
-            '  "plainDraft": "去风格化后的等长白话逻辑初稿（若 keep 为 false 可留空）"\n' +
+            '  "plainDraft": "压缩去风格后的剧情事实逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
             '}\n' +
             '注意：不要保留或生成任何 [1]、[2]、注： 等脚注标记，不要在 plainDraft 中输出章节标题。',
         },
@@ -862,7 +902,7 @@ export async function synthesizeMemoryAlignedSft({
           content:
             (styleHint ? `【目标作家文风参考】${styleHint}\n` : '') +
             (bookTheme ? `【作品主题参考】${bookTheme}\n` : '') +
-            `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字）】\n${buildProseExcerptForExtraction(prose)}`,
+            `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字；plainDraft 目标约 ${Math.max(80, Math.round(prose.length * 0.45))} 字）】\n${buildProseExcerptForExtraction(prose)}`,
         },
       ];
 
@@ -880,11 +920,13 @@ export async function synthesizeMemoryAlignedSft({
                   ...extractMessages,
                   {
                     role: 'user',
-                    content: `上一次输出未通过质检（原因：${lastRejectReason}）。请严格输出合法 JSON，确保 plainDraft 是去风格化改写而非照抄原句，且长度在原著的 70%–125% 之间。`,
+                    content:
+                      `上一次输出未通过质检（原因：${lastRejectReason}）。` +
+                      `请严格输出合法 JSON：必须彻底打碎原著句式、删去比喻修辞、将直接引语改为间接转述，且 plainDraft 字数严格压缩在原著的 35%–60% 之间（约 ${Math.max(80, Math.round(prose.length * 0.45))} 字），4字重合率必须低于 35%！`,
                   },
                 ];
           rawReply = await runLlmCall(retryMessages, {
-            temperature: attempt === 0 ? 0.35 : 0.25,
+            temperature: attempt === 0 ? 0.35 : 0.48,
             maxTokens: targetMaxTokens,
           });
         } catch (err) {
@@ -920,18 +962,20 @@ export async function synthesizeMemoryAlignedSft({
 
         const draftText = stripFootnoteAnnotations(cleanField(parsed?.plainDraft));
         const lenRatio = draftText.length / Math.max(1, prose.length);
-        const copyRatio = computeVerbatimCopyRatio(draftText, prose);
+        const maxLenRatio = prose.length < 300 ? 0.78 : 0.72;
+        const { overlap4, overlap6, copiedSnippets } = measureDraftCopyOverlap(draftText, prose);
 
         if (draftText.length < 60) {
           lastRejectReason = 'plainDraft 为空或过短';
           continue;
         }
-        if (lenRatio < 0.45 || lenRatio > 1.65) {
-          lastRejectReason = `plainDraft 长度比例异常 (${Math.round(lenRatio * 100)}%)`;
+        if (lenRatio < 0.24 || lenRatio > maxLenRatio) {
+          lastRejectReason = `plainDraft 长度占比 ${Math.round(lenRatio * 100)}% 超出压缩目标（要求 30%–65%）`;
           continue;
         }
-        if (copyRatio > 0.72) {
-          lastRejectReason = `plainDraft 与原著雷同度过高 (${Math.round(copyRatio * 100)}%)，未充分去风格化`;
+        if (overlap4 > 0.32 || overlap6 > 0.18) {
+          const leakHint = copiedSnippets.length > 0 ? `，检测到照抄片段如「${copiedSnippets.join('」「')}」` : '';
+          lastRejectReason = `plainDraft 与原著逐字雷同过高（4-gram=${Math.round(overlap4 * 100)}%, 6-gram=${Math.round(overlap6 * 100)}%${leakHint}）`;
           continue;
         }
 
@@ -1000,8 +1044,11 @@ export async function synthesizeMemoryAlignedSft({
       const plainDraft = parsed._cleanPlainDraft;
 
       // Only pass previous styled tail when consecutive inside the same chapter (never across chapter jumps!)
+      // Drop tail on ~25% of samples so standalone rewrites (first scene / probe) stay equally strong.
       const prevStyledTail =
-        i > 0 && !chunkItem.chapterStart ? extractCleanTailForPrompt(targetChunks[i - 1].prose, 220) : '';
+        i > 0 && !chunkItem.chapterStart && keptCount % 4 !== 0
+          ? extractCleanTailForPrompt(targetChunks[i - 1].prose, 160)
+          : '';
 
       const record = {
         messages: [

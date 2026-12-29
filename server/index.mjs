@@ -1463,7 +1463,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // ───────── Shared Team Datasets (Public Read/Train, Owner-Only Delete) ─────────
+      // ───────── Shared Team Datasets (Public Read/Train, Owner/Admin Delete) ─────────
       if (pathname === '/api/datasets' && method === 'GET') {
         const rows = db
           .prepare(
@@ -1785,11 +1785,11 @@ const server = http.createServer(async (req, res) => {
         for (const id of ids) {
           const existing = db.prepare('SELECT id, user_id, file_path FROM datasets WHERE id = ?').get(id);
           if (!existing) continue;
-          if (existing.user_id !== user.id) {
+          if (existing.user_id !== user.id && user.role !== 'admin') {
             skippedIds.push(id);
             continue;
           }
-          db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+          db.prepare('DELETE FROM datasets WHERE id = ?').run(existing.id);
           clearSynthCheckpoint(existing.id);
           if (existing.file_path && fs.existsSync(existing.file_path)) {
             try {
@@ -1802,7 +1802,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (deletedIds.length === 0 && skippedIds.length > 0) {
-          return sendJson(res, 403, { error: '所选数据集均为其他协作者上传，仅上传者本人可删除' });
+          return sendJson(res, 403, { error: '所选数据集均为其他协作者上传，仅上传者本人或管理员可删除' });
         }
 
         if (deletedIds.length > 0) {
@@ -1872,13 +1872,17 @@ const server = http.createServer(async (req, res) => {
       if (dsMatch && method === 'DELETE') {
         const existing = db.prepare('SELECT id, user_id, file_path FROM datasets WHERE id = ?').get(dsMatch[1]);
         if (!existing) return sendJson(res, 404, { error: '数据集不存在' });
-        if (existing.user_id !== user.id) {
-          return sendJson(res, 403, { error: '仅上传者本人可删除该数据集' });
+        if (existing.user_id !== user.id && user.role !== 'admin') {
+          return sendJson(res, 403, { error: '仅上传者本人或管理员可删除该数据集' });
         }
-        db.prepare('DELETE FROM datasets WHERE id = ? AND user_id = ?').run(existing.id, user.id);
+        db.prepare('DELETE FROM datasets WHERE id = ?').run(existing.id);
         clearSynthCheckpoint(existing.id);
         if (existing.file_path && fs.existsSync(existing.file_path)) {
-          fs.unlinkSync(existing.file_path);
+          try {
+            fs.unlinkSync(existing.file_path);
+          } catch {
+            // ignore unlink error
+          }
         }
         workerHub.broadcastToAll('datasets_changed', {
           action: 'deleted',
@@ -2308,6 +2312,58 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
         return sendJson(res, 200, { ok: true, stopping: true });
+      }
+
+      const runRenameMatch = pathname.match(/^\/api\/runs\/([^/]+)\/name$/);
+      if (runRenameMatch && method === 'PATCH') {
+        if (user.role !== 'admin') {
+          return sendJson(res, 403, { error: '仅管理员可更改训练任务名' });
+        }
+        const existing = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(runRenameMatch[1]);
+        if (!existing) return sendJson(res, 404, { error: '训练任务不存在' });
+
+        const body = await readJsonBody(req);
+        const nextName = String(body.name || '').trim().slice(0, 80);
+        if (!nextName) return sendJson(res, 400, { error: '训练任务名不能为空' });
+
+        const linkedAdapters = db
+          .prepare('SELECT id FROM lora_adapters WHERE run_id = ?')
+          .all(existing.id);
+
+        if (nextName !== existing.name) {
+          db.prepare('UPDATE training_runs SET name = ? WHERE id = ?').run(nextName, existing.id);
+          if (linkedAdapters.length > 0) {
+            db.prepare('UPDATE lora_adapters SET name = ? WHERE run_id = ?').run(nextName, existing.id);
+            const syncResumeStmt = db.prepare(
+              'UPDATE training_runs SET resume_adapter_name = ? WHERE resume_adapter_id = ?'
+            );
+            for (const ad of linkedAdapters) {
+              syncResumeStmt.run(nextName, ad.id);
+            }
+          }
+          workerHub._appendRunLog(
+            existing.id,
+            `[Admin] ${user.displayName} 将训练任务名修改为「${nextName}」（原名：${existing.name}）。`
+          );
+          workerHub.broadcastToAll('run_update', {
+            runId: existing.id,
+            action: 'renamed',
+            name: nextName,
+          });
+        }
+
+        const updatedRow = db
+          .prepare(
+            `SELECT r.*, u.display_name AS owner_name
+             FROM training_runs r JOIN users u ON u.id = r.user_id
+             WHERE r.id = ?`
+          )
+          .get(existing.id);
+        return sendJson(res, 200, {
+          ok: true,
+          run: mapRunRow(updatedRow, user.id, buildQueuePositionMap()),
+          adapterUpdated: linkedAdapters.length > 0,
+        });
       }
 
       // ───────── Trained Models (Team Shared Read/Mount, Owner-Only Rename/Delete) ─────────

@@ -27,9 +27,11 @@ import type {
   DatasetItem,
   EditorBrainConfig,
   SynthCheckpointInfo,
+  AuthUser,
 } from '../types';
 
 interface DatasetsViewProps {
+  currentUser: AuthUser;
   datasetsVersion: number;
   showToast: (msg: string) => void;
   onStartTrainingWithDataset: (datasetId: string) => void;
@@ -247,10 +249,12 @@ function summarizeCleaningStats(list: DatasetCleaningStats[]): string | null {
 }
 
 export const DatasetsView: React.FC<DatasetsViewProps> = ({
+  currentUser,
   datasetsVersion,
   showToast,
   onStartTrainingWithDataset,
 }) => {
+  const isAdmin = currentUser.role === 'admin';
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -431,9 +435,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     () => datasets.filter((d) => selectedIdSet.has(d.id)),
     [datasets, selectedIdSet]
   );
-  const selectedOwnedDatasets = useMemo(
-    () => selectedDatasets.filter((d) => d.isOwner),
-    [selectedDatasets]
+  const selectedDeletableDatasets = useMemo(
+    () => selectedDatasets.filter((d) => d.isOwner || isAdmin),
+    [selectedDatasets, isAdmin]
   );
   const selectedTextCptDatasets = useMemo(
     () => selectedDatasets.filter((d) => d.format === 'text_cpt'),
@@ -686,24 +690,27 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   };
 
   const handleBatchDelete = async () => {
-    if (selectedOwnedDatasets.length === 0 || batchDeleting) return;
-    const skippedCount = selectedDatasets.length - selectedOwnedDatasets.length;
+    if (selectedDeletableDatasets.length === 0 || batchDeleting) return;
+    const skippedCount = selectedDatasets.length - selectedDeletableDatasets.length;
+    const includesOthers = selectedDeletableDatasets.some((d) => !d.isOwner);
     const msg =
       skippedCount > 0
-        ? `确定批量删除你上传的 ${selectedOwnedDatasets.length} 份数据集吗？（其余 ${skippedCount} 份为其他协作者上传，将自动跳过；已训练完成的模型不受影响）`
-        : `确定批量删除选中的 ${selectedOwnedDatasets.length} 份数据集吗？已训练完成的模型不受影响。`;
+        ? `确定批量删除你上传的 ${selectedDeletableDatasets.length} 份数据集吗？（其余 ${skippedCount} 份为其他协作者上传，将自动跳过；已训练完成的模型不受影响）`
+        : includesOthers
+          ? `确定批量删除选中的 ${selectedDeletableDatasets.length} 份数据集吗？（包含其他协作者上传的数据集；已训练完成的模型不受影响）`
+          : `确定批量删除选中的 ${selectedDeletableDatasets.length} 份数据集吗？已训练完成的模型不受影响。`;
     if (!window.confirm(msg)) return;
 
     setBatchDeleting(true);
     try {
-      const res = await api.batchDeleteDatasets(selectedOwnedDatasets.map((d) => d.id));
+      const res = await api.batchDeleteDatasets(selectedDeletableDatasets.map((d) => d.id));
       const delSet = new Set(res.deletedIds || []);
       setDatasets((prev) => prev.filter((d) => !delSet.has(d.id)));
       setSelectedIds((prev) => prev.filter((id) => !delSet.has(id)));
       if (viewerDs && delSet.has(viewerDs.id)) setViewerDs(null);
       showToast(
         res.skippedIds?.length
-          ? `已批量删除 ${delSet.size} 份数据集（跳过 ${res.skippedIds.length} 份他人数据集）`
+          ? `已批量删除 ${delSet.size} 份数据集（跳过 ${res.skippedIds.length} 份无权限数据集）`
           : `已批量删除 ${delSet.size} 份数据集`
       );
     } catch (err: any) {
@@ -1047,7 +1054,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   };
 
   const handleDelete = async (ds: DatasetItem) => {
-    if (!window.confirm(`确定删除数据集「${ds.name}」吗？已训练完成的模型不受影响。`)) {
+    const ownerPrefix = ds.isOwner ? '' : `${ds.ownerName || '其他协作者'}上传的`;
+    if (!window.confirm(`确定删除${ownerPrefix}数据集「${ds.name}」吗？已训练完成的模型不受影响。`)) {
       return;
     }
     try {
@@ -1546,17 +1554,19 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn--ghost ds-danger-btn"
-                        disabled={selectedOwnedDatasets.length === 0 || batchDeleting}
+                        disabled={selectedDeletableDatasets.length === 0 || batchDeleting}
                         onClick={handleBatchDelete}
                         title={
-                          selectedOwnedDatasets.length > 0
-                            ? `批量删除本人上传的 ${selectedOwnedDatasets.length} 份数据集`
-                            : '所选数据集均非本人上传，无法删除'
+                          selectedDeletableDatasets.length > 0
+                            ? isAdmin
+                              ? `批量删除选中的 ${selectedDeletableDatasets.length} 份数据集`
+                              : `批量删除本人上传的 ${selectedDeletableDatasets.length} 份数据集`
+                            : '所选数据集均非本人上传，仅上传者本人或管理员可删除'
                         }
                       >
                         <Trash size={13} />
                         <span>
-                          {batchDeleting ? '删除中…' : `批量删除 (${selectedOwnedDatasets.length})`}
+                          {batchDeleting ? '删除中…' : `批量删除 (${selectedDeletableDatasets.length})`}
                         </span>
                       </button>
 
@@ -1693,13 +1703,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                             <span>去训练</span>
                             <ArrowRight size={13} />
                           </button>
-                          {ds.isOwner && (
+                          {(ds.isOwner || isAdmin) && (
                             <button
                               type="button"
                               className="icon-btn"
                               onClick={() => handleDelete(ds)}
                               aria-label={`删除 ${ds.name}`}
-                              title="仅上传者本人可删除"
+                              title={ds.isOwner ? '删除数据集' : '管理员删除数据集'}
                             >
                               <Trash size={14} />
                             </button>
@@ -1920,7 +1930,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </div>
               <p className="field-hint" style={{ marginTop: 4 }}>
                 {synthMode === 'style_rewrite'
-                  ? 'DeepSeek 将每段原著洗成等长平实白话逻辑初稿，构造「普通逻辑稿 → 原著文风」1:1 映射；推理时由强模型写逻辑稿，14B LoRA 专注改文风。'
+                  ? 'DeepSeek 将每段原著压缩为 35%–60% 的干瘪逻辑草稿（拆句去修辞、对话改间接转述、4-gram 照抄门禁 ≤35%），杜绝模型学成复读提示词；写作时由强模型写紧凑逻辑稿，14B LoRA 负责展开与文风精修。'
                   : '反推主旨、角色、细纲与前情账本（已修复跨章串台、主旨覆盖与 JSON 静默降级）。'}
               </p>
             </div>

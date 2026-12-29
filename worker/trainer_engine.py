@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -641,6 +642,25 @@ def _align_prompt_prefix_len(prompt_ids: List[int], full_ids: List[int]) -> Tupl
     return lcp, (lcp != len(prompt_ids))
 
 
+def _compute_io_4gram_overlap(user_text: str, assistant_text: str) -> Optional[float]:
+    """Measures 4-gram verbatim overlap between user input (draft body) and assistant output."""
+    if not user_text or not assistant_text:
+        return None
+    marker = "【待文风改写的剧情逻辑初稿】"
+    body = user_text.split(marker, 1)[1] if marker in user_text else user_text
+    strip_re = re.compile(r"[\s，。！？、；：“”‘’「」『』《》〈〉（）()【】\[\]—…·\-~`.,!?;:'\"<>\/\\|_+=@#$%^&*]+")
+    a = strip_re.sub("", body)
+    b = strip_re.sub("", assistant_text)
+    if len(a) < 24 or len(b) < 24:
+        return None
+    orig_grams = {b[i : i + 4] for i in range(len(b) - 3)}
+    total = len(a) - 3
+    if total <= 0:
+        return None
+    hits = sum(1 for i in range(total) if a[i : i + 4] in orig_grams)
+    return hits / total
+
+
 def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[str], None]) -> None:
     if stats.get("mode") == "cpt_packed":
         log(
@@ -711,6 +731,19 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
             f"[Warning] 已跳过 {dropped} 条因提示词本身超过 cutoffLen={cutoff_len} 而没有正文训练空间的样本。"
         )
 
+    io_median = stats.get("io_4gram_overlap_median")
+    io_p90 = stats.get("io_4gram_overlap_p90")
+    if io_median is not None:
+        log(
+            f"[Dataset] 输入-输出 4-gram 重合率: median={io_median * 100:.1f}%, p90={(io_p90 or 0.0) * 100:.1f}% "
+            f"(安全线 <35%)"
+        )
+        if io_median >= 0.38:
+            log(
+                f"[Warning] 严重数据隐患：输入与输出 4-gram 逐字重合中位数高达 {io_median * 100:.1f}%！"
+                f"模型极易在 20 步内学成直接复读提示词（恒等拷贝）。请停止训练并用新版压缩去风格反推重新生成数据集。"
+            )
+
 
 def _split_train_val(encoded: List[Dict[str, Any]], val_size: float, seed: int):
     """
@@ -753,6 +786,9 @@ def _build_causal_datasets(
         "prefix_realigned_count": 0,
         "think_template_auto_aligned": 0,
         "raw_lengths": [],
+        "primary_system_prompt": None,
+        "io_4gram_overlap_median": None,
+        "io_4gram_overlap_p90": None,
     }
 
     if effective_mode == "cpt":
@@ -810,12 +846,26 @@ def _build_causal_datasets(
                 if len(ids) >= 8:
                     encoded.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": list(ids)})
     else:
+        sys_prompt_counts: Dict[str, int] = {}
+        io_overlaps: List[float] = []
         for rec in records:
             msgs = _extract_sft_messages(rec, dataset_format)
             if not msgs:
                 continue
+            for m in msgs:
+                if m["role"] == "system" and m["content"].strip():
+                    sc = m["content"].strip()
+                    sys_prompt_counts[sc] = sys_prompt_counts.get(sc, 0) + 1
+                    break
             last_asst_idx = max(i for i, m in enumerate(msgs) if m["role"] == "assistant")
             last_asst_content = msgs[last_asst_idx]["content"]
+            last_user_content = next(
+                (m["content"] for m in reversed(msgs[:last_asst_idx]) if m["role"] == "user"),
+                "",
+            )
+            ov = _compute_io_4gram_overlap(last_user_content, last_asst_content)
+            if ov is not None:
+                io_overlaps.append(ov)
             sample_has_think = "</think>" in last_asst_content
             # Qwen3 chat_template always emits `<think>\n\n</think>\n\n` on the final assistant turn
             # when reasoning_content is empty. For non-CoT samples, always align prompt_text with
@@ -877,6 +927,13 @@ def _build_causal_datasets(
 
             labels = [-100] * prompt_len + full_ids[prompt_len:] if prompt_msgs else list(full_ids)
             encoded.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
+
+        if sys_prompt_counts:
+            stats["primary_system_prompt"] = max(sys_prompt_counts.items(), key=lambda kv: kv[1])[0]
+        if io_overlaps:
+            io_overlaps.sort()
+            stats["io_4gram_overlap_median"] = io_overlaps[len(io_overlaps) // 2]
+            stats["io_4gram_overlap_p90"] = io_overlaps[min(len(io_overlaps) - 1, int(round((len(io_overlaps) - 1) * 0.9)))]
 
     if not encoded:
         raise ValueError("数据集中没有解析出可训练的样本，请检查格式或调高最大序列长度。")
@@ -992,6 +1049,7 @@ class EddaTrainerCallback(TrainerCallback):
         sample_prompt: str,
         sample_steps: int,
         method_label: str,
+        sample_system_prompt: Optional[str] = None,
     ):
         self.run_id = run_id
         self.emit = emit
@@ -1000,6 +1058,9 @@ class EddaTrainerCallback(TrainerCallback):
         self.sample_prompt = sample_prompt.strip()
         self.sample_steps = int(sample_steps or 0)
         self.method_label = method_label
+        self.sample_system_prompt = (sample_system_prompt or "").strip() or (
+            "你是一位中文小说作家，请直接输出连贯的小说正文片段，不要写标题或说明。"
+        )
         self.started_at = time.time()
         self.last_loss: Optional[float] = None
         self.stopped_by_user = False
@@ -1087,17 +1148,17 @@ class EddaTrainerCallback(TrainerCallback):
             msgs = [
                 {
                     "role": "system",
-                    "content": "你是一位中文小说作家，请直接输出连贯的小说正文片段，不要写标题或说明。",
+                    "content": self.sample_system_prompt,
                 },
                 {"role": "user", "content": self.sample_prompt},
             ]
             prompt_text = _apply_chat(self.tokenizer, msgs, add_generation_prompt=True, enable_thinking=False)
-            inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=True, max_length=1536)
+            inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=True, max_length=2048)
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
             with torch.inference_mode():
                 out_ids = model.generate(
                     **inputs,
-                    max_new_tokens=480,
+                    max_new_tokens=640,
                     do_sample=True,
                     temperature=0.78,
                     top_p=0.9,
@@ -1424,6 +1485,7 @@ def _execute_strategy_core(
             sample_prompt=sample_prompt,
             sample_steps=sample_steps,
             method_label=train_method,
+            sample_system_prompt=ds_stats.get("primary_system_prompt"),
         )
         callbacks_list: List[TrainerCallback] = [callback]
         early_stop_patience = int(config.get("earlyStoppingPatience", 3 if using_best_ckpt else 0) or 0)

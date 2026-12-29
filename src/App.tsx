@@ -417,6 +417,7 @@ export default function App() {
 
         {activeTab === 'datasets' && (
           <DatasetsView
+            currentUser={user}
             datasetsVersion={datasetsVersion}
             showToast={showToast}
             onStartTrainingWithDataset={(dsId) => {
