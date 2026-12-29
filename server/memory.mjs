@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATASETS_DIR } from './db.mjs';
@@ -357,8 +358,20 @@ const PAREN_NUMERIC_DEF_START_RE = /^(?:\(\s*[1-9]\d{0,2}\s*\)|（\s*[1-9]\d{0,2
 const PAREN_FOOTNOTE_GLOSS_RE =
   /^(?:\(\s*[1-9]\d{0,2}\s*\)|（\s*[1-9]\d{0,2}\s*）)\s*(?:(?:原|译者?|编者?|校者?|作者?)?注|[^。！？\n]{1,22}[:：]|(?:指|意为|即|系|日语|日文|英语|英文|法语|德语|古称|又称|参见|见第|出自)|.*(?:——|--|—)\s*(?:原|译者?|编者?|校者?|作者?)?注\s*$)/;
 
-function replaceMarkerCleanly(text, regex) {
+const MATH_CONTEXT_PREFIX_RE =
+  /(?:区间|范围|坐标|向量|矩阵|张量|点|位置|序列|集合|维度|数组|参数|取值|属于|满足|[=∈≈<>≤≥+\-*/^×÷A-Za-z])$/;
+
+function replaceMarkerCleanly(text, regex, { allowMultiNum = false } = {}) {
   return text.replace(regex, (match, offset, full) => {
+    const trimmed = match.trim();
+    // Protect math intervals, vectors, and coordinate tuples like [2,5], (1,2,3), （12，34，56）
+    const isMultiNumTuple = /[,，、]/.test(trimmed);
+    if (isMultiNumTuple) {
+      const before = full.slice(Math.max(0, offset - 12), offset).trimEnd();
+      if (!allowMultiNum || MATH_CONTEXT_PREFIX_RE.test(before)) {
+        return match;
+      }
+    }
     const prev = offset > 0 ? full[offset - 1] : '';
     const next = offset + match.length < full.length ? full[offset + match.length] : '';
     const hasLeadSpace = /^[ \t]/.test(match);
@@ -374,24 +387,29 @@ function replaceMarkerCleanly(text, regex) {
   });
 }
 
-function stripInlineFootnoteMarkers(text, { stripCircled = true } = {}) {
+function stripInlineFootnoteMarkers(text, { stripCircled = true, allowMultiNum = false } = {}) {
   let out = String(text || '');
-  out = replaceMarkerCleanly(out, INLINE_EXPLANATORY_NOTE_RE);
-  out = replaceMarkerCleanly(out, INLINE_LABELED_FOOTNOTE_RE);
-  out = replaceMarkerCleanly(out, INLINE_NUMERIC_FOOTNOTE_RE);
-  out = replaceMarkerCleanly(out, INLINE_PAREN_NUMERIC_FOOTNOTE_RE);
+  out = replaceMarkerCleanly(out, INLINE_EXPLANATORY_NOTE_RE, { allowMultiNum: true });
+  out = replaceMarkerCleanly(out, INLINE_LABELED_FOOTNOTE_RE, { allowMultiNum: true });
+  out = replaceMarkerCleanly(out, INLINE_NUMERIC_FOOTNOTE_RE, { allowMultiNum });
+  out = replaceMarkerCleanly(out, INLINE_PAREN_NUMERIC_FOOTNOTE_RE, { allowMultiNum });
   if (stripCircled) {
-    out = replaceMarkerCleanly(out, INLINE_CIRCLED_FOOTNOTE_RE);
+    out = replaceMarkerCleanly(out, INLINE_CIRCLED_FOOTNOTE_RE, { allowMultiNum: true });
   }
   return out;
 }
 
 /**
  * Strips footnote/endnote markers ([1], [2], (1), (2), [^1], ［1］, 〔1〕, 【1】, [注1], ①, （注：...）)
- * and standalone footnote definition lines / endnote blocks from novel prose during SFT synthesis.
+ * and standalone footnote definition lines / endnote blocks from novel prose during SFT synthesis,
+ * while preserving mathematical intervals/vectors/coordinates like [2,5], (1,2,3), （12，34，56）.
  */
 export function stripFootnoteAnnotations(text) {
   const rawLines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const hasExplicitFootnoteBlock = rawLines.some((l) => {
+    const t = l.trim();
+    return Boolean(t && (FOOTNOTE_SECTION_HEADER_RE.test(t) || FOOTNOTE_DEF_LINE_RE.test(t) || PAREN_FOOTNOTE_GLOSS_RE.test(t)));
+  });
   const hasInlineCircled = rawLines.some((l) => {
     const t = l.trim();
     if (!t || /^[\u2460-\u2473]/.test(t)) return false;
@@ -425,7 +443,7 @@ export function stripFootnoteAnnotations(text) {
       if (!CHAPTER_HEADING_PREFIX_RE.test(rest)) {
         continue;
       }
-      const cleanedHeading = stripInlineFootnoteMarkers(rest).trim();
+      const cleanedHeading = stripInlineFootnoteMarkers(rest, { allowMultiNum: hasExplicitFootnoteBlock }).trim();
       if (cleanedHeading) {
         inFootnoteSection = false;
         kept.push(cleanedHeading);
@@ -441,7 +459,7 @@ export function stripFootnoteAnnotations(text) {
       if (!CHAPTER_HEADING_PREFIX_RE.test(rest)) {
         continue;
       }
-      const cleanedHeading = stripInlineFootnoteMarkers(rest).trim();
+      const cleanedHeading = stripInlineFootnoteMarkers(rest, { allowMultiNum: hasExplicitFootnoteBlock }).trim();
       if (cleanedHeading) {
         inFootnoteSection = false;
         kept.push(cleanedHeading);
@@ -458,7 +476,7 @@ export function stripFootnoteAnnotations(text) {
     }
 
     inFootnoteSection = false;
-    const cleanedLine = stripInlineFootnoteMarkers(trimmed).trim();
+    const cleanedLine = stripInlineFootnoteMarkers(trimmed, { allowMultiNum: hasExplicitFootnoteBlock }).trim();
     if (cleanedLine) {
       kept.push(cleanedLine);
     }
@@ -542,11 +560,12 @@ export function normalizeNarrativePov(rawPov, prose) {
 }
 
 export const STYLE_REWRITE_SYSTEM_BASE =
-  '你是资深中文小说文风精修作家。请将给定的「压缩剧情逻辑草稿」展开并改写为目标文风的完整小说正文。\n' +
-  '改写铁律：\n' +
-  '1. 100% 忠实保留草稿中的全部人物、事件顺序、因果逻辑、数字参数与科学/设定推演步骤，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
-  '2. 严禁逐字照搬草稿原句！必须彻底重组句式与叙事节奏，补足贴合目标文风的现场画面、动作细节、冷峻质感与自然对话（将草稿中的间接转述还原为贴合人物性格的现场对白），成稿篇幅通常为草稿的 1.6～2.4 倍。\n' +
-  '3. 直接输出改写后的小说正文，不要写标题、开场白或解释，自然段落之间用空行分隔，严禁重复情节或复读句子。';
+  '从现场动作、环境或人物对白直接起笔，写成目标文风的中文小说正文。\n' +
+  '不要先概述或复述草稿，不要照抄草稿原句，不要写标题或解释。\n' +
+  '保持草稿中的人物、事件顺序、关键数值与因果关系，把潜台词与情绪张力融进具体细节与对白里，写到本场终点即停，自然段之间用空行分隔。';
+
+export const CREATIVE_SCENE_SYSTEM_BASE =
+  '你是资深中文小说作家。请依据给定的单场冲突目标直接落笔创作完整的小说正文片段，不要写标题、开场白或解释，自然段之间用空行分隔，严禁复述提示词。';
 
 export function buildStyleRewriteSystemPrompt({ narrativePov = '第三人称', styleNote = '' } = {}) {
   const cleanStyle = String(styleNote || '').trim();
@@ -569,10 +588,29 @@ export function buildStyleRewriteUserPrompt({ plainDraft, prevStyledTail = '', n
   return parts.join('\n\n');
 }
 
+function splitSingleLongParagraph(para, targetChars = 950) {
+  const clean = String(para || '').trim();
+  if (clean.length <= targetChars * 1.35) return clean ? [clean] : [];
+  const sentences = clean.match(/[^。！？!?]+[。！？!?]+[”’」』）)]*|[^。！？!?]+$/g) || [clean];
+  const parts = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (buf && buf.length + s.length > targetChars) {
+      parts.push(buf.trim());
+      buf = s;
+    } else {
+      buf += s;
+    }
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  return parts;
+}
+
 function splitOverlongChunkForRewrite(text, targetChars = 950, maxChars = 1350) {
   const clean = String(text || '').trim();
   if (clean.length <= maxChars) return [clean];
-  const paras = clean.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const rawParas = clean.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const paras = rawParas.flatMap((p) => (p.length > maxChars ? splitSingleLongParagraph(p, targetChars) : [p]));
   const out = [];
   let buf = '';
   for (const p of paras) {
@@ -600,7 +638,7 @@ export function measureDraftCopyOverlap(draft, original) {
   const cleanA = String(draft || '').replace(PUNCT_AND_SPACE_RE, '');
   const cleanB = String(original || '').replace(PUNCT_AND_SPACE_RE, '');
   if (cleanA.length < 24 || cleanB.length < 24) {
-    return { overlap4: 0, overlap6: 0, copiedSnippets: [] };
+    return { overlap4: 0, overlap6: 0, prefixMatch: 0, longestMatch: 0, copiedSnippets: [] };
   }
 
   const calcNgramOverlap = (n) => {
@@ -620,7 +658,15 @@ export function measureDraftCopyOverlap(draft, original) {
   const overlap4 = calcNgramOverlap(4);
   const overlap6 = calcNgramOverlap(6);
 
-  // Collect up to 3 verbatim copied 7+ char spans so retry feedback names exact leaks
+  // Leading prefix exact match (catches copying the opening 20-65 chars verbatim even when global 4-gram is low)
+  let prefixMatch = 0;
+  const prefLim = Math.min(cleanA.length, cleanB.length);
+  while (prefixMatch < prefLim && cleanA[prefixMatch] === cleanB[prefixMatch]) {
+    prefixMatch += 1;
+  }
+
+  // Track longest contiguous copied span anywhere AND up to 3 verbatim 7+ char spans for retry feedback
+  let longestMatch = prefixMatch;
   const copiedSnippets = [];
   if (cleanA.length >= 7 && cleanB.length >= 7) {
     const orig7 = new Set();
@@ -628,13 +674,17 @@ export function measureDraftCopyOverlap(draft, original) {
       orig7.add(cleanB.slice(i, i + 7));
     }
     let i = 0;
-    while (i <= cleanA.length - 7 && copiedSnippets.length < 3) {
+    while (i <= cleanA.length - 7) {
       if (orig7.has(cleanA.slice(i, i + 7))) {
         let end = i + 7;
         while (end < cleanA.length && cleanB.includes(cleanA.slice(i, end + 1))) {
           end += 1;
         }
-        copiedSnippets.push(cleanA.slice(i, Math.min(end, i + 18)));
+        const spanLen = end - i;
+        if (spanLen > longestMatch) longestMatch = spanLen;
+        if (copiedSnippets.length < 3) {
+          copiedSnippets.push(cleanA.slice(i, Math.min(end, i + 18)));
+        }
         i = end + 1;
       } else {
         i += 1;
@@ -642,7 +692,42 @@ export function measureDraftCopyOverlap(draft, original) {
     }
   }
 
-  return { overlap4, overlap6, copiedSnippets };
+  const tooSimilar = overlap4 > 0.30 || overlap6 > 0.16 || prefixMatch >= 16 || longestMatch >= 20;
+  return { overlap4, overlap6, prefixMatch, longestMatch, copiedSnippets, tooSimilar };
+}
+
+/**
+ * Selects up to `limit` chunks evenly stratified across the entire corpus (opening, middle, climax, ending)
+ * in small contiguous windows so narrative diversity and genuine adjacent tails are both preserved.
+ */
+export function selectStratifiedChunks(chunks, limit) {
+  if (!Array.isArray(chunks) || chunks.length <= limit) return chunks || [];
+  const winSize = limit >= 40 ? 4 : 2;
+  const numWindows = Math.max(1, Math.floor(limit / winSize));
+  const pickedIndices = new Set();
+  for (let w = 0; w < numWindows; w++) {
+    const maxStart = Math.max(0, chunks.length - winSize);
+    const start = numWindows === 1 ? 0 : Math.round((w * maxStart) / (numWindows - 1));
+    for (let k = 0; k < winSize && pickedIndices.size < limit; k++) {
+      if (start + k < chunks.length) pickedIndices.add(start + k);
+    }
+  }
+  for (let i = 0; i < chunks.length && pickedIndices.size < limit; i++) {
+    pickedIndices.add(i);
+  }
+  return [...pickedIndices]
+    .sort((a, b) => a - b)
+    .slice(0, limit)
+    .map((idx) => chunks[idx]);
+}
+
+function hashShort(str) {
+  return crypto.createHash('sha1').update(String(str || '')).digest('hex').slice(0, 12);
+}
+
+function seedFromString(str) {
+  const hex = crypto.createHash('sha1').update(String(str || 'edda')).digest('hex').slice(0, 8);
+  return parseInt(hex, 16) || 42;
 }
 
 /**
@@ -709,7 +794,7 @@ export async function synthesizeMemoryAlignedSft({
 
   // Strip sliding-window overlap prefixes, leading chapter headings ("第一章..."), and footnotes,
   // and sub-split overlong chunks cleanly in style_rewrite mode so user only needs to upload raw .txt.
-  /** @type {Array<{ prose: string, chapterStart: boolean, chapterTitle: string }>} */
+  /** @type {Array<{ origIndex: number, prose: string, chunkHash: string, chapterStart: boolean, chapterTitle: string }>} */
   const chunks = [];
   let prevRawChunk = '';
   for (const entry of rawEntries) {
@@ -728,7 +813,9 @@ export async function synthesizeMemoryAlignedSft({
       subParts.forEach((sub, idx) => {
         if (sub.length >= 100) {
           chunks.push({
+            origIndex: chunks.length,
             prose: sub,
+            chunkHash: hashShort(sub),
             chapterStart: isChapStart && idx === 0,
             chapterTitle: chapTitle,
           });
@@ -736,7 +823,9 @@ export async function synthesizeMemoryAlignedSft({
       });
     } else {
       chunks.push({
+        origIndex: chunks.length,
         prose: cleaned,
+        chunkHash: hashShort(cleaned),
         chapterStart: isChapStart,
         chapterTitle: chapTitle,
       });
@@ -748,7 +837,8 @@ export async function synthesizeMemoryAlignedSft({
   }
 
   const limit = Math.max(1, Math.min(2000, Number(maxSamples) || 100));
-  const targetChunks = chunks.slice(0, limit);
+  const targetChunks =
+    effectiveMode === 'style_rewrite' ? selectStratifiedChunks(chunks, limit) : chunks.slice(0, limit);
   const defaultSuffix = effectiveMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
   const finalName = String(outputName || `${datasetRow.name}${defaultSuffix}`).trim();
 
@@ -758,8 +848,18 @@ export async function synthesizeMemoryAlignedSft({
     clearSynthCheckpoint(datasetRow.id);
   }
 
-  // Restore any persisted per-chunk progress from disk (invalidate automatically if synthMode or prompt version changed)
-  const STYLE_REWRITE_PROMPT_VERSION = 2;
+  // Restore persisted per-chunk progress ONLY when mode, prompt version, style/theme config, AND chunk hash match
+  const STYLE_REWRITE_PROMPT_VERSION = 3;
+  const synthConfigHash = hashShort(
+    JSON.stringify({
+      effectiveMode,
+      promptVersion: effectiveMode === 'style_rewrite' ? STYLE_REWRITE_PROMPT_VERSION : 1,
+      styleHint: String(styleHint || '').trim(),
+      bookTheme: String(bookTheme || '').trim(),
+      qualityFloor,
+      limit,
+    })
+  );
   const byIndex = new Map();
   let ckptModeMatches = true;
   if (resume && fs.existsSync(metaPath)) {
@@ -767,7 +867,8 @@ export async function synthesizeMemoryAlignedSft({
       const prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
       if (
         (prevMeta?.synthMode && prevMeta.synthMode !== effectiveMode) ||
-        (effectiveMode === 'style_rewrite' && prevMeta?.synthPromptVersion !== STYLE_REWRITE_PROMPT_VERSION)
+        (effectiveMode === 'style_rewrite' && prevMeta?.synthPromptVersion !== STYLE_REWRITE_PROMPT_VERSION) ||
+        (prevMeta?.configHash && prevMeta.configHash !== synthConfigHash)
       ) {
         ckptModeMatches = false;
         clearSynthCheckpoint(datasetRow.id);
@@ -785,6 +886,10 @@ export async function synthesizeMemoryAlignedSft({
       try {
         const entry = JSON.parse(trimmed);
         if (typeof entry.index === 'number' && entry.index >= 0 && entry.index < targetChunks.length) {
+          const expectedHash = targetChunks[entry.index]?.chunkHash;
+          if (entry.chunkHash && expectedHash && entry.chunkHash !== expectedHash) {
+            continue;
+          }
           if (entry.record || entry.skipped) {
             byIndex.set(entry.index, entry);
           }
@@ -839,6 +944,7 @@ export async function synthesizeMemoryAlignedSft({
         outputName: finalName,
         synthMode: effectiveMode,
         synthPromptVersion: effectiveMode === 'style_rewrite' ? STYLE_REWRITE_PROMPT_VERSION : 1,
+        configHash: synthConfigHash,
         totalTarget: targetChunks.length,
         maxSamples: limit,
         completedCount: byIndex.size,
@@ -920,10 +1026,10 @@ export async function synthesizeMemoryAlignedSft({
             '1. 质量把关：判断该片段是否具有清晰的情节/场景/描写/推演价值且值得用于文风训练。如果全是过场废话、乱码、目录、单纯碎片对话且无文风价值，设 "keep": false。\n' +
             '2. 信息瓶颈压缩去风格改写（plainDraft）：将原著改写并压缩成一份【干瘪、紧凑、平实客观的剧情事实骨架草稿】，刻意拉开与原著的表达差距，防止微调模型学成照抄输入。\n' +
             '   - 篇幅硬要求：plainDraft 字数必须压缩在原著的 35%～60% 之间（严禁写成与原著等长！）。\n' +
-            '   - 彻底打碎句式（严禁逐句同义替换）：先通读全段，再按事件因果顺序用自己的平直白话重述，严禁沿用原句语序或连续照抄原著词句。\n' +
-            '   - 删光修辞与意象：把原著里的比喻、环境渲染、镜头质感与作者特色节奏全部剥离，只写客观事实结果（例如「象一只凶猛的鳄鱼」「如同一道栅栏」一律改为「直升机俯冲扫射雪地」）。\n' +
-            '   - 直接对话改间接转述：原著中带引号的人物原话必须改成简洁的间接转述（例如「中尉命令林云立刻躺倒在车轮旁装死，并提醒她睁眼更逼真」），严禁整句照搬原台词。\n' +
-            '   - 100% 保留硬事实：全部人名、地名、装备/科技/物理专有名词、关键数字、因果推演链与情节转折顺序必须完整保留，不可遗漏或瞎编。\n' +
+            '   - 彻底打碎句式（严禁照抄开头与逐句同义替换）：先通读全段，换全新切入顺序和句式结构重述，严禁沿用原著开头十余字或连续照抄任意20字以上片段。\n' +
+            '   - 保留戏剧张力与信息边界、删光文学修辞：剥离原著的比喻、意象渲染与作者节奏，但必须清楚写明人物真实意图、谁对谁隐瞒/撒谎、谁知道/不知道什么、否定与条件关系、以及本场核心冲突落点。\n' +
+            '   - 直接对话改间接转述：将引号原话改为包含说话人、对象与潜台词意图的间接转述（仅专有名词、关键数字和决定结局的短语可保留），严禁整句照搬原台词。\n' +
+            '   - 100% 保留硬事实：全部人名、地名、装备/科技/物理专有名词、精确数值与单位、因果推演链与情节转折顺序必须完整保留，不可遗漏或瞎编。\n' +
             'JSON 字段定义：\n' +
             '{\n' +
             '  "keep": true或false,\n' +
@@ -931,7 +1037,8 @@ export async function synthesizeMemoryAlignedSft({
             '  "skipReason": "若 keep 为 false 或分数低于 3，简述原因；否则留空",\n' +
             '  "narrativePov": "仅看引号外叙述正文，以「第一人称」「第三人称」或「第二人称」开头",\n' +
             '  "styleNote": "用15-30字精准概括这段原著最突出的文风与节奏特征",\n' +
-            '  "plainDraft": "压缩去风格后的剧情事实逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
+            '  "sceneGoal": "用35-70字写出本场的核心冲突、人物处境与需要达成的戏剧落点（不剧透后续，用于混合自由创作样本）",\n' +
+            '  "plainDraft": "压缩去风格后的剧情分镜逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
             '}\n' +
             '注意：不要保留或生成任何 [1]、[2]、注： 等脚注标记，不要在 plainDraft 中输出章节标题。',
         },
@@ -1000,20 +1107,22 @@ export async function synthesizeMemoryAlignedSft({
 
         const draftText = stripFootnoteAnnotations(cleanField(parsed?.plainDraft));
         const lenRatio = draftText.length / Math.max(1, prose.length);
-        const maxLenRatio = prose.length < 300 ? 0.78 : 0.72;
-        const { overlap4, overlap6, copiedSnippets } = measureDraftCopyOverlap(draftText, prose);
+        const maxLenRatio = prose.length < 300 ? 0.74 : 0.68;
+        const { overlap4, overlap6, prefixMatch, longestMatch, copiedSnippets } = measureDraftCopyOverlap(draftText, prose);
 
         if (draftText.length < 60) {
           lastRejectReason = 'plainDraft 为空或过短';
           continue;
         }
-        if (lenRatio < 0.24 || lenRatio > maxLenRatio) {
-          lastRejectReason = `plainDraft 长度占比 ${Math.round(lenRatio * 100)}% 超出压缩目标（要求 30%–65%）`;
+        if (lenRatio < 0.28 || lenRatio > maxLenRatio) {
+          lastRejectReason = `plainDraft 长度占比 ${Math.round(lenRatio * 100)}% 超出压缩目标（要求 28%–${Math.round(maxLenRatio * 100)}%）`;
           continue;
         }
-        if (overlap4 > 0.32 || overlap6 > 0.18) {
+        if (overlap4 > 0.32 || overlap6 > 0.18 || prefixMatch >= 16 || longestMatch >= 20) {
           const leakHint = copiedSnippets.length > 0 ? `，检测到照抄片段如「${copiedSnippets.join('」「')}」` : '';
-          lastRejectReason = `plainDraft 与原著逐字雷同过高（4-gram=${Math.round(overlap4 * 100)}%, 6-gram=${Math.round(overlap6 * 100)}%${leakHint}）`;
+          lastRejectReason =
+            `plainDraft 与原著逐字雷同过高（4-gram=${Math.round(overlap4 * 100)}%, 6-gram=${Math.round(overlap6 * 100)}%, ` +
+            `开头重合=${prefixMatch}字, 最长连续重合=${longestMatch}字${leakHint}）`;
           continue;
         }
 
@@ -1081,22 +1190,59 @@ export async function synthesizeMemoryAlignedSft({
       const sampleStyleTag = explicitStyle && !dropStyleCondition ? explicitStyle : '';
       const plainDraft = parsed._cleanPlainDraft;
 
-      // Only pass previous styled tail when consecutive inside the same chapter (never across chapter jumps!)
+      // Only pass previous styled tail when truly adjacent in the original corpus inside the same chapter!
       // Drop tail on ~25% of samples so standalone rewrites (first scene / probe) stay equally strong.
+      const prevTargetChunk = i > 0 ? targetChunks[i - 1] : null;
+      const isTrulyAdjacent = Boolean(
+        prevTargetChunk &&
+          chunkItem.origIndex === prevTargetChunk.origIndex + 1 &&
+          !chunkItem.chapterStart
+      );
       const prevStyledTail =
-        i > 0 && !chunkItem.chapterStart && keptCount % 4 !== 0
-          ? extractCleanTailForPrompt(targetChunks[i - 1].prose, 160)
+        isTrulyAdjacent && keptCount % 4 !== 0
+          ? extractCleanTailForPrompt(prevTargetChunk.prose, 160)
           : '';
 
-      const record = {
-        messages: [
-          { role: 'system', content: buildStyleRewriteSystemPrompt({ narrativePov, styleNote: sampleStyleTag }) },
-          { role: 'user', content: buildStyleRewriteUserPrompt({ plainDraft, prevStyledTail, narrativePov }) },
-          { role: 'assistant', content: prose },
-        ],
-      };
+      // Mix ~14% direct creative-scene samples (using extracted sceneGoal) so the LoRA does not
+      // over-specialize 98%+ of its tokens to draft-copying and retains free scene-writing fluency.
+      const sceneGoal = stripFootnoteAnnotations(cleanField(parsed.sceneGoal));
+      const makeCreativeVariant = Boolean(sceneGoal.length >= 18 && keptCount % 7 === 3);
 
-      const ckptEntry = { index: i, record, qualityScore: score };
+      const record = makeCreativeVariant
+        ? {
+            messages: [
+              {
+                role: 'system',
+                content: [
+                  CREATIVE_SCENE_SYSTEM_BASE,
+                  `叙事人称锁定：${narrativePov}`,
+                  sampleStyleTag ? `目标文风：${sampleStyleTag}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              },
+              {
+                role: 'user',
+                content: [
+                  prevStyledTail ? `【前文衔接末尾（紧接往下写，严禁重复）】\n${prevStyledTail}` : '',
+                  `【叙事人称】${narrativePov}`,
+                  `【本场创作指令】\n${sceneGoal}`,
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              },
+              { role: 'assistant', content: prose },
+            ],
+          }
+        : {
+            messages: [
+              { role: 'system', content: buildStyleRewriteSystemPrompt({ narrativePov, styleNote: sampleStyleTag }) },
+              { role: 'user', content: buildStyleRewriteUserPrompt({ plainDraft, prevStyledTail, narrativePov }) },
+              { role: 'assistant', content: prose },
+            ],
+          };
+
+      const ckptEntry = { index: i, chunkHash: chunkItem.chunkHash, record, qualityScore: score };
       fs.appendFileSync(jsonlPath, JSON.stringify(ckptEntry) + '\n', 'utf8');
       byIndex.set(i, ckptEntry);
       keptCount += 1;
@@ -1299,10 +1445,15 @@ export async function synthesizeMemoryAlignedSft({
   let finalRecords = orderedRecords;
   let mixedReplayCount = 0;
   if (mixGeneralReplay && replayRatio > 0) {
-    const mixed = interleaveGeneralReplay(orderedRecords, {
+    // Keep the contiguous tail 10% purely novel records so validation split never leaks replay anchors
+    const reserveValTail = orderedRecords.length >= 10 ? Math.max(1, Math.round(orderedRecords.length * 0.1)) : 0;
+    const trainRegion = reserveValTail > 0 ? orderedRecords.slice(0, orderedRecords.length - reserveValTail) : orderedRecords;
+    const valTail = reserveValTail > 0 ? orderedRecords.slice(orderedRecords.length - reserveValTail) : [];
+    const mixed = interleaveGeneralReplay(trainRegion, {
       ratio: Math.min(0.35, Math.max(0, Number(replayRatio) || 0.2)),
+      seed: seedFromString(datasetRow.id),
     });
-    finalRecords = mixed.records;
+    finalRecords = [...mixed.records, ...valTail];
     mixedReplayCount = mixed.mixedReplayCount;
   }
 

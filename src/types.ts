@@ -91,6 +91,7 @@ export interface CharacterCard {
   speechStyle: string;
   currentState: string;
   relationships: string;
+  stateHistory?: Array<{ chapterNumber: number; state: string; relationships?: string }>;
 }
 
 export interface ChapterRoadmapItem {
@@ -169,6 +170,7 @@ export interface EpistemicFact {
   introducedChapter: number;
   knownBy: string[];
   unknownBy: string[];
+  learnedEvents?: Array<{ name: string; chapterNumber: number; status: 'known' | 'unaware' | 'misled' }>;
   status: 'active' | 'public' | 'obsolete';
   updatedAt?: number;
 }
@@ -176,12 +178,14 @@ export interface EpistemicFact {
 export interface TimelineEvent {
   id: string;
   novelId?: string;
+  chapterId?: string;
   chapterNumber: number;
   storyTime: string;
   location: string;
   summary: string;
   involvedChars: string[];
   keyItems: string[];
+  source?: 'auto' | 'manual';
   createdAt?: number;
 }
 
@@ -203,6 +207,8 @@ export interface CompiledContextManifest {
   budgetChars: number;
   retrievalMode: string;
   layers: Array<{ id: string; label: string; chars: number; cap: number }>;
+  truncatedLayers?: string[];
+  droppedConstraints?: string[];
 }
 
 export interface CompiledContextResponse {
@@ -296,6 +302,7 @@ export interface Chapter {
   summary: string;
   foreshadowing: string;
   archivedContentLen?: number;
+  contentVersion?: number;
   thinking: string;
   modelId: string;
   modelLabel: string;
@@ -509,6 +516,7 @@ export interface SynthCheckpointInfo {
   totalTarget: number;
   maxSamples: number;
   updatedAt: number;
+  running?: boolean;
 }
 
 export interface AdminOverview {

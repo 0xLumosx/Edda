@@ -337,7 +337,7 @@ class EddaWorkerAgent:
                         self.infer_engine.mount_adapter(key, local_dir)
 
                 self.status = "inferring"
-                self.infer_engine.stream_chat(
+                infer_meta = self.infer_engine.stream_chat(
                     model_id=str(msg.get("model", self.infer_engine.base_model_id)),
                     messages=msg.get("messages") or [],
                     temperature=float(msg.get("temperature", 0.78)),
@@ -354,8 +354,16 @@ class EddaWorkerAgent:
                     on_chunk=lambda chunk: self.emit_threadsafe(
                         {"type": "infer_chunk", "requestId": req_id, "content": chunk}
                     ),
+                ) or {}
+                self.emit_threadsafe(
+                    {
+                        "type": "infer_done",
+                        "requestId": req_id,
+                        "finishReason": str(infer_meta.get("finishReason") or ("abort" if stop_event.is_set() else "stop")),
+                        "completionTokens": int(infer_meta.get("completionTokens") or 0),
+                        "effectiveLoraScale": infer_meta.get("effectiveLoraScale"),
+                    }
                 )
-                self.emit_threadsafe({"type": "infer_done", "requestId": req_id})
             except Exception as exc:
                 traceback.print_exc()
                 self.emit_threadsafe({"type": "infer_error", "requestId": req_id, "error": str(exc)})

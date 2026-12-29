@@ -446,6 +446,84 @@ def download_dataset(
                 pass
 
 
+def _is_complete_artifact_dir(dir_path: Path, artifact_type: str = "lora") -> bool:
+    """
+    Verifies that a local/cached adapter or full-model directory contains BOTH
+    its configuration file AND actual non-empty weight files (including all shards
+    referenced by a safetensors/bin index if present). Never treat a lone config
+    JSON file as a valid cache hit.
+    """
+    if not dir_path.is_dir():
+        return False
+
+    is_full = artifact_type == "full"
+    marker_name = "config.json" if is_full else "adapter_config.json"
+    marker = dir_path / marker_name
+    try:
+        if not marker.is_file() or marker.stat().st_size <= 2:
+            return False
+    except OSError:
+        return False
+
+    index_candidates = (
+        ["model.safetensors.index.json", "pytorch_model.bin.index.json"]
+        if is_full
+        else ["adapter_model.safetensors.index.json", "adapter_model.bin.index.json"]
+    )
+    for idx_name in index_candidates:
+        idx_path = dir_path / idx_name
+        if idx_path.is_file():
+            try:
+                payload = json.loads(idx_path.read_text(encoding="utf-8"))
+                weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+                if not isinstance(weight_map, dict) or not weight_map:
+                    return False
+                required_files = set(str(v) for v in weight_map.values() if v)
+                if not required_files:
+                    return False
+                for rel_name in required_files:
+                    shard = dir_path / rel_name
+                    if not shard.is_file() or shard.stat().st_size <= 0:
+                        return False
+                return True
+            except Exception:
+                return False
+
+    weight_patterns = (
+        ("*.safetensors", "*.bin")
+        if is_full
+        else ("adapter_model*.safetensors", "adapter_model*.bin")
+    )
+    for pat in weight_patterns:
+        for candidate in dir_path.glob(pat):
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _atomic_replace_dir(staging_dir: Path, dest_dir: Path) -> None:
+    """Atomically publishes a validated staging directory into dest_dir."""
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    backup_dir: Optional[Path] = None
+    try:
+        if dest_dir.exists():
+            backup_dir = dest_dir.parent / f".{dest_dir.name}.old_{os.getpid()}_{int(time.time() * 1000)}"
+            os.replace(dest_dir, backup_dir)
+        os.replace(staging_dir, dest_dir)
+        if backup_dir and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if backup_dir and backup_dir.exists() and not dest_dir.exists():
+            try:
+                os.replace(backup_dir, dest_dir)
+            except Exception:
+                pass
+        raise
+
+
 def _upload_local_chunked(
     adapter_dir: Path,
     adapter_key: str,
@@ -490,9 +568,8 @@ def _upload_local_chunked(
     }
     session = _create_http_session(pool_size=max(12, workers + 4))
 
-    # Best-effort resume query so already-received chunks on the Control Plane are skipped on retries
-    existing_chunks: Dict[int, int] = {}
-    try:
+    # Best-effort resume / idempotent-completion query
+    def _query_upload_status() -> Dict[str, Any]:
         status_url = f"{base_lora_url}/upload-status?token={urllib.parse.quote(worker_token)}"
         if session is not None:
             r = session.get(status_url, headers={"Authorization": f"Bearer {worker_token}"}, timeout=(10, 15))
@@ -501,13 +578,37 @@ def _upload_local_chunked(
                     "Control Plane returned HTTP 410 Gone (run deleted/aborted)", http_410=True
                 )
             if r.ok:
-                raw_existing = r.json().get("existing") or {}
-                existing_chunks = {int(k): int(v) for k, v in raw_existing.items()}
-        else:
-            req = urllib.request.Request(status_url, headers={"Authorization": f"Bearer {worker_token}", "User-Agent": WORKER_USER_AGENT})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw_existing = json.loads(resp.read().decode("utf-8")).get("existing") or {}
-                existing_chunks = {int(k): int(v) for k, v in raw_existing.items()}
+                return r.json() or {}
+            return {}
+        req = urllib.request.Request(
+            status_url,
+            headers={"Authorization": f"Bearer {worker_token}", "User-Agent": WORKER_USER_AGENT},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8")) or {}
+
+    existing_chunks: Dict[int, int] = {}
+    try:
+        status_payload = _query_upload_status()
+        if status_payload.get("completed"):
+            remote_sha = str(status_payload.get("sha256") or "").strip().lower()
+            if not remote_sha or remote_sha == archive_sha:
+                log(
+                    f"[Storage] LoRA archive '{adapter_key}' already assembled on Control Plane "
+                    "(sha256 verified); skipping redundant upload."
+                )
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+                return (
+                    str(status_payload.get("storageType", "local")),
+                    str(status_payload.get("storageUri", f"local://{adapter_key}.tar.gz")),
+                    float(status_payload.get("sizeMb", size_mb)),
+                )
+        raw_existing = status_payload.get("existing") or {}
+        existing_chunks = {int(k): int(v) for k, v in raw_existing.items()}
     except TransferAbortedError:
         if session is not None:
             try:
@@ -559,9 +660,28 @@ def _upload_local_chunked(
             + ("&finalize=1" if finalize else "")
         )
         last_err: Optional[Exception] = None
+        is_final_call = bool(finalize or idx == total_chunks - 1)
         for attempt in range(6):
             if _aborted():
                 raise TransferAbortedError("Adapter upload stopped by user")
+            # If retrying the final chunk after a lost response, check whether the server
+            # already assembled the archive and cleaned up .chunks so we never fail on missing chunk 0.
+            if is_final_call and attempt > 0:
+                try:
+                    st = _query_upload_status()
+                    if st.get("completed"):
+                        remote_sha = str(st.get("sha256") or "").strip().lower()
+                        if not remote_sha or remote_sha == archive_sha:
+                            log(
+                                f"[Storage] Final chunk response was lost, but archive '{adapter_key}' "
+                                "is confirmed assembled on Control Plane."
+                            )
+                            return st
+                except TransferAbortedError:
+                    abort_ev.set()
+                    raise
+                except Exception:
+                    pass
             try:
                 if session is not None:
                     resp = session.post(url, data=chunk, headers=headers, timeout=(15, 45))
@@ -678,9 +798,15 @@ def upload_adapter(
             dest = Path(shared_root).expanduser() / ("models" if is_full else "adapters") / adapter_key
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.resolve() != adapter_dir.resolve():
-                if dest.exists():
-                    shutil.rmtree(dest, ignore_errors=True)
-                shutil.copytree(adapter_dir, dest)
+                staging = dest.parent / f".{adapter_key}.staging_{os.getpid()}_{int(time.time() * 1000)}"
+                try:
+                    shutil.copytree(adapter_dir, staging)
+                    if not _is_complete_artifact_dir(staging, artifact_type):
+                        raise RuntimeError(f"共享目录写入校验失败：权重目录不完整 ({adapter_key})")
+                    _atomic_replace_dir(staging, dest)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
             rel = f"{'models' if is_full else 'adapters'}/{adapter_key}"
             log(f"[Storage] Saved artifact to shared directory: {dest} ({size_mb} MB)")
             return ("shared_fs", f"shared_fs://{rel}", size_mb)
@@ -797,7 +923,6 @@ def download_adapter(
         raise TransferAbortedError("Adapter download stopped by user")
 
     is_full = artifact_type == "full"
-    marker_file = "config.json" if is_full else "adapter_config.json"
 
     if storage_type == "shared_fs" and storage_uri.startswith("shared_fs://"):
         shared_root = str((storage_config or {}).get("sharedFsDir") or "").strip()
@@ -805,13 +930,13 @@ def download_adapter(
             raise RuntimeError("未配置 sharedFsDir，无法读取 shared_fs:// 权重")
         rel = storage_uri[len("shared_fs://") :].lstrip("/")
         direct_dir = Path(shared_root).expanduser() / rel
-        if (direct_dir / marker_file).is_file():
+        if _is_complete_artifact_dir(direct_dir, artifact_type):
             return direct_dir
-        raise FileNotFoundError(f"共享目录中未找到权重目录：{direct_dir}")
+        raise FileNotFoundError(f"共享目录中未找到完整权重目录（缺少配置或权重文件）：{direct_dir}")
 
     sub_folder = "models" if is_full else "loras"
     dest_dir = cache_root / sub_folder / adapter_key
-    if (dest_dir / marker_file).is_file():
+    if _is_complete_artifact_dir(dest_dir, artifact_type):
         return dest_dir
 
     if storage_type == "worker_cache":
@@ -819,163 +944,179 @@ def download_adapter(
             f"权重 '{adapter_key}' 仅缓存在原训练卡本地（worker_cache），当前节点无法跨机读取；请配置 S3/OSS、HF 或共享目录后重新同步。"
         )
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    if storage_type == "hf" and storage_uri.startswith("hf://"):
-        from huggingface_hub import snapshot_download
-
-        rest = storage_uri[len("hf://") :]
-        parts = rest.split("/")
-        repo_id = "/".join(parts[:2])
-        subpath = "/".join(parts[2:])
-        hf_token = str((storage_config or {}).get("hfToken") or "").strip() or None
-        dl_root = Path(
-            snapshot_download(
-                repo_id=repo_id,
-                repo_type="model",
-                allow_patterns=f"{subpath}/*" if subpath else None,
-                token=hf_token,
-            )
-        )
-        src = dl_root / subpath if subpath else dl_root
-        shutil.copytree(src, dest_dir, dirs_exist_ok=True)
-        return dest_dir
-
-    if storage_type == "s3" and storage_uri.startswith("s3://"):
-        import boto3
-
-        rest = storage_uri[len("s3://") :]
-        bucket, object_key = rest.split("/", 1)
-        cfg = storage_config or {}
-        client = boto3.client(
-            "s3",
-            endpoint_url=str(cfg.get("s3Endpoint") or ""),
-            aws_access_key_id=str(cfg.get("s3AccessKey") or ""),
-            aws_secret_access_key=str(cfg.get("s3SecretKey") or ""),
-        )
-        tcfg = _build_s3_transfer_config()
-        if object_key.endswith("/") or is_full:
-            prefix = object_key.rstrip("/") + "/"
-            paginator = client.get_paginator("list_objects_v2")
-            found_any = False
-            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-                for item in page.get("Contents", []):
-                    if stop_check and stop_check():
-                        raise TransferAbortedError("Adapter download stopped by user")
-                    key = item["Key"]
-                    rel = key[len(prefix) :]
-                    if not rel or rel.endswith("/"):
-                        continue
-                    target = dest_dir / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    client.download_file(bucket, key, str(target), Config=tcfg)
-                    found_any = True
-            if not found_any:
-                raise FileNotFoundError(f"S3 目录为空：{storage_uri}")
-            return dest_dir
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
-            client.download_file(bucket, object_key, str(tar_path), Config=tcfg)
-            if stop_check and stop_check():
-                raise TransferAbortedError("Adapter download stopped by user")
-            _safe_extract_tar_gz(tar_path, dest_dir)
-        return dest_dir
-
-    # Control Plane local archive (LoRA only): parallel Keep-Alive ranged chunks with fallback
-    base_url = (
-        f"{server_http_url.rstrip('/')}/api/worker/loras/"
-        f"{urllib.parse.quote(adapter_key)}/download"
-    )
-    headers = {
-        "Authorization": f"Bearer {worker_token}",
-        "User-Agent": WORKER_USER_AGENT,
-    }
-    chunk_size = max(256 * 1024, min(8 * 1024 * 1024, int(float(os.environ.get("EDDA_DOWNLOAD_CHUNK_MB", "1")) * 1024 * 1024)))
-    dl_workers = max(1, min(16, int(os.environ.get("EDDA_DOWNLOAD_WORKERS", "8"))))
-    session = _create_http_session(pool_size=max(12, dl_workers + 4))
-
-    dl_abort_ev = threading.Event()
-
-    def _dl_aborted() -> bool:
-        return dl_abort_ev.is_set() or bool(stop_check and stop_check())
-
-    def fetch_lora_chunk(offset: int, length: int) -> Tuple[bytes, Dict[str, str]]:
-        try:
-            return _fetch_ranged_bytes_resumable(
-                base_url=base_url,
-                extra_query="",
-                worker_token=worker_token,
-                headers=headers,
-                offset=offset,
-                length=length,
-                session=session,
-                stop_check=_dl_aborted,
-                min_subchunk=64 * 1024,
-                max_zero_progress_failures=8,
-                read_timeout=45.0,
-            )
-        except TransferAbortedError:
-            dl_abort_ev.set()
-            raise
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = dest_dir.parent / f".{adapter_key}.dl_{os.getpid()}_{int(time.time() * 1000)}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
-            first_bytes, first_hdrs = fetch_lora_chunk(0, chunk_size)
+        if storage_type == "hf" and storage_uri.startswith("hf://"):
+            from huggingface_hub import snapshot_download
 
-            if "x-total-bytes" not in first_hdrs:
-                # Legacy server returned full archive in one response
-                tar_path.write_bytes(first_bytes)
-            else:
-                total_bytes = int(first_hdrs["x-total-bytes"])
-                expected_sha = str(first_hdrs.get("x-file-sha256") or "").strip().lower()
-                total_chunks = max(1, math.ceil(total_bytes / chunk_size))
-                parts: Dict[int, bytes] = {0: first_bytes}
+            rest = storage_uri[len("hf://") :]
+            parts = rest.split("/")
+            repo_id = "/".join(parts[:2])
+            subpath = "/".join(parts[2:])
+            hf_token = str((storage_config or {}).get("hfToken") or "").strip() or None
+            dl_root = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    repo_type="model",
+                    allow_patterns=f"{subpath}/*" if subpath else None,
+                    token=hf_token,
+                )
+            )
+            src = dl_root / subpath if subpath else dl_root
+            shutil.copytree(src, staging_dir, dirs_exist_ok=True)
+            if not _is_complete_artifact_dir(staging_dir, artifact_type):
+                raise RuntimeError(f"HF 下载的权重目录不完整，缺少权重文件或分片：{storage_uri}")
+            _atomic_replace_dir(staging_dir, dest_dir)
+            return dest_dir
 
-                if total_chunks > 1:
-                    def dl_one(idx: int) -> Tuple[int, bytes]:
-                        if _dl_aborted():
+        if storage_type == "s3" and storage_uri.startswith("s3://"):
+            import boto3
+
+            rest = storage_uri[len("s3://") :]
+            bucket, object_key = rest.split("/", 1)
+            cfg = storage_config or {}
+            client = boto3.client(
+                "s3",
+                endpoint_url=str(cfg.get("s3Endpoint") or ""),
+                aws_access_key_id=str(cfg.get("s3AccessKey") or ""),
+                aws_secret_access_key=str(cfg.get("s3SecretKey") or ""),
+            )
+            tcfg = _build_s3_transfer_config()
+            if object_key.endswith("/") or is_full:
+                prefix = object_key.rstrip("/") + "/"
+                paginator = client.get_paginator("list_objects_v2")
+                found_any = False
+                for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                    for item in page.get("Contents", []):
+                        if stop_check and stop_check():
                             raise TransferAbortedError("Adapter download stopped by user")
-                        off = idx * chunk_size
-                        want = min(chunk_size, total_bytes - off)
-                        b, _ = fetch_lora_chunk(off, want)
-                        if len(b) != want:
-                            raise IOError(f"LoRA chunk {idx} mismatch ({len(b)} != {want})")
-                        return idx, b
+                        key = item["Key"]
+                        rel = key[len(prefix) :]
+                        if not rel or rel.endswith("/"):
+                            continue
+                        target = staging_dir / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        client.download_file(bucket, key, str(target), Config=tcfg)
+                        found_any = True
+                if not found_any:
+                    raise FileNotFoundError(f"S3 目录为空：{storage_uri}")
+            else:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
+                    client.download_file(bucket, object_key, str(tar_path), Config=tcfg)
+                    if stop_check and stop_check():
+                        raise TransferAbortedError("Adapter download stopped by user")
+                    _safe_extract_tar_gz(tar_path, staging_dir)
 
-                    with ThreadPoolExecutor(max_workers=min(dl_workers, total_chunks - 1)) as pool:
-                        futs = [pool.submit(dl_one, idx) for idx in range(1, total_chunks)]
-                        try:
-                            for fut in as_completed(futs):
-                                idx, b = fut.result()
-                                parts[idx] = b
-                        except TransferAbortedError:
-                            dl_abort_ev.set()
-                            for f in futs:
-                                f.cancel()
-                            raise
+            if not _is_complete_artifact_dir(staging_dir, artifact_type):
+                raise RuntimeError(f"S3 下载的权重目录不完整，缺少权重文件或分片：{storage_uri}")
+            _atomic_replace_dir(staging_dir, dest_dir)
+            return dest_dir
 
-                hasher = hashlib.sha256() if expected_sha else None
-                with open(tar_path, "wb") as out:
-                    for idx in range(total_chunks):
-                        chunk_b = parts[idx]
-                        if hasher:
-                            hasher.update(chunk_b)
-                        out.write(chunk_b)
+        # Control Plane local archive (LoRA only): parallel Keep-Alive ranged chunks with fallback
+        base_url = (
+            f"{server_http_url.rstrip('/')}/api/worker/loras/"
+            f"{urllib.parse.quote(adapter_key)}/download"
+        )
+        headers = {
+            "Authorization": f"Bearer {worker_token}",
+            "User-Agent": WORKER_USER_AGENT,
+        }
+        chunk_size = max(256 * 1024, min(8 * 1024 * 1024, int(float(os.environ.get("EDDA_DOWNLOAD_CHUNK_MB", "1")) * 1024 * 1024)))
+        dl_workers = max(1, min(16, int(os.environ.get("EDDA_DOWNLOAD_WORKERS", "8"))))
+        session = _create_http_session(pool_size=max(12, dl_workers + 4))
 
-                if hasher:
-                    actual_sha = hasher.hexdigest()
-                    if actual_sha != expected_sha:
-                        raise RuntimeError(
-                            f"LoRA download SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})"
-                        )
+        dl_abort_ev = threading.Event()
 
-            _safe_extract_tar_gz(tar_path, dest_dir)
-    finally:
-        if session is not None:
+        def _dl_aborted() -> bool:
+            return dl_abort_ev.is_set() or bool(stop_check and stop_check())
+
+        def fetch_lora_chunk(offset: int, length: int) -> Tuple[bytes, Dict[str, str]]:
             try:
-                session.close()
-            except Exception:
-                pass
-    return dest_dir
+                return _fetch_ranged_bytes_resumable(
+                    base_url=base_url,
+                    extra_query="",
+                    worker_token=worker_token,
+                    headers=headers,
+                    offset=offset,
+                    length=length,
+                    session=session,
+                    stop_check=_dl_aborted,
+                    min_subchunk=64 * 1024,
+                    max_zero_progress_failures=8,
+                    read_timeout=45.0,
+                )
+            except TransferAbortedError:
+                dl_abort_ev.set()
+                raise
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tar_path = Path(tmpdir) / f"{adapter_key}.tar.gz"
+                first_bytes, first_hdrs = fetch_lora_chunk(0, chunk_size)
+
+                if "x-total-bytes" not in first_hdrs:
+                    # Legacy server returned full archive in one response
+                    tar_path.write_bytes(first_bytes)
+                else:
+                    total_bytes = int(first_hdrs["x-total-bytes"])
+                    expected_sha = str(first_hdrs.get("x-file-sha256") or "").strip().lower()
+                    total_chunks = max(1, math.ceil(total_bytes / chunk_size))
+                    parts: Dict[int, bytes] = {0: first_bytes}
+
+                    if total_chunks > 1:
+                        def dl_one(idx: int) -> Tuple[int, bytes]:
+                            if _dl_aborted():
+                                raise TransferAbortedError("Adapter download stopped by user")
+                            off = idx * chunk_size
+                            want = min(chunk_size, total_bytes - off)
+                            b, _ = fetch_lora_chunk(off, want)
+                            if len(b) != want:
+                                raise IOError(f"LoRA chunk {idx} mismatch ({len(b)} != {want})")
+                            return idx, b
+
+                        with ThreadPoolExecutor(max_workers=min(dl_workers, total_chunks - 1)) as pool:
+                            futs = [pool.submit(dl_one, idx) for idx in range(1, total_chunks)]
+                            try:
+                                for fut in as_completed(futs):
+                                    idx, b = fut.result()
+                                    parts[idx] = b
+                            except TransferAbortedError:
+                                dl_abort_ev.set()
+                                for f in futs:
+                                    f.cancel()
+                                raise
+
+                    hasher = hashlib.sha256() if expected_sha else None
+                    with open(tar_path, "wb") as out:
+                        for idx in range(total_chunks):
+                            chunk_b = parts[idx]
+                            if hasher:
+                                hasher.update(chunk_b)
+                            out.write(chunk_b)
+
+                    if hasher:
+                        actual_sha = hasher.hexdigest()
+                        if actual_sha != expected_sha:
+                            raise RuntimeError(
+                                f"LoRA download SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})"
+                            )
+
+                _safe_extract_tar_gz(tar_path, staging_dir)
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+        if not _is_complete_artifact_dir(staging_dir, artifact_type):
+            raise RuntimeError(f"解压后的权重目录不完整，缺少配置或权重文件：{adapter_key}")
+        _atomic_replace_dir(staging_dir, dest_dir)
+        return dest_dir
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)

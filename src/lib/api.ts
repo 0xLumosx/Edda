@@ -143,6 +143,7 @@ export const api = {
       ok: boolean;
       chapterId: string;
       chapterNumber: number;
+      contentVersion?: number;
       provider: string;
       model: string;
       diff: MemoryDiffProposal;
@@ -150,7 +151,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  applyMemoryDiff: (novelId: string, payload: { chapterId: string; diff: MemoryDiffProposal }) =>
+  applyMemoryDiff: (
+    novelId: string,
+    payload: { chapterId: string; diff: MemoryDiffProposal; expectedContentVersion?: number }
+  ) =>
     request<{
       ok: boolean;
       chapter: Chapter;
@@ -168,7 +172,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateChapter: (chapterId: string, payload: Partial<Chapter>) =>
-    request<{ ok: boolean }>(`/api/chapters/${chapterId}`, { method: 'PUT', body: JSON.stringify(payload) }),
+    request<{ ok: boolean; contentVersion?: number }>(`/api/chapters/${chapterId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   deleteChapter: (chapterId: string) =>
     request<{ ok: boolean }>(`/api/chapters/${chapterId}`, { method: 'DELETE' }),
 

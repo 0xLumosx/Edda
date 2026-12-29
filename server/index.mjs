@@ -43,6 +43,7 @@ import {
 import {
   applyMemoryDiffToNovel,
   buildMemoryDiffExtractionMessages,
+  deleteChapterAndRemapMemory,
   compileSceneContext,
   ensureNovelChunksIndexed,
   fetchEmbeddings,
@@ -56,7 +57,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const activeSynthAborts = new Map();
+const activeSynthJobs = new Map();
 const loraFileHashCache = new Map();
 
 function getCachedFileSha256(filePath) {
@@ -240,6 +241,7 @@ function mapChapterRow(row) {
     tokensPerSec: row.tokens_per_sec,
     durationSec: row.duration_sec,
     snapshots: safeParseJson(row.snapshots_json || '[]', []),
+    contentVersion: Number(row.content_version || 1),
     updatedAt: row.updated_at,
   };
 }
@@ -598,6 +600,26 @@ const server = http.createServer(async (req, res) => {
         workerHub.cleanupOrphanLocalArtifact(key);
         return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
       }
+      const destPath = path.join(LORAS_DIR, `${key}.tar.gz`);
+      if (fs.existsSync(destPath)) {
+        try {
+          const st = fs.statSync(destPath);
+          if (st.isFile() && st.size > 0) {
+            const { size, sha256 } = getCachedFileSha256(destPath);
+            return sendJson(res, 200, {
+              ok: true,
+              completed: true,
+              existing: {},
+              storageType: 'local',
+              storageUri: `local://${key}.tar.gz`,
+              sizeMb: Number((size / (1024 * 1024)).toFixed(2)),
+              sha256,
+            });
+          }
+        } catch {
+          // fall through to chunk scan
+        }
+      }
       const chunkDir = path.join(LORAS_DIR, `${key}.chunks`);
       const existing = {};
       if (fs.existsSync(chunkDir)) {
@@ -612,7 +634,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
-      return sendJson(res, 200, { ok: true, existing });
+      return sendJson(res, 200, { ok: true, completed: false, existing });
     }
 
     const workerLoraChunkMatch = pathname.match(/^\/api\/worker\/loras\/([a-zA-Z0-9_-]+)\/upload-chunk$/);
@@ -657,6 +679,30 @@ const server = http.createServer(async (req, res) => {
           workerHub.cleanupOrphanLocalArtifact(key);
           res.setHeader('Connection', 'close');
           return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+        }
+        // Idempotent finalization: if previous finalize assembled destPath and deleted chunkDir
+        // before the HTTP response reached the worker (or a retry arrives after completion),
+        // verify destPath and succeed cleanly.
+        const firstChunkPath = path.join(chunkDir, '0.bin');
+        if (fs.existsSync(destPath)) {
+          try {
+            const { size, sha256 } = getCachedFileSha256(destPath);
+            const shaMatches = Boolean(expectedSha) && sha256 === expectedSha;
+            if (size > 0 && (shaMatches || (!expectedSha && !fs.existsSync(firstChunkPath)))) {
+              await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
+              return sendJson(res, 200, {
+                ok: true,
+                done: true,
+                alreadyCompleted: true,
+                storageType: 'local',
+                storageUri: `local://${key}.tar.gz`,
+                sizeMb: Number((size / (1024 * 1024)).toFixed(2)),
+                sha256,
+              });
+            }
+          } catch {
+            // fall through to normal assembly error
+          }
         }
         const tmpDest = `${destPath}.tmp_${Date.now()}`;
         const hash = expectedSha ? crypto.createHash('sha256') : null;
@@ -720,18 +766,26 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
       }
       const destPath = path.join(LORAS_DIR, `${key}.tar.gz`);
-      const ws = fs.createWriteStream(destPath);
-      await new Promise((resolve, reject) => {
-        req.pipe(ws);
-        ws.on('finish', resolve);
-        ws.on('error', reject);
-        req.on('error', reject);
-      });
+      const tmpUploadPath = `${destPath}.tmp_${process.pid}_${Date.now()}`;
+      const ws = fs.createWriteStream(tmpUploadPath);
+      try {
+        await new Promise((resolve, reject) => {
+          req.pipe(ws);
+          ws.on('finish', resolve);
+          ws.on('error', reject);
+          req.on('error', reject);
+        });
+      } catch (err) {
+        await fs.promises.rm(tmpUploadPath, { force: true }).catch(() => {});
+        throw err;
+      }
       if (isAdapterUploadAborted(key)) {
+        await fs.promises.rm(tmpUploadPath, { force: true }).catch(() => {});
         workerHub.cleanupOrphanLocalArtifact(key);
         res.setHeader('Connection', 'close');
         return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
       }
+      await fs.promises.rename(tmpUploadPath, destPath);
       loraFileHashCache.delete(destPath);
       const stat = fs.statSync(destPath);
       return sendJson(res, 200, {
@@ -1264,6 +1318,7 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           chapterId: ch.id,
           chapterNumber: ch.number,
+          contentVersion: Number(ch.content_version || 1),
           provider: usedProvider,
           model: usedModel,
           diff: {
@@ -1290,6 +1345,19 @@ const server = http.createServer(async (req, res) => {
           .get(String(body.chapterId || ''), novel.id, user.id);
         if (!ch) return sendJson(res, 404, { error: '章节不存在' });
 
+        if (body.expectedContentVersion !== undefined && body.expectedContentVersion !== null) {
+          const expectedVer = Number(body.expectedContentVersion);
+          const currentVer = Number(ch.content_version || 1);
+          if (Number.isFinite(expectedVer) && expectedVer !== currentVer) {
+            return sendJson(res, 409, {
+              error: '章节正文在抽取记忆后已有新修改，请重新抽取记忆增量后再写入',
+              code: 'CONTENT_VERSION_CONFLICT',
+              expectedContentVersion: expectedVer,
+              currentContentVersion: currentVer,
+            });
+          }
+        }
+
         const applied = applyMemoryDiffToNovel({
           novel,
           chapter: ch,
@@ -1302,7 +1370,7 @@ const server = http.createServer(async (req, res) => {
         await indexChapterMemoryChunks({
           novelId: novel.id,
           userId: user.id,
-          chapter: ch,
+          chapter: { ...ch, contentVersion: Number(ch.content_version || 1) },
           characterNames: charNames,
         }).catch(() => {});
 
@@ -1361,16 +1429,22 @@ const server = http.createServer(async (req, res) => {
           .get(chapMatch[1], user.id);
         if (!existing) return sendJson(res, 404, { error: '章节不存在' });
 
+        const nextContent = String(body.content ?? existing.content);
+        const contentChanged = typeof body.content === 'string' && nextContent !== existing.content;
+        const nextContentVersion = contentChanged
+          ? Number(existing.content_version || 1) + 1
+          : Number(existing.content_version || 1);
+
         db.prepare(
           `UPDATE chapters
            SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, archived_content_len = ?, thinking = ?,
                model_id = ?, model_label = ?, style_id = ?, style_label = ?, target_words = ?,
-               thinking_enabled = ?, tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, updated_at = ?
+               thinking_enabled = ?, tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, content_version = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
           String(body.title ?? existing.title),
           String(body.prompt ?? existing.prompt),
-          String(body.content ?? existing.content),
+          nextContent,
           String(body.summary ?? existing.summary ?? ''),
           String(body.foreshadowing ?? existing.foreshadowing ?? ''),
           body.archivedContentLen !== undefined
@@ -1390,12 +1464,13 @@ const server = http.createServer(async (req, res) => {
           body.tokensPerSec !== undefined ? body.tokensPerSec : existing.tokens_per_sec,
           body.durationSec !== undefined ? body.durationSec : existing.duration_sec,
           body.snapshots !== undefined ? JSON.stringify(body.snapshots) : existing.snapshots_json,
+          nextContentVersion,
           Date.now(),
           existing.id,
           user.id
         );
-        // Keep L3 memory chunk index fresh in background whenever prose content changes
-        if (typeof body.content === 'string' && body.content !== existing.content) {
+        // Keep L3 memory chunk index fresh in background whenever prose content changes (CAS-protected by contentVersion)
+        if (contentChanged) {
           const parentNovel = db
             .prepare('SELECT id, character_cards_json FROM novels WHERE id = ? AND user_id = ?')
             .get(existing.novel_id, user.id);
@@ -1410,33 +1485,21 @@ const server = http.createServer(async (req, res) => {
                 id: existing.id,
                 number: existing.number,
                 title: String(body.title ?? existing.title),
-                content: body.content,
+                content: nextContent,
+                contentVersion: nextContentVersion,
               },
               characterNames: charNames,
             }).catch(() => {});
           }
         }
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, contentVersion: nextContentVersion });
       }
 
       if (chapMatch && method === 'DELETE') {
-        const existing = db
-          .prepare('SELECT id, novel_id FROM chapters WHERE id = ? AND user_id = ?')
-          .get(chapMatch[1], user.id);
-        if (!existing) return sendJson(res, 404, { error: '章节不存在' });
-        const countRow = db
-          .prepare('SELECT COUNT(*) AS cnt FROM chapters WHERE novel_id = ? AND user_id = ?')
-          .get(existing.novel_id, user.id);
-        if (Number(countRow?.cnt || 0) <= 1) {
-          return sendJson(res, 400, { error: '至少保留一个章节' });
+        const result = deleteChapterAndRemapMemory(chapMatch[1], user.id);
+        if (!result.ok) {
+          return sendJson(res, result.status || 400, { error: result.error });
         }
-        db.prepare('DELETE FROM chapters WHERE id = ? AND user_id = ?').run(existing.id, user.id);
-        const rem = db
-          .prepare('SELECT id FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
-          .all(existing.novel_id, user.id);
-        rem.forEach((r, i) => {
-          db.prepare('UPDATE chapters SET number = ? WHERE id = ?').run(i + 1, r.id);
-        });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1630,11 +1693,29 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/datasets/synth-checkpoints' && method === 'GET') {
-        return sendJson(res, 200, { checkpoints: listSynthCheckpoints() });
+        const checkpoints = listSynthCheckpoints();
+        for (const [dsId, job] of activeSynthJobs.entries()) {
+          const prev = checkpoints[dsId];
+          checkpoints[dsId] = {
+            datasetId: dsId,
+            datasetName: job.datasetName || prev?.datasetName || '',
+            outputName: job.outputName || prev?.outputName || '',
+            completedCount: Math.max(Number(job.current || 0), Number(prev?.completedCount || 0)),
+            totalTarget: Number(job.total || prev?.totalTarget || 0),
+            maxSamples: Number(job.maxSamples || prev?.maxSamples || 0),
+            updatedAt: Date.now(),
+            running: true,
+          };
+        }
+        return sendJson(res, 200, { checkpoints });
       }
 
       const dsCkptMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synth-checkpoint$/);
       if (dsCkptMatch && method === 'DELETE') {
+        const activeJob = activeSynthJobs.get(dsCkptMatch[1]);
+        if (activeJob) {
+          return sendJson(res, 409, { error: '该数据集正在后台提炼中，请先停止后再清空断点' });
+        }
         clearSynthCheckpoint(dsCkptMatch[1]);
         workerHub.broadcastToAll('datasets_changed', {
           action: 'updated',
@@ -1647,9 +1728,9 @@ const server = http.createServer(async (req, res) => {
 
       const dsSynthStopMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-stop$/);
       if (dsSynthStopMatch && method === 'POST') {
-        const ctrl = activeSynthAborts.get(dsSynthStopMatch[1]);
-        if (ctrl) {
-          ctrl.abort();
+        const job = activeSynthJobs.get(dsSynthStopMatch[1]);
+        if (job?.abortCtrl) {
+          job.abortCtrl.abort();
           return sendJson(res, 200, { ok: true, stopped: true });
         }
         return sendJson(res, 200, { ok: true, stopped: false });
@@ -1659,6 +1740,9 @@ const server = http.createServer(async (req, res) => {
       if (dsSynthMatch && method === 'POST') {
         const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(dsSynthMatch[1]);
         if (!row) return sendJson(res, 404, { error: '源数据集不存在' });
+        if (activeSynthJobs.has(row.id)) {
+          return sendJson(res, 409, { error: '该数据集正在后台提炼中，请等待完成或先手动停止' });
+        }
         const body = await readJsonBody(req);
 
         const reqProvider =
@@ -1690,21 +1774,38 @@ const server = http.createServer(async (req, res) => {
         });
 
         const sendEvt = (payload) => {
-          if (!res.writableEnded) {
-            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          if (!res.writableEnded && !res.destroyed) {
+            try {
+              res.write(`data: ${JSON.stringify(payload)}\n\n`);
+            } catch {
+              // Client detached; keep synthesizing in background until completion or explicit stop
+            }
           }
         };
 
-        // Abort any prior stale synth on the same dataset and bind to res close (true client disconnect)
-        const prevCtrl = activeSynthAborts.get(row.id);
-        if (prevCtrl) prevCtrl.abort();
+        // Decouple synthesis lifetime from transient client disconnect/refresh;
+        // only explicit POST /synthesize-stop cancels the server-side synthesis loop.
         const abortCtrl = new AbortController();
-        activeSynthAborts.set(row.id, abortCtrl);
-        res.on('close', () => {
-          if (!res.writableEnded) abortCtrl.abort();
+        const jobState = {
+          abortCtrl,
+          datasetId: row.id,
+          datasetName: row.name,
+          outputName: String(body.outputName || '').trim(),
+          maxSamples: Number(body.maxSamples) || 0,
+          current: 0,
+          total: 0,
+          startedAt: Date.now(),
+        };
+        activeSynthJobs.set(row.id, jobState);
+        workerHub.broadcastToAll('datasets_changed', {
+          action: 'updated',
+          datasetIds: [row.id],
+          ownerName: user.displayName,
+          ts: Date.now(),
         });
 
         try {
+          let lastBroadcastAt = 0;
           const result = await synthesizeMemoryAlignedSft({
             datasetRow: row,
             userId: user.id,
@@ -1728,7 +1829,21 @@ const server = http.createServer(async (req, res) => {
                 enableThinking: false,
                 signal: abortCtrl.signal,
               }),
-            onProgress: (p) => sendEvt({ type: 'progress', ...p }),
+            onProgress: (p) => {
+              jobState.current = Number(p.completed ?? p.current ?? jobState.current);
+              jobState.total = Number(p.total ?? jobState.total);
+              sendEvt({ type: 'progress', ...p });
+              const nowTs = Date.now();
+              if (nowTs - lastBroadcastAt >= 4000) {
+                lastBroadcastAt = nowTs;
+                workerHub.broadcastToAll('datasets_changed', {
+                  action: 'updated',
+                  datasetIds: [row.id],
+                  ownerName: user.displayName,
+                  ts: nowTs,
+                });
+              }
+            },
           });
 
           if (result.paused) {
@@ -1815,10 +1930,10 @@ const server = http.createServer(async (req, res) => {
           });
           sendEvt({ type: 'error', error: err?.message || '反向提炼失败（已完成片段已落盘保存，可随时断点续传）' });
         } finally {
-          if (activeSynthAborts.get(row.id) === abortCtrl) {
-            activeSynthAborts.delete(row.id);
+          if (activeSynthJobs.get(row.id) === jobState) {
+            activeSynthJobs.delete(row.id);
           }
-          if (!res.writableEnded) res.end();
+          if (!res.writableEnded && !res.destroyed) res.end();
         }
         return;
       }

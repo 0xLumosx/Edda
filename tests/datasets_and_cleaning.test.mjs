@@ -403,3 +403,158 @@ test('replayAnchors maintains >=15% unique diverse replay ratio on 579-sample da
   const c3 = countReplay(records.slice(third * 2));
   assert.ok(Math.abs(c1 - c2) <= 3 && Math.abs(c2 - c3) <= 3, `uneven replay spacing: ${c1}, ${c2}, ${c3}`);
 });
+
+test('cleanRawNovelText strips full-page unnumbered ebook TOC blocks (Lu Xun anthology & explicit 目录) while preserving body and headings', () => {
+  const luxunAnthology = [
+    '社 戏',
+    '',
+    '一件小事',
+    '',
+    '鸭的喜剧',
+    '',
+    '端午节',
+    '',
+    '兔和猫',
+    '',
+    '风 波',
+    '',
+    '头发的故事',
+    '',
+    '明 天',
+    '',
+    '白 光',
+    '',
+    '彷徨',
+    '',
+    '祝 福',
+    '',
+    '孤独者 一',
+    '',
+    '二',
+    '',
+    '三',
+    '',
+    '四',
+    '',
+    '五',
+    '',
+    '示 众',
+    '',
+    '伤 逝',
+    '',
+    '离 婚',
+    '',
+    '故事新编',
+    '',
+    '自 序',
+    '',
+    '补 天 一',
+    '',
+    '二',
+    '',
+    '三',
+    '',
+    '出 关',
+    '',
+    '起 死',
+    '',
+    '呐喊',
+    '',
+    '自 序',
+    '',
+    '我在年青时候也曾经做过许多梦，后来大半忘却了，但自己也并不以为可惜。所谓回忆者，虽说可以使人欢欣，有时也不免使人寂寞。',
+    '',
+    '我有四年多，曾经常常，——几乎是每天，出入于质铺和药店里，年纪可是忘却了，总之是药店的柜台正和我一样高。',
+  ].join('\n');
+
+  const res1 = cleanRawNovelText(luxunAnthology);
+  assert.ok(!res1.text.includes('鸭的喜剧'), 'headerless anthology TOC must be removed');
+  assert.ok(!res1.text.includes('孤独者 一'), 'subsection numeral lines inside TOC must be removed');
+  assert.ok(!res1.text.includes('起 死'), 'trailing TOC entries must be removed');
+  assert.ok(res1.text.startsWith('我在年青时候也曾经做过许多梦'), `expected clean prose start, got: ${res1.text.slice(0, 60)}`);
+  assert.ok(res1.text.includes('出入于质铺和药店里'));
+  assert.ok(res1.stats.removedFrontMatterChars > 100);
+
+  // Explicit 目录 with unnumbered titles + page numbers + preface + numbered chapter boundary preservation
+  const explicitTocBook = [
+    '目 录',
+    '序言 ...... 1',
+    '第一章 科学边界 ...... 5',
+    '第二章 台球 ...... 28',
+    '第三章 射手和农场主 ...... 47',
+    '第四章 三体、周文王、长夜 ...... 69',
+    '',
+    '序言',
+    '本书初版于2006年，此次精装版修订了若干物理术语译名，特此说明。'.repeat(3),
+    '',
+    '第一章 科学边界',
+    '汪淼觉得，来找他的这四个人是一个奇怪的组合：两名警察和两名军人，如果那两个军官是武警还算正常，但他们穿的是陆军制服。',
+  ].join('\n');
+
+  const res2 = cleanRawNovelText(explicitTocBook);
+  assert.ok(!res2.text.includes('目 录'), 'explicit TOC header must be removed');
+  assert.ok(!res2.text.includes('第二章 台球'), 'TOC entry must be removed');
+  assert.ok(!res2.text.includes('此次精装版修订了若干物理术语'), 'preface right after TOC must still be dropped');
+  assert.ok(res2.text.includes('第一章 科学边界'), 'real chapter heading after TOC/preface must be preserved');
+  assert.ok(res2.text.includes('汪淼觉得，来找他的这四个人是一个奇怪的组合'));
+
+  // Explicit 目录 with unnumbered short stories (e.g. Liu Cixin anthology)
+  const scifiAnthology = [
+    '目录',
+    '流浪地球',
+    '乡村教师',
+    '微纪元',
+    '朝闻道',
+    '赡养上帝',
+    '全频带阻塞干扰',
+    '',
+    '我没见过黑夜，我没见过星星，我没见过春天、秋天和冬天。我出生在刹车时代结束的时候，那时地球刚刚停止转动。',
+  ].join('\n');
+
+  const res3 = cleanRawNovelText(scifiAnthology);
+  assert.ok(!res3.text.includes('乡村教师'), 'unnumbered story TOC under 目录 must be removed');
+  assert.ok(!res3.text.includes('全频带阻塞干扰'));
+  assert.ok(res3.text.includes('我没见过黑夜，我没见过星星'));
+});
+
+test('cleanRawNovelText does not false-positive on short-sentence literary prose, rapid dialogue, or mid-book short unpunctuated verse', () => {
+  const shortDialogueAndProse = [
+    '雾很浓。',
+    '他推门。',
+    '木轴吱呀。',
+    '“是谁？”',
+    '“我。”',
+    '“进来。”',
+    '“灯灭了。”',
+    '“别点。”',
+    '“外面还在下雪。”',
+    '“我知道。”',
+    '他坐下，把湿大衣搭在椅背上，听见窗外潮水拍打码头的声音。',
+  ].join('\n');
+
+  const res1 = cleanRawNovelText(shortDialogueAndProse);
+  assert.ok(res1.text.includes('雾很浓。'));
+  assert.ok(res1.text.includes('“是谁？”'));
+  assert.ok(res1.text.includes('“外面还在下雪。”'));
+  assert.ok(res1.text.includes('潮水拍打码头的声音'));
+
+  // Mid-book 9-line unpunctuated poem after >2500 chars of prose must NOT be mistaken for a TOC
+  const leadProse = Array.from(
+    { length: 80 },
+    (_, i) => `第${i + 1}小时值班记录：船舱里的油灯微微晃动，远处海面上浮着一层灰白色的冷雾，值班水手低头记下第${i + 1}次罗盘读数。`
+  ).join('\n');
+  const midBookVerse = [
+    '风过石桥',
+    '霜落旧瓦',
+    '孤灯照影',
+    '潮水不归',
+    '岸边芦荻',
+    '白露未晞',
+    '钟声远去',
+    '星沉海角',
+    '夜色苍茫',
+  ].join('\n');
+  const res2 = cleanRawNovelText(`${leadProse}\n\n${midBookVerse}\n\n他合上泛黄的笔记本，起身走向甲板。`);
+  assert.ok(res2.text.includes('风过石桥'));
+  assert.ok(res2.text.includes('夜色苍茫'));
+});

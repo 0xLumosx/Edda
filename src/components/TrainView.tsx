@@ -332,7 +332,8 @@ export const TrainView: React.FC<TrainViewProps> = ({
         ...prev,
         trainMethod: 'sft_lora',
         trainMode: 'sft',
-        neftuneNoiseAlpha: prev.neftuneNoiseAlpha ?? 5,
+        neftuneNoiseAlpha:
+          prev.trainMethod === 'sft_lora' ? (prev.neftuneNoiseAlpha ?? 5) : 5,
       };
     });
   };

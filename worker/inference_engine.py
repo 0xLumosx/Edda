@@ -562,15 +562,18 @@ class EddaInferenceEngine:
                 pass
         return breakers
 
-    def _encode_prompt_safely(self, prompt_text: str) -> Dict[str, torch.Tensor]:
+    def _encode_prompt_safely(self, prompt_text: str, reserve_output_tokens: int = 0) -> Dict[str, torch.Tensor]:
         """
-        Encodes prompt within max_model_len. If prompt overflows, trims from the middle
-        so the top system constraints AND the bottom scene outline + assistant header stay intact.
+        Encodes prompt within max_model_len while reserving space for output generation.
+        If prompt overflows, trims from the middle so the top system constraints AND the
+        bottom scene outline + assistant header stay intact.
         """
         full_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False, truncation=False)
-        if len(full_ids) > self.max_model_len:
-            head_keep = int(self.max_model_len * 0.35)
-            tail_keep = self.max_model_len - head_keep
+        reserve = min(max(0, int(reserve_output_tokens or 0)), max(0, self.max_model_len // 2))
+        prompt_budget = max(512, self.max_model_len - reserve)
+        if len(full_ids) > prompt_budget:
+            head_keep = int(prompt_budget * 0.35)
+            tail_keep = prompt_budget - head_keep
             full_ids = full_ids[:head_keep] + full_ids[-tail_keep:]
         input_ids = torch.tensor([full_ids], dtype=torch.long, device=self.model.device)
         attention_mask = torch.ones_like(input_ids)
@@ -592,7 +595,7 @@ class EddaInferenceEngine:
         presence_penalty: float = 0.15,
         dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
-    ) -> None:
+    ) -> Dict[str, Any]:
         from transformers import (
             LogitsProcessor,
             LogitsProcessorList,
@@ -632,6 +635,8 @@ class EddaInferenceEngine:
                         input_ids, scores, self.rep_pen, self.prompt_len, exempt_ids=self.exempt_ids
                     )
                 if self.presence_pen > 0.0:
+                    # Decouple hard 12-gram blocking when DRY is already active so repeated
+                    # sci-fi formulas/proper names are not unexpectedly killed by presence penalty.
                     scores = _apply_anti_repetition_scores(
                         input_ids,
                         scores,
@@ -639,6 +644,7 @@ class EddaInferenceEngine:
                         self.prompt_len,
                         exempt_ids=self.exempt_ids,
                         hard_exempt_ids=self.hard_exempt_ids,
+                        ngram_size=0 if self.dry_mult > 0.0 else DEFAULT_NGRAM_SIZE,
                     )
                 if self.dry_mult > 0.0:
                     scores = _apply_dry_repetition_scores(
@@ -671,8 +677,9 @@ class EddaInferenceEngine:
                     add_generation_prompt=True,
                 )
 
+            eff_max_new_tokens = max(16, min(int(max_tokens), 8192))
             prefilled_think = prompt_text.rstrip().endswith("<think>")
-            inputs = self._encode_prompt_safely(prompt_text)
+            inputs = self._encode_prompt_safely(prompt_text, reserve_output_tokens=eff_max_new_tokens)
             prompt_len = int(inputs["input_ids"].shape[1])
 
             streamer = TextIteratorStreamer(
@@ -684,7 +691,7 @@ class EddaInferenceEngine:
             do_sample = temperature > 0.01
             gen_kwargs: Dict[str, Any] = {
                 **inputs,
-                "max_new_tokens": max(16, min(int(max_tokens), 8192)),
+                "max_new_tokens": eff_max_new_tokens,
                 "do_sample": do_sample,
                 "streamer": streamer,
                 "stopping_criteria": StoppingCriteriaList([_EventStop()]),
@@ -693,8 +700,8 @@ class EddaInferenceEngine:
             if do_sample:
                 gen_kwargs["temperature"] = max(0.05, min(float(temperature), 2.0))
                 gen_kwargs["top_p"] = max(0.1, min(float(top_p), 1.0))
-                if top_k and int(top_k) > 0:
-                    gen_kwargs["top_k"] = max(1, min(int(top_k), 200))
+                # Explicitly pass top_k=0 when disabled so HF never silently inherits Qwen3's default top_k=20
+                gen_kwargs["top_k"] = max(1, min(int(top_k), 200)) if (top_k and int(top_k) > 0) else 0
 
             eff_presence = max(0.0, min(2.0, float(presence_penalty or 0.0)))
             eff_rep = max(1.0, min(1.5, float(repetition_penalty or 1.0)))
@@ -722,6 +729,11 @@ class EddaInferenceEngine:
 
             eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
             gen_error: List[Exception] = []
+            gen_meta: Dict[str, Any] = {
+                "finishReason": "stop",
+                "completionTokens": 0,
+                "effectiveLoraScale": 0.0,
+            }
 
             def run_gen():
                 scaled_adapter = None
@@ -731,14 +743,34 @@ class EddaInferenceEngine:
                             self.model.set_adapter(model_id)
                             self._apply_adapter_scale(model_id, eff_lora_scale)
                             scaled_adapter = model_id
+                            gen_meta["effectiveLoraScale"] = eff_lora_scale
                             with torch.inference_mode():
-                                self.model.generate(**gen_kwargs)
+                                out_ids = self.model.generate(**gen_kwargs)
                         else:
+                            gen_meta["effectiveLoraScale"] = 0.0
                             with self.model.disable_adapter(), torch.inference_mode():
-                                self.model.generate(**gen_kwargs)
+                                out_ids = self.model.generate(**gen_kwargs)
                     else:
+                        gen_meta["effectiveLoraScale"] = 1.0
                         with torch.inference_mode():
-                            self.model.generate(**gen_kwargs)
+                            out_ids = self.model.generate(**gen_kwargs)
+                    if out_ids is not None and hasattr(out_ids, "shape") and out_ids.shape[1] >= prompt_len:
+                        gen_tok_ids = out_ids[0][prompt_len:]
+                        comp_toks = int(gen_tok_ids.shape[0])
+                        gen_meta["completionTokens"] = comp_toks
+                        if stop_event.is_set():
+                            gen_meta["finishReason"] = "abort"
+                        elif comp_toks >= eff_max_new_tokens:
+                            eos_ids = set()
+                            raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+                            if isinstance(raw_eos, int):
+                                eos_ids.add(raw_eos)
+                            elif isinstance(raw_eos, (list, tuple)):
+                                eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+                            last_tok = int(gen_tok_ids[-1].item()) if comp_toks > 0 else -1
+                            gen_meta["finishReason"] = "stop" if last_tok in eos_ids else "length"
+                        else:
+                            gen_meta["finishReason"] = "stop"
                 except Exception as exc:
                     gen_error.append(exc)
                     streamer.end()
@@ -754,6 +786,7 @@ class EddaInferenceEngine:
 
             for text in streamer:
                 if stop_event.is_set():
+                    gen_meta["finishReason"] = "abort"
                     break
                 cleaned = _clean_chunk(text)
                 if cleaned:
@@ -762,6 +795,7 @@ class EddaInferenceEngine:
             thread.join(timeout=10)
             if gen_error:
                 raise gen_error[0]
+            return gen_meta
 
 
 def _find_free_port() -> int:
@@ -998,24 +1032,29 @@ class VllmInferenceEngine:
         presence_penalty: float = 0.15,
         dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
-    ) -> None:
+    ) -> Dict[str, Any]:
         del dry_multiplier  # vLLM OpenAI API does not expose DRY; guarded via min_p + gentle presence_penalty
         if not self.is_loaded():
             raise RuntimeError("vLLM server is not running")
 
         eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
+        actual_lora_scale = 0.0
         if model_id in self.loaded_loras:
             if eff_lora_scale <= 0.01:
                 served_model = self.active_model_key or self.base_model_id
+                actual_lora_scale = 0.0
             else:
                 served_model = self._ensure_scaled_lora_mounted(model_id, eff_lora_scale)
+                actual_lora_scale = 1.0 if served_model == model_id else eff_lora_scale
         else:
             served_model = self.active_model_key or self.base_model_id
+            actual_lora_scale = 1.0
 
         body: Dict[str, Any] = {
             "model": served_model,
             "messages": messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": max(0.0, min(float(temperature), 2.0)),
             "top_p": max(0.1, min(float(top_p), 1.0)),
             "max_tokens": max(16, min(int(max_tokens), 8192)),
@@ -1042,9 +1081,12 @@ class VllmInferenceEngine:
         )
 
         in_think = False
+        finish_reason = "stop"
+        completion_tokens = 0
         with urllib.request.urlopen(req, timeout=300) as resp:
             for raw_line in resp:
                 if stop_event.is_set():
+                    finish_reason = "abort"
                     break
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line or not line.startswith("data:"):
@@ -1056,7 +1098,13 @@ class VllmInferenceEngine:
                     parsed = json.loads(data_str)
                 except Exception:
                     continue
-                delta = (parsed.get("choices") or [{}])[0].get("delta") or {}
+                usage = parsed.get("usage")
+                if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+                    completion_tokens = int(usage["completion_tokens"])
+                choice = (parsed.get("choices") or [{}])[0]
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice["finish_reason"])
+                delta = choice.get("delta") or {}
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 content = delta.get("content") or ""
                 if reasoning:
@@ -1073,6 +1121,11 @@ class VllmInferenceEngine:
                         on_chunk(cleaned)
         if in_think:
             on_chunk("\n</think>\n")
+        return {
+            "finishReason": finish_reason,
+            "completionTokens": completion_tokens,
+            "effectiveLoraScale": actual_lora_scale,
+        }
 
 
 def create_inference_engine(

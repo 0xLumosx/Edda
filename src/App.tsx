@@ -331,6 +331,17 @@ export default function App() {
     );
   }
 
+  const [writeActivity, setWriteActivity] = useState<{ active: boolean; label: string }>({
+    active: false,
+    label: '',
+  });
+  const [synthActivity, setSynthActivity] = useState<{
+    active: boolean;
+    current: number;
+    total: number;
+    fileName: string;
+  }>({ active: false, current: 0, total: 0, fileName: '' });
+
   const hasRunningJob = runs.some((r) => r.status === 'running' || r.status === 'queued');
   const primaryWorker = workers[0] || null;
   const gpuPillDot = !primaryWorker
@@ -348,9 +359,29 @@ export default function App() {
         ? `${workers.length} GPU · 训练中`
         : `${workers.length} GPU · ${primaryWorker.gpuName.replace(/^Tesla\s+|^NVIDIA\s+/i, '')}`;
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badgeDot?: boolean }> = [
-    { id: 'write', label: '写作', icon: <PenNib size={15} /> },
-    { id: 'datasets', label: '数据集', icon: <Database size={15} /> },
+  const navItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.ReactNode;
+    badgeDot?: boolean;
+    badgeTitle?: string;
+  }> = [
+    {
+      id: 'write',
+      label: '写作',
+      icon: <PenNib size={15} />,
+      badgeDot: writeActivity.active,
+      badgeTitle: writeActivity.active ? writeActivity.label || '正在后台生成文本' : undefined,
+    },
+    {
+      id: 'datasets',
+      label: '数据集',
+      icon: <Database size={15} />,
+      badgeDot: synthActivity.active,
+      badgeTitle: synthActivity.active
+        ? `后台提炼 SFT 中 (${synthActivity.current}/${synthActivity.total}) ${synthActivity.fileName}`
+        : undefined,
+    },
     { id: 'train', label: '训练', icon: <SlidersHorizontal size={15} /> },
     { id: 'monitor', label: '监测', icon: <ChartLineUp size={15} />, badgeDot: hasRunningJob },
   ];
@@ -371,6 +402,7 @@ export default function App() {
                 className={`nav-tab ${activeTab === item.id ? 'is-active' : ''}`}
                 onClick={() => setActiveTab(item.id)}
                 aria-current={activeTab === item.id ? 'page' : undefined}
+                title={item.badgeTitle}
               >
                 {item.icon}
                 <span>{item.label}</span>
@@ -418,27 +450,31 @@ export default function App() {
       </header>
 
       <div className="platform-body">
-        {activeTab === 'write' && (
+        <div className="tab-pane" hidden={activeTab !== 'write'}>
           <WriteView
+            isActive={activeTab === 'write'}
             modelsData={modelsData}
             onRefreshModels={refreshModels}
             selectedModelId={selectedModelId}
             onSelectModelId={handleSelectModel}
+            onGeneratingChange={setWriteActivity}
             showToast={showToast}
           />
-        )}
+        </div>
 
-        {activeTab === 'datasets' && (
+        <div className="tab-pane" hidden={activeTab !== 'datasets'}>
           <DatasetsView
+            isActive={activeTab === 'datasets'}
             currentUser={user}
             datasetsVersion={datasetsVersion}
+            onSynthActivityChange={setSynthActivity}
             showToast={showToast}
             onStartTrainingWithDataset={(dsId) => {
               setPreselectedDatasetId(dsId);
               setActiveTab('train');
             }}
           />
-        )}
+        </div>
 
         {activeTab === 'train' && (
           <TrainView

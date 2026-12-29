@@ -67,10 +67,15 @@ const FRONT_PREFACE_HEADING_RE =
 
 const BARE_BODY_DIVIDER_RE = /^(?:正\s*文(?:开始)?)$/;
 
+const NUMBERED_STORY_CHAPTER_HEADING_RE =
+  /^(?:#{1,3}\s+)?(?:第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部集篇]|Chapter\s+\d+|CHAPTER\s+\d+)/i;
+
 function isPublicationMetaHeading(line) {
   const clean = String(line || '').trim();
   if (!clean || clean.length > 52) return false;
   if (/[。！？!?]/.test(clean)) return false;
+  // Never misclassify real numbered story chapters (e.g. "第一章 诺贝尔文学奖") as publication back-matter
+  if (NUMBERED_STORY_CHAPTER_HEADING_RE.test(clean)) return false;
   if (STRICT_PUBLICATION_META_TITLE_RE.test(clean)) return true;
   if (!PUBLICATION_META_LINE_RE.test(clean)) return false;
   // Prevent short prose lines like "桌面摊着一张旧年表" from masquerading as an author chronology heading
@@ -85,7 +90,7 @@ function isPublicationMetaHeading(line) {
 }
 
 const META_CHAPTER_TITLE_RE =
-  /(?:上架感言|完本感言|完结感言|新书感言|感言单章|请假条|请假一天|请假两天|今天请假|今日请假|请假说明|作品相关|更新通知|更新说明|停更通知|断更说明|推书单章|推本书|求月票|求订阅|求首订|求全订|求推荐票|求追读|书友群|读者群|关于更新|关于本书|写在前面|写在最后|致读者|作者的话|作者有话说|防盗章|防盗版|防盗说明|替身章|占位章|抽奖活动|番外说明|修改通知|封面展示|角色楼|龙套楼|设定集汇总|序言|前言|导言|导读|译者序|译序|译者的话|译后记|译者后记|译跋|编后记|编者按|出版说明|出版后记|再版说明|版权说明|版权页|版权信息|诺贝尔文学奖|授奖辞|授奖词|受奖演说|获奖演说|颁奖辞|颁奖词|作者简介|译者简介|作者年表|作家年表|生平年表|创作年表|作品年表|参考文献)/i;
+  /(?:上架感言|完本感言|完结感言|新书感言|感言单章|请假条|请假一天|请假两天|今天请假|今日请假|请假说明|作品相关|更新通知|更新说明|停更通知|断更说明|推书单章|推本书|求月票|求订阅|求首订|求全订|求推荐票|求追读|书友群|读者群|关于更新|关于本书|写在前面|写在最后|致读者|作者的话|作者有话说|防盗章|防盗版|防盗说明|替身章|占位章|抽奖活动|番外说明|修改通知|封面展示|角色楼|龙套楼|设定集汇总|序言|前言|导言|导读|译者序|译序|译者的话|译后记|译者后记|译跋|编后记|编者按|出版说明|出版后记|再版说明|版权说明|版权页|版权信息|授奖辞|授奖词|受奖演说|获奖演说|颁奖辞|颁奖词|作者简介|译者简介|作者年表|作家年表|生平年表|创作年表|作品年表|参考文献)/i;
 
 const ANTI_THEFT_BODY_RE =
   /(?:本章为防盗|这是防盗|防盗章节|防盗内容|防盗版内容|订阅比例不足|购买比例不足|防盗比例|请于\s*\d+\s*(?:小时|分钟)后|将在\s*\d+\s*(?:小时|分钟)后替换|待会儿替换|稍后替换|先发后改|正文稍后|占坑待更|支持正版阅读|请支持正版订阅|盗版网站.*乱码|正版读者.*刷新)/i;
@@ -217,23 +222,184 @@ function stripInlineWatermarks(line) {
   return { line: out.trim(), removed };
 }
 
-function isTocBlock(lines, startIdx) {
-  let count = 0;
+const TOC_HEADER_RE =
+  /^(?:#{1,3}\s+)?(?:【|\[|（|\()?\s*(?:全书|全文|作品|总|分卷|章节)?\s*(?:目\s*录|篇\s*目|索引|Contents|Table\s+of\s+Contents)\s*(?:】|\]|）|\))?\s*[:：]?$/i;
+
+const TOC_EXPLICIT_CHAPTER_LINE_RE =
+  /^(?:正文卷|第一卷|卷[一二三四五六七八九十0-9]+|第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部集篇]|Chapter\s+\d+|(?:上|中|下)[卷篇部])/i;
+
+const TOC_SUBSECTION_NUM_RE =
+  /^(?:[一二三四五六七八九十百]{1,4}|（[一二三四五六七八九十]{1,3}）|\([一二三四五六七八九十0-9]{1,3}\)|\d{1,3})$/;
+
+const TOC_PAGE_NUM_SUFFIX_RE = /(?:\s*(?:\.{2,}|…+|—+|-+|·{2,})\s*|\s{2,})\d{1,5}\s*$/;
+
+const TOC_PROSE_PUNCT_RE = /[。！？!?，；“”‘’「」『』,;]/;
+
+const TOC_NARRATIVE_SENTENCE_RE = /[他她我你][说问道看笑哭走站坐抬头低头转身停住觉得认为知道]/;
+
+function normalizeCleanLine(rawLine) {
+  return String(rawLine || '')
+    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, '')
+    .replace(/\u3000/g, ' ')
+    .trim();
+}
+
+function isUnnumberedTocEntryLine(rawLine) {
+  const t = normalizeCleanLine(rawLine);
+  if (!t || SEPARATOR_ONLY_RE.test(t)) return false;
+  if (TOC_HEADER_RE.test(t) || CHAPTER_HEADING_RE.test(t) || TOC_SUBSECTION_NUM_RE.test(t)) {
+    return true;
+  }
+  if (t.length > 48) return false;
+  const body = t.replace(TOC_PAGE_NUM_SUFFIX_RE, '').trim();
+  if (!body) return false;
+  // Real prose/dialogue sentences contain sentence-ending/clause punctuation or quotation marks; TOC titles do not
+  if (TOC_PROSE_PUNCT_RE.test(body)) return false;
+  const compactLen = body.replace(/\s+/g, '').length;
+  return compactLen >= 1 && compactLen <= 28;
+}
+
+function findTocBlockEnd(lines, startIdx, { allowFrontHeaderless = false, allLinesFreq = null } = {}) {
+  const first = normalizeCleanLine(lines[startIdx]);
+  if (!first || !isUnnumberedTocEntryLine(first)) return -1;
+
+  const hasExplicitTocHeader = TOC_HEADER_RE.test(first);
+  const entryIndices = [];
+  const entryTexts = [];
+  let emptyRun = 0;
   let j = startIdx;
+
   while (j < lines.length) {
-    const t = lines[j].trim();
+    const t = normalizeCleanLine(lines[j]);
     if (!t) {
+      emptyRun += 1;
+      // Stop if separated by a huge multi-blank gap unless explicit TOC header just started
+      if (emptyRun > 4 && entryIndices.length >= 2) break;
       j += 1;
       continue;
     }
-    if (t.length <= 48 && (CHAPTER_HEADING_RE.test(t) || /^(?:目\s*录|正文卷|第一卷|卷[一二三四五六七八九十0-9]+)/i.test(t))) {
-      count += 1;
-      j += 1;
-    } else {
+    if (!isUnnumberedTocEntryLine(t)) {
       break;
     }
+    emptyRun = 0;
+    entryIndices.push(j);
+    entryTexts.push(t);
+    j += 1;
   }
-  return count >= 5 ? j : -1;
+
+  if (entryIndices.length < 5) return -1;
+
+  // Classify run against 3 high-precision TOC signatures
+  const explicitChapterCount = entryTexts.filter(
+    (t) => CHAPTER_HEADING_RE.test(t) || TOC_HEADER_RE.test(t) || TOC_EXPLICIT_CHAPTER_LINE_RE.test(t)
+  ).length;
+
+  const bodyEntries = hasExplicitTocHeader ? entryTexts.slice(1) : entryTexts;
+  const compactLens = bodyEntries.map((t) => t.replace(TOC_PAGE_NUM_SUFFIX_RE, '').replace(/\s+/g, '').length);
+  const avgCompactLen =
+    compactLens.reduce((sum, n) => sum + n, 0) / Math.max(1, compactLens.length);
+  const narrativeHits = bodyEntries.filter((t) => TOC_NARRATIVE_SENTENCE_RE.test(t)).length;
+
+  let matched = false;
+  if (explicitChapterCount >= 5 && explicitChapterCount / entryTexts.length >= 0.7) {
+    // 1. Standard numbered-chapter TOC block
+    matched = true;
+  } else if (hasExplicitTocHeader && bodyEntries.length >= 4 && avgCompactLen <= 16) {
+    // 2. Explicit "目录 / 篇目 / Contents" header followed by unnumbered story/chapter titles
+    matched = true;
+  } else if (
+    entryTexts.length >= 8 &&
+    avgCompactLen <= 12 &&
+    narrativeHits / Math.max(1, bodyEntries.length) < 0.2
+  ) {
+    // 3. Headerless full-page ebook TOC (e.g. anthology titles "社 戏 / 一件小事 / 孤独者 一 / 二 / 三 ...")
+    if (allowFrontHeaderless) {
+      matched = true;
+    } else if (entryTexts.length >= 12 && avgCompactLen <= 10) {
+      const structuralSignals = bodyEntries.filter(
+        (t) =>
+          TOC_SUBSECTION_NUM_RE.test(t) ||
+          TOC_PAGE_NUM_SUFFIX_RE.test(t) ||
+          TOC_EXPLICIT_CHAPTER_LINE_RE.test(t)
+      ).length;
+      let repeatedInDoc = 0;
+      if (allLinesFreq) {
+        const seenKeys = new Set();
+        for (const t of bodyEntries) {
+          const key = t.replace(TOC_PAGE_NUM_SUFFIX_RE, '').replace(/\s+/g, '');
+          if (key.length >= 2 && !seenKeys.has(key)) {
+            seenKeys.add(key);
+            if ((allLinesFreq.get(key) || 0) >= 2) repeatedInDoc += 1;
+          }
+        }
+      }
+      if (structuralSignals >= 2 || repeatedInDoc >= 2) {
+        matched = true;
+      }
+    }
+  }
+
+  if (!matched) return -1;
+
+  // Boundary preservation: if real prose immediately follows the TOC block and the last line of the run
+  // is an explicit story chapter heading (e.g. "第一章 科学边界") or publication meta heading (e.g. "序言"),
+  // back up 1 line so that heading remains attached to its actual body section below.
+  let nextNonEmpty = j;
+  while (nextNonEmpty < lines.length && !normalizeCleanLine(lines[nextNonEmpty])) {
+    nextNonEmpty += 1;
+  }
+  let endEntryPos = entryIndices.length - 1;
+  if (nextNonEmpty < lines.length && endEntryPos >= 4) {
+    const lastLine = entryTexts[endEntryPos];
+    const minRemaining = hasExplicitTocHeader ? 4 : 5;
+    if (
+      endEntryPos >= minRemaining &&
+      (CHAPTER_HEADING_RE.test(lastLine) || isPublicationMetaHeading(lastLine))
+    ) {
+      endEntryPos -= 1;
+    }
+  }
+
+  return entryIndices[endEntryPos] + 1;
+}
+
+function isTocBlock(lines, startIdx) {
+  return findTocBlockEnd(lines, startIdx, { allowFrontHeaderless: false });
+}
+
+function stripFullPageTocBlocks(text, stats) {
+  const lines = String(text || '').split('\n');
+  const lineFreq = new Map();
+  for (const raw of lines) {
+    const key = normalizeCleanLine(raw).replace(TOC_PAGE_NUM_SUFFIX_RE, '').replace(/\s+/g, '');
+    if (key.length >= 2 && key.length <= 24) {
+      lineFreq.set(key, (lineFreq.get(key) || 0) + 1);
+    }
+  }
+
+  const kept = [];
+  let keptProseChars = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = normalizeCleanLine(lines[i]);
+    if (!trimmed) {
+      kept.push(lines[i]);
+      continue;
+    }
+    const tocEnd = findTocBlockEnd(lines, i, {
+      allowFrontHeaderless: keptProseChars <= 2500,
+      allLinesFreq: lineFreq,
+    });
+    if (tocEnd !== -1) {
+      stats.removedFrontMatterChars += lines.slice(i, tocEnd).join('\n').length;
+      i = tocEnd - 1;
+      continue;
+    }
+    kept.push(lines[i]);
+    if (TOC_PROSE_PUNCT_RE.test(trimmed) || trimmed.length >= 30) {
+      keptProseChars += trimmed.length;
+    }
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function cleanSingleBlockLines(blockText, stats) {
@@ -350,7 +516,11 @@ export function cleanRawNovelText(rawText, options = {}) {
     return { text: normalized.replace(/\n{3,}/g, '\n\n').trim(), stats };
   }
 
-  const rawMatches = [...normalized.matchAll(CLEAN_SECTION_SPLIT_RE)];
+  // Strip full-page ebook TOC blocks (numbered or unnumbered anthology title lists, with or without "目录")
+  // BEFORE section splitting so standalone numerals ("一/二/三") inside a TOC cannot fragment the TOC.
+  const preCleaned = stripFullPageTocBlocks(normalized, stats);
+
+  const rawMatches = [...preCleaned.matchAll(CLEAN_SECTION_SPLIT_RE)];
   // Filter out false-positive matches (such as unpunctuated prose lines ending in 年表)
   const matches = rawMatches.filter((m) => {
     const heading = String(m[1] || '').trim();
@@ -373,7 +543,7 @@ export function cleanRawNovelText(rawText, options = {}) {
     const firstStart = firstMatch.index ?? 0;
     const firstHeading = String(firstMatch[1] || '').trim();
     const firstIsPubMeta = isPublicationMetaHeading(firstHeading);
-    const preamble = normalized.slice(0, firstStart).trim();
+    const preamble = preCleaned.slice(0, firstStart).trim();
 
     const keptChapters = [];
 
@@ -413,8 +583,8 @@ export function cleanRawNovelText(rawText, options = {}) {
 
     for (let i = 0; i < matches.length; i++) {
       const start = matches[i].index ?? 0;
-      const end = i + 1 < matches.length ? matches[i + 1].index : normalized.length;
-      const rawChapter = normalized.slice(start, end).trim();
+      const end = i + 1 < matches.length ? matches[i + 1].index : preCleaned.length;
+      const rawChapter = preCleaned.slice(start, end).trim();
       const firstNl = rawChapter.indexOf('\n');
       const titleLine = (firstNl === -1 ? rawChapter : rawChapter.slice(0, firstNl)).trim();
       const bodyRaw = firstNl === -1 ? '' : rawChapter.slice(firstNl + 1).trim();
@@ -471,7 +641,7 @@ export function cleanRawNovelText(rawText, options = {}) {
     cleanedText = keptChapters.join('\n\n');
   } else {
     // Single-chapter or chapterless text
-    const trimmedSingle = normalized.trim();
+    const trimmedSingle = preCleaned.trim();
     const firstNl = trimmedSingle.indexOf('\n');
     const firstLine = (firstNl === -1 ? trimmedSingle : trimmedSingle.slice(0, firstNl)).trim();
     const bodyPart = firstNl === -1 ? '' : trimmedSingle.slice(firstNl + 1).trim();
@@ -511,7 +681,8 @@ function buildLowerKeyMap(rec) {
 function getStringField(lk, ...names) {
   for (const name of names) {
     if (typeof lk[name] === 'string') {
-      return lk[name].trim();
+      const trimmed = lk[name].trim();
+      if (trimmed) return trimmed;
     }
   }
   return '';
@@ -604,10 +775,12 @@ export function classifyAndNormalizeRecord(rec) {
 
   // 1. DPO preference pair
   if (hasStringKey(lk, 'chosen') && hasStringKey(lk, 'rejected')) {
+    const parsedCtx = parseContextWrapper(getStringField(lk, 'context'));
+    const ctxPrompt = [parsedCtx.instruction, parsedCtx.input].filter(Boolean).join('\n\n');
     const prompt =
       getStringField(lk, 'prompt') ||
       [getStringField(lk, 'instruction'), getStringField(lk, 'input')].filter(Boolean).join('\n\n') ||
-      parseContextWrapper(getStringField(lk, 'context')).instruction ||
+      ctxPrompt ||
       getStringField(lk, 'question', 'query');
     const chosen = getStringField(lk, 'chosen');
     const rejected = getStringField(lk, 'rejected');
@@ -618,17 +791,20 @@ export function classifyAndNormalizeRecord(rec) {
     return { kind: 'dpo_preference', record: out };
   }
 
-  // 2. OpenAI messages array
+  // 2. OpenAI messages array (require final effective turn = assistant AND at least one preceding user turn)
   if (Array.isArray(lk.messages)) {
     const msgs = normalizeMessageTurns(lk.messages);
-    const hasAsst = msgs.some((m) => m.role === 'assistant');
-    return { kind: 'messages', record: hasAsst ? { messages: msgs } : null };
+    const valid = msgs.length >= 2 && msgs[msgs.length - 1].role === 'assistant' && msgs.slice(0, -1).some((m) => m.role === 'user');
+    return { kind: 'messages', record: valid ? { messages: msgs } : null };
   }
 
-  // 3. ShareGPT conversations array
+  // 3. ShareGPT conversations array (require final effective turn = gpt/assistant/model AND at least one preceding human/user turn)
   if (Array.isArray(lk.conversations)) {
     const convs = normalizeSharegptTurns(lk.conversations);
-    return { kind: 'sharegpt', record: convs.length > 0 ? { conversations: convs } : null };
+    const isAsstTurn = (t) => ['gpt', 'assistant', 'model'].includes(String(t?.from || '').toLowerCase());
+    const isUserTurn = (t) => ['human', 'user'].includes(String(t?.from || '').toLowerCase());
+    const valid = convs.length >= 2 && isAsstTurn(convs[convs.length - 1]) && convs.slice(0, -1).some(isUserTurn);
+    return { kind: 'sharegpt', record: valid ? { conversations: convs } : null };
   }
 
   // 4. Alpaca & SFT pair variants (case-insensitive)
@@ -963,10 +1139,27 @@ export function chunkRawNovelText(rawText, options = {}) {
     }
 
     const rawParas = src.body.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+    const splitLongPara = (para) => {
+      if (para.length <= Math.round(chunkChars * 1.35)) return [para];
+      const sents = para.match(/[^。！？!?]+[。！？!?]+[”’」』）)]*|[^。！？!?]+$/g) || [para];
+      const parts = [];
+      let b = '';
+      for (const s of sents) {
+        if (b && b.length + s.length > chunkChars) {
+          parts.push(b.trim());
+          b = s;
+        } else {
+          b += s;
+        }
+      }
+      if (b.trim()) parts.push(b.trim());
+      return parts;
+    };
+    const expandedParas = rawParas.flatMap((p) => (SCENE_BREAK_LINE_RE.test(p) ? [p] : splitLongPara(p)));
     const chapterChunks = [];
     let current = '';
 
-    for (const para of rawParas) {
+    for (const para of expandedParas) {
       // Explicit scene separator inside a chapter -> flush current chunk if reasonably sized
       if (SCENE_BREAK_LINE_RE.test(para)) {
         if (current.trim().length >= Math.round(chunkChars * 0.45)) {

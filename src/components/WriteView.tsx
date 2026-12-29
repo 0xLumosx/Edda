@@ -91,10 +91,12 @@ const CRITIC_CATEGORY_LABEL: Record<ConsistencyIssue['category'], string> = {
 };
 
 interface WriteViewProps {
+  isActive?: boolean;
   modelsData: ModelsResponse | null;
   onRefreshModels: () => void;
   selectedModelId: string;
   onSelectModelId: (id: string) => void;
+  onGeneratingChange?: (info: { active: boolean; label: string }) => void;
   showToast: (msg: string) => void;
 }
 
@@ -157,10 +159,12 @@ function resolveModelAttribution(
 }
 
 export const WriteView: React.FC<WriteViewProps> = ({
+  isActive = true,
   modelsData,
   onRefreshModels,
   selectedModelId,
   onSelectModelId,
+  onGeneratingChange,
   showToast,
 }) => {
   const [loading, setLoading] = useState(true);
@@ -183,7 +187,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     repetitionPenalty: 1.0,
     presencePenalty: 0.15,
     dryMultiplier: 0.8,
-    loraScale: 0.85,
+    loraScale: 0.65,
     twoStageStyleRewrite: true,
     memoryBudgetChars: 2200,
     autoExpand: true,
@@ -195,6 +199,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [pendingMemoryDiff, setPendingMemoryDiff] = useState<{
     chapterId: string;
     chapterNumber: number;
+    contentVersion?: number;
     provider: string;
     model: string;
     diff: MemoryDiffProposal;
@@ -351,7 +356,30 @@ export const WriteView: React.FC<WriteViewProps> = ({
     });
   }, [novel?.id, novel?.title, novel?.workMode, novel?.updatedAt, chapters]);
 
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+
   useEffect(() => {
+    if (!onGeneratingChange) return;
+    if (!isStreaming) {
+      onGeneratingChange({ active: false, label: '' });
+      return;
+    }
+    const label = beatProgress
+      ? `正在后台生成：${beatProgress.title} (${beatProgress.index}/${beatProgress.total})`
+      : '写作模型正在后台生成中';
+    onGeneratingChange({ active: true, label });
+  }, [isStreaming, beatProgress, onGeneratingChange]);
+
+  useEffect(() => {
+    if (isActive && isStreaming && readerScrollRef.current) {
+      const el = readerScrollRef.current;
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [isActive, isStreaming]);
+
+  useEffect(() => {
+    if (!isActive) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
@@ -379,7 +407,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, lengthMenuOpen, novelMenuOpen]);
+  }, [isActive, modelMenuOpen, lengthMenuOpen, novelMenuOpen]);
 
   const activeChapter = useMemo(
     () => chapters.find((c) => c.id === activeChapterId) || chapters[0] || null,
@@ -806,8 +834,17 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const handleGenerateRoadmapAI = async () => {
     if (!novel || isStreaming || isGeneratingRoadmap) return;
+    const maxArcEnd = (novel.arcs || []).reduce((m, a) => Math.max(m, Number(a.endChapter) || 0), 0);
+    const estFrom50k = Math.round(50000 / Math.max(1500, Math.min(4500, params.targetWords || 2500)));
+    const plannedChapters = Math.max(
+      10,
+      Math.min(
+        30,
+        maxArcEnd || ((novel.roadmap || []).length >= 10 ? (novel.roadmap || []).length : 0) || Math.max(chapters.length, estFrom50k)
+      )
+    );
     if (!novel.theme?.trim() && !novel.worldSetting?.trim() && !(novel.characterCards || []).some((c) => c.name.trim())) {
-      showToast('请先在「主旨」或「角色」里填写一些全书构想，再让 AI 生成 10 章路线图');
+      showToast(`请先在「主旨」或「角色」里填写一些全书构想，再让 AI 生成 ${plannedChapters} 章路线图`);
       return;
     }
     setIsGeneratingRoadmap(true);
@@ -816,12 +853,15 @@ export const WriteView: React.FC<WriteViewProps> = ({
         .filter((c) => c.name.trim())
         .map((c) => `${c.name}（${c.coreTraits || c.currentState || '主角'}）`)
         .join('；');
+      const arcBrief = (novel.arcs || [])
+        .map((a) => `第${a.arcNumber}幕（第${a.startChapter}-${a.endChapter}章）${a.title}：${a.goal || a.summary}`)
+        .join('\n');
       const res = await api.editorComplete({
         messages: [
           {
             role: 'system',
             content:
-              '你是中文长篇小说策划编辑。请根据给定的作品主旨、世界观与角色卡，规划一份紧凑连贯的 10 章分章路线图和 3-5 条跨章伏笔。严格输出合法 JSON（不要 Markdown 解释），结构如下：\n' +
+              `你是中文长篇小说策划编辑。请根据给定的作品主旨、世界观、幕结构和角色卡，规划一份紧凑连贯的 ${plannedChapters} 章分章路线图和 4-7 条跨章伏笔。严格输出合法 JSON（不要 Markdown 解释），结构如下：\n` +
               '{\n' +
               '  "roadmap": [\n' +
               '    {"chapterNumber": 1, "title": "短章名", "goal": "本章核心剧情推进目标(35-65字)", "forbidden": "本章暂不揭露/禁止提前剧透的内容(15-35字)", "cast": ["出场角色名"]}\n' +
@@ -837,12 +877,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
               `作品名：${novel.title || '未命名长篇'}\n` +
               (novel.theme?.trim() ? `全书主旨与底线：${novel.theme.trim()}\n` : '') +
               (novel.worldSetting?.trim() ? `世界观与基调：${novel.worldSetting.trim()}\n` : '') +
+              (arcBrief ? `已规划卷幕结构：\n${arcBrief}\n` : '') +
               (charBrief ? `角色名录：${charBrief}\n` : '') +
-              '请输出恰好 10 章（chapterNumber 1 到 10），保证前后因果递进、第 10 章呼应主旨完成收束。',
+              `请输出恰好 ${plannedChapters} 章（chapterNumber 1 到 ${plannedChapters}），保证前后因果递进、第 ${plannedChapters} 章呼应主旨完成终局收束。`,
           },
         ],
         temperature: 0.45,
-        maxTokens: 2400,
+        maxTokens: Math.min(4096, Math.max(2400, plannedChapters * 180)),
       });
 
       const parsed = JSON.parse(stripJsonFence(res.content));
@@ -851,7 +892,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
       const existingStatus = new Map((novel.roadmap || []).map((r) => [r.chapterNumber, r.status]));
       const nextRoadmap: ChapterRoadmapItem[] = rawRoadmap
-        .slice(0, 12)
+        .slice(0, plannedChapters + 2)
         .map((item, idx) => {
           const num = Number(item?.chapterNumber) || idx + 1;
           return {
@@ -1415,9 +1456,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
         retrieved = compiled.retrievedSnippets || [];
         setCompiledContext(compiled);
         setLastRetrieved(retrieved);
-      } catch {
+      } catch (err: any) {
         setCompiledContext(null);
         setLastRetrieved([]);
+        showToast(`四层记忆编译失败，本次将退回基础设定生成：${err?.message || '请检查后端服务状态'}`);
       }
     } else {
       setCompiledContext(null);
@@ -1485,7 +1527,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             : ch
         )
       );
-      if (readerScrollRef.current) {
+      if (isActiveRef.current && readerScrollRef.current) {
         const el = readerScrollRef.current;
         if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) {
           el.scrollTop = el.scrollHeight;
@@ -1514,6 +1556,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
       let finalThinking = '';
       let finalTokensPerSec: number | null = null;
       let finalDurationSec: number | null = null;
+      let wasTruncatedByLength = false;
+      let lastFinishReason = 'stop';
 
       if (useTwoStageRewrite) {
         // ───────── Scheme A Two-Stage Pipeline: Editor Brain Logic Draft -> Local LoRA Style Rewrite ─────────
@@ -1630,6 +1674,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
           const finalSeg = prefixBeforeChunk
             ? stripSeamOverlap(prefixBeforeChunk, chunkRes.content).trim()
             : chunkRes.content.trim();
+          if (chunkRes.finishReason === 'length' || chunkRes.finishReason === 'incomplete') {
+            wasTruncatedByLength = true;
+            lastFinishReason = chunkRes.finishReason;
+          }
           accumulatedStyled =
             prefixBeforeChunk && finalSeg
               ? `${prefixBeforeChunk}\n\n${finalSeg}`
@@ -1774,6 +1822,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
           const finalSeg = prefixBeforeBeat
             ? stripSeamOverlap(prefixBeforeBeat, beatRes.content).trim()
             : beatRes.content.trim();
+          if (beatRes.finishReason === 'length' || beatRes.finishReason === 'incomplete') {
+            wasTruncatedByLength = true;
+            lastFinishReason = beatRes.finishReason;
+          }
           accumulatedProse =
             prefixBeforeBeat && finalSeg
               ? `${prefixBeforeBeat}\n\n${finalSeg}`
@@ -1842,6 +1894,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
           mode === 'continue' && prevContent.trim()
             ? stripSeamOverlap(prevContent, result.content)
             : result.content;
+        if (result.finishReason === 'length' || result.finishReason === 'incomplete') {
+          wasTruncatedByLength = true;
+          lastFinishReason = result.finishReason;
+        }
         finalContent = baseContent && finalSeg ? `${baseContent}${finalSeg}` : baseContent || finalSeg;
         finalThinking = result.thinking;
         finalTokensPerSec = result.tokensPerSec;
@@ -1880,11 +1936,20 @@ export const WriteView: React.FC<WriteViewProps> = ({
       );
       scheduleChapterSave(finishedCh, true);
       onRefreshModels();
+      if (wasTruncatedByLength) {
+        showToast(
+          lastFinishReason === 'incomplete'
+            ? '生成流中途断开，文末可能未写完；已保留已出正文并跳过自动记忆归档，可点「继续」顺接'
+            : '本次生成触及长度上限，文末可能未写完；已跳过自动记忆归档，可点「继续」顺接'
+        );
+      } else if (!isActiveRef.current) {
+        showToast(`写作后台生成已完成（${countProseChars(finishedCh.content)} 字），切回「写作」即可查看`);
+      }
 
-      // Post-generation hooks: auto-archive and/or auto consistency critic
+      // Post-generation hooks: skip auto-archive when truncated so incomplete drafts never pollute memory
       const newLen = countProseChars(finishedCh.content);
       const prevArchivedLen = Number(finishedCh.archivedContentLen || 0);
-      if (!isShort && novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
+      if (!wasTruncatedByLength && !isShort && novel?.autoArchive && newLen - prevArchivedLen >= 1200) {
         void extractChapterMemory(finishedCh, { silent: true });
       }
       if (novel?.autoCritic && newLen >= 300) {
@@ -1939,11 +2004,20 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   // Extract 4-layer memory diff (summary + character dynamic states + foreshadowing + epistemic facts + timeline)
   // Manual runs open a Diff Review panel first so writers verify changes before committing (prevents 50k-word drift).
-  const applyMemoryDiffNow = async (chapterId: string, diff: MemoryDiffProposal, silent = false) => {
+  const applyMemoryDiffNow = async (
+    chapterId: string,
+    diff: MemoryDiffProposal,
+    silent = false,
+    expectedContentVersion?: number
+  ) => {
     if (!novel) return;
     if (!silent) setApplyingMemoryDiff(true);
     try {
-      const res = await api.applyMemoryDiff(novel.id, { chapterId, diff });
+      const res = await api.applyMemoryDiff(novel.id, {
+        chapterId,
+        diff,
+        ...(expectedContentVersion !== undefined ? { expectedContentVersion } : {}),
+      });
       setChapters((prev) => prev.map((item) => (item.id === res.chapter.id ? res.chapter : item)));
       setNovel((prev) =>
         prev
@@ -1969,7 +2043,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
         showToast(`已确认写入第 ${res.chapter.number} 章四层记忆，并同步更新 L3 检索索引`);
       }
     } catch (err: any) {
-      if (!silent) showToast(`写入记忆失败：${err?.message || '请稍后重试'}`);
+      if (err?.code === 'CONTENT_VERSION_CONFLICT' || err?.status === 409) {
+        setPendingMemoryDiff(null);
+        showToast('章节正文在抽取后已有新修改，旧版记忆增量已跳过，请重新抽取后再入库');
+      } else if (!silent) {
+        showToast(`写入记忆失败：${err?.message || '请稍后重试'}`);
+      }
     } finally {
       if (!silent) setApplyingMemoryDiff(false);
     }
@@ -1983,17 +2062,21 @@ export const WriteView: React.FC<WriteViewProps> = ({
     if (!opts.silent) setIsSummarizing(true);
 
     try {
+      if (pendingChapterRef.current?.id === ch.id) {
+        await flushPendingSaves();
+      }
       const res = await api.extractMemoryDiff(novel.id, {
         chapterId: ch.id,
         content: ch.content,
       });
 
       if (opts.silent) {
-        await applyMemoryDiffNow(ch.id, res.diff, true);
+        await applyMemoryDiffNow(ch.id, res.diff, true, res.contentVersion);
       } else {
         setPendingMemoryDiff({
           chapterId: res.chapterId,
           chapterNumber: res.chapterNumber,
+          contentVersion: res.contentVersion,
           provider: res.provider,
           model: res.model,
           diff: res.diff,
@@ -2155,8 +2238,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
           },
         ],
         temperature: 0.45,
-        topP: 0.9,
-        repetitionPenalty: 1.03,
+        topP: params.topP,
+        topK: params.topK,
+        minP: params.minP,
+        repetitionPenalty: params.repetitionPenalty,
+        presencePenalty: params.presencePenalty,
+        dryMultiplier: params.dryMultiplier,
+        loraScale: currentModelDisplay.kind === 'lora' ? params.loraScale : 1.0,
         maxTokens: Math.max(400, Math.round(targetPara.length * 1.8)),
         enableThinking: false,
         signal: new AbortController().signal,
@@ -3754,7 +3842,14 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       type="button"
                       className="btn btn--primary"
                       disabled={applyingMemoryDiff}
-                      onClick={() => applyMemoryDiffNow(pendingMemoryDiff.chapterId, pendingMemoryDiff.diff, false)}
+                      onClick={() =>
+                        applyMemoryDiffNow(
+                          pendingMemoryDiff.chapterId,
+                          pendingMemoryDiff.diff,
+                          false,
+                          pendingMemoryDiff.contentVersion
+                        )
+                      }
                     >
                       <Check size={13} />
                       <span>{applyingMemoryDiff ? '正在写入并更新索引…' : '确认写入四层记忆库'}</span>
@@ -4033,7 +4128,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     <span>LoRA 风格强度</span>
                     <span className="mono">
                       {currentModelDisplay.kind === 'lora'
-                        ? params.loraScale.toFixed(2)
+                        ? params.loraScale <= 0.01
+                          ? '0.00（对照底座）'
+                          : params.loraScale.toFixed(2)
                         : '仅 LoRA'}
                     </span>
                   </div>

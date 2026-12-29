@@ -6,6 +6,7 @@ import { DEFAULT_BASE_MODEL, LORAS_DIR, db, getSetting, getStorageConfigForWorke
 
 const MAX_TELEMETRY_POINTS = 120;
 const DISCONNECT_GRACE_MS = Math.max(1_000, Number(process.env.EDDA_WORKER_GRACE_MS || 120_000));
+const RECONNECT_SETTLE_MS = Math.max(50, Number(process.env.EDDA_RECONNECT_SETTLE_MS || 4_000));
 const SERVER_WS_PING_MS = Math.max(5_000, Number(process.env.EDDA_WS_PING_MS || 25_000));
 const RELIABLE_EVENT_TYPES = new Set([
   'train_started',
@@ -24,6 +25,8 @@ class WorkerHub {
     this.workers = new Map();
     /** @type {Map<string, any>} */
     this.disconnectedRuns = new Map();
+    /** @type {Map<string, any>} */
+    this.reconnectSettleTimers = new Map();
     /** @type {Map<string, Set<import('node:http').ServerResponse>>} */
     this.sseClientsByUser = new Map();
     /** @type {Map<string, any>} */
@@ -109,6 +112,50 @@ class WorkerHub {
         this.disconnectedRuns.delete(wid);
       }
     }
+    this._clearReconnectSettleTimer(runId);
+  }
+
+  _clearReconnectSettleTimer(runId) {
+    if (!runId) return;
+    const entry = this.reconnectSettleTimers.get(runId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.reconnectSettleTimers.delete(runId);
+    }
+  }
+
+  _scheduleReconnectSettleCheck(runId, workerId, workerName) {
+    if (!runId) return;
+    this._clearReconnectSettleTimer(runId);
+    const settleSec = (RECONNECT_SETTLE_MS / 1000).toFixed(1).replace(/\.0$/, '');
+    this._appendRunLog(
+      runId,
+      `[Hub] Worker '${workerName || workerId}' reconnected idle after disconnect; waiting ${settleSec}s for buffered completion event...`
+    );
+    const timer = setTimeout(() => {
+      this.reconnectSettleTimers.delete(runId);
+      const freshRun = db.prepare('SELECT id, status FROM training_runs WHERE id = ?').get(runId);
+      if (!freshRun || freshRun.status !== 'running') {
+        this._clearPendingStop(runId);
+        return;
+      }
+      const errMsg = 'GPU worker restarted mid-run';
+      const now = Date.now();
+      db.prepare(
+        "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
+      ).run(errMsg, now, freshRun.id);
+      this._clearPendingStop(freshRun.id);
+      this._appendRunLog(freshRun.id, `[Hub] ${errMsg}.`);
+      this.broadcastToAll('run_update', {
+        runId: freshRun.id,
+        status: 'failed',
+        stopping: false,
+        errorMsg: errMsg,
+        finishedAt: now,
+      });
+      this.dispatchQueue();
+    }, RECONNECT_SETTLE_MS);
+    this.reconnectSettleTimers.set(runId, { timer, workerId });
   }
 
   _appendRunLog(runId, line) {
@@ -283,20 +330,10 @@ class WorkerHub {
               }
             }
           } else if (pending) {
-            // Worker came back fresh/idle (process actually restarted), fail the orphaned run cleanly
+            // Worker came back reporting idle: wait briefly before failing the run so the worker's
+            // reliable event queue can flush any buffered train_complete / train_stopped first!
             if (runRow && runRow.status === 'running') {
-              const errMsg = 'GPU worker restarted mid-run';
-              db.prepare(
-                "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
-              ).run(errMsg, Date.now(), runRow.id);
-              this._clearPendingStop(runRow.id);
-              this._appendRunLog(runRow.id, `[Hub] ${errMsg}.`);
-              this.broadcastToAll('run_update', {
-                runId: runRow.id,
-                status: 'failed',
-                stopping: false,
-                errorMsg: errMsg,
-              });
+              this._scheduleReconnectSettleCheck(runRow.id, workerId, msg.name || pending.workerName || workerId);
             } else {
               this._clearPendingStop(candidateRunId);
             }
@@ -515,12 +552,18 @@ class WorkerHub {
           return;
         }
         if (reqState.res && !reqState.res.writableEnded) {
+          const finishReason = String(msg.finishReason || 'stop');
+          const completionTokens = Number(msg.completionTokens || 0);
           const endPayload = {
             id: msg.requestId,
             object: 'chat.completion.chunk',
             created: Math.floor(Date.now() / 1000),
             model: reqState.modelId,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+            ...(completionTokens > 0 ? { usage: { completion_tokens: completionTokens } } : {}),
+            ...(typeof msg.effectiveLoraScale === 'number'
+              ? { edda_meta: { effectiveLoraScale: msg.effectiveLoraScale } }
+              : {}),
           };
           reqState.res.write(`data: ${JSON.stringify(endPayload)}\n\n`);
           reqState.res.write('data: [DONE]\n\n');
@@ -844,7 +887,7 @@ class WorkerHub {
 
         const now = Date.now();
         const errText = String(msg.error || 'Training failed');
-        if (run.status === 'stopped') {
+        if (run.status === 'stopped' || run.status === 'completed') {
           this._releaseWorkerForRun(worker, run.id);
           this.broadcastWorkersToAll();
           ackEvent();

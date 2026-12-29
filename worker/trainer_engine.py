@@ -8,7 +8,9 @@ Edda Pluggable Post-Training Engine — Strategy-based training framework suppor
 Extensible via @register_training_strategy("name") for future methods (e.g., GRPO / ORPO).
 """
 
+import difflib
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -848,6 +850,16 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
         log(
             f"[Warning] 已跳过 {dropped} 条因提示词本身超过 cutoffLen={cutoff_len} 而没有正文训练空间的样本。"
         )
+    if int(stats.get("dropped_malformed_roles", 0)) > 0:
+        log(
+            f"[Warning] 已拦截 {stats['dropped_malformed_roles']} 条角色结构异常的 SFT 样本（末尾非 assistant 或缺少 user 轮，防止把提示词/角色标记训进标签）。"
+        )
+    if int(stats.get("dropped_prompt_copy_label", 0)) > 0:
+        log(
+            f"[Warning] 已拦截 {stats['dropped_prompt_copy_label']} 条答案等于输入或以完整题干开头的拷贝脏样本。"
+        )
+    if int(stats.get("dropped_duplicate_samples", 0)) > 0:
+        log(f"[Dataset] 已自动去重 {stats['dropped_duplicate_samples']} 条重复样本（防止多文件合并导致回放泄漏进验证集）。")
 
     io_median = stats.get("io_4gram_overlap_median")
     io_p90 = stats.get("io_4gram_overlap_p90")
@@ -901,6 +913,9 @@ def _build_causal_datasets(
         "eos_preserved_on_trunc": 0,
         "dropped_prompt_too_long": 0,
         "dropped_severe_truncation": 0,
+        "dropped_malformed_roles": 0,
+        "dropped_prompt_copy_label": 0,
+        "dropped_duplicate_samples": 0,
         "prefix_realigned_count": 0,
         "think_template_auto_aligned": 0,
         "raw_lengths": [],
@@ -966,21 +981,43 @@ def _build_causal_datasets(
     else:
         sys_prompt_counts: Dict[str, int] = {}
         io_overlaps: List[float] = []
+        seen_sample_hashes: set = set()
+        strip_re = re.compile(r"[\s，。！？、；：“”‘’「」『』《》〈〉（）()【】\[\]—…·\-~`.,!?;:'\"<>\/\\|_+=@#$%^&*]+")
         for rec in records:
             msgs = _extract_sft_messages(rec, dataset_format)
             if not msgs:
                 continue
-            for m in msgs:
-                if m["role"] == "system" and m["content"].strip():
-                    sc = m["content"].strip()
-                    sys_prompt_counts[sc] = sys_prompt_counts.get(sc, 0) + 1
-                    break
-            last_asst_idx = max(i for i, m in enumerate(msgs) if m["role"] == "assistant")
+            # Strict SFT turn hygiene: final effective turn must be assistant AND must be preceded by at least one user turn
+            if msgs[-1]["role"] != "assistant" or not any(m["role"] == "user" for m in msgs[:-1]):
+                stats["dropped_malformed_roles"] += 1
+                continue
+            last_asst_idx = len(msgs) - 1
             last_asst_content = msgs[last_asst_idx]["content"]
             last_user_content = next(
                 (m["content"] for m in reversed(msgs[:last_asst_idx]) if m["role"] == "user"),
                 "",
             )
+            # Quarantine exact prompt-copy or full-prompt-prefix leakage labels
+            clean_u = strip_re.sub("", last_user_content)
+            clean_a = strip_re.sub("", last_asst_content)
+            if clean_u and clean_a and (
+                clean_a == clean_u or (len(clean_u) >= 24 and clean_a.startswith(clean_u))
+            ):
+                stats["dropped_prompt_copy_label"] += 1
+                continue
+
+            # Deduplicate exact normalized SFT pairs so merged datasets never leak duplicates into val_ds
+            dedup_key = hashlib.sha1(f"{clean_u}\n===\n{clean_a}".encode("utf-8")).hexdigest()
+            if dedup_key in seen_sample_hashes:
+                stats["dropped_duplicate_samples"] += 1
+                continue
+            seen_sample_hashes.add(dedup_key)
+
+            for m in msgs:
+                if m["role"] == "system" and m["content"].strip():
+                    sc = m["content"].strip()
+                    sys_prompt_counts[sc] = sys_prompt_counts.get(sc, 0) + 1
+                    break
             ov = _compute_io_4gram_overlap(last_user_content, last_asst_content)
             if ov is not None:
                 io_overlaps.append(ov)
@@ -1017,14 +1054,6 @@ def _build_causal_datasets(
             stats["raw_lengths"].append(len(raw_ids))
 
             orig_asst_tokens = max(1, len(raw_ids) - prompt_len)
-            if len(raw_ids) > cutoff_len and prompt_msgs:
-                kept_asst_budget = max(0, cutoff_len - prompt_len - 2)
-                # Drop samples where truncation would chop >15% of assistant prose so the model
-                # never trains on full prompt -> half-finished prose + premature EOS.
-                if kept_asst_budget < int(orig_asst_tokens * 0.85):
-                    stats["dropped_severe_truncation"] += 1
-                    continue
-
             min_body_len = (prompt_len + 4) if prompt_msgs else 8
             full_ids, was_trunc, eos_ok = _fit_sequence_with_eos(
                 raw_ids=raw_ids,
@@ -1035,13 +1064,19 @@ def _build_causal_datasets(
                 stop_ids=stop_ids,
                 preserve_chat_suffix=True,
             )
+            if not full_ids or len(full_ids) < 8 or (prompt_msgs and prompt_len >= len(full_ids)):
+                stats["dropped_prompt_too_long"] += 1
+                continue
+            # Check retained assistant token ratio AFTER sentence-boundary rollback (_snap_truncated_body)
+            # so samples losing >15% of their target prose never teach premature EOS.
+            kept_asst_tokens = max(0, len(full_ids) - prompt_len)
+            if was_trunc and prompt_msgs and kept_asst_tokens < int(orig_asst_tokens * 0.85):
+                stats["dropped_severe_truncation"] += 1
+                continue
             if was_trunc:
                 stats["truncated_count"] += 1
                 if eos_ok and full_ids:
                     stats["eos_preserved_on_trunc"] += 1
-            if not full_ids or len(full_ids) < 8 or (prompt_msgs and prompt_len >= len(full_ids)):
-                stats["dropped_prompt_too_long"] += 1
-                continue
 
             labels = [-100] * prompt_len + full_ids[prompt_len:] if prompt_msgs else list(full_ids)
             encoded.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
@@ -1164,6 +1199,9 @@ DEFAULT_CREATIVE_PROBE_SYSTEM = (
 _SCHEME_A_SYSTEM_MARKERS = (
     "压缩剧情逻辑草稿",
     "待文风改写的剧情逻辑初稿",
+    "不要照抄草稿原句",
+    "不要先概述或复述草稿",
+    "写到本场终点即停",
     "改写铁律",
     "100% 忠实保留草稿",
     "忠实保留草稿",
@@ -1236,6 +1274,88 @@ def _resolve_probe_system_prompt(
         return free_sys, "free_creative_override"
 
     return ds_sys, "dataset_system"
+
+
+def _measure_probe_copy_metrics(prompt_text: str, output_text: str) -> Dict[str, Any]:
+    """
+    Computes leading-prefix verbatim overlap and longest contiguous substring match anywhere
+    between the probe prompt/draft body and generated output (catches both start & mid-body copying).
+    """
+    body = str(prompt_text or "")
+    for marker in _SCHEME_A_PROMPT_MARKERS:
+        if marker in body:
+            body = body.split(marker, 1)[1]
+            break
+    strip_re = re.compile(r"[\s，。！？、；：“”‘’「」『』《》〈〉（）()【】\[\]—…·\-~`.,!?;:'\"<>\/\\|_+=@#$%^&*]+")
+    p = strip_re.sub("", body)
+    y = strip_re.sub("", str(output_text or ""))
+    if not p or not y:
+        return {
+            "draftLen": len(p),
+            "outputLen": len(y),
+            "prefixOverlap": 0,
+            "longestOverlap": 0,
+            "copyRatio": 0.0,
+            "copyAlert": False,
+        }
+    prefix = 0
+    lim = min(len(p), len(y))
+    while prefix < lim and p[prefix] == y[prefix]:
+        prefix += 1
+    longest = difflib.SequenceMatcher(None, p, y, autojunk=False).find_longest_match(0, len(p), 0, len(y)).size
+    copy_ratio = round(longest / max(1, len(p)), 3)
+    copy_alert = bool(
+        prefix >= 32
+        or longest >= 48
+        or (len(p) >= 40 and copy_ratio >= 0.55)
+    )
+    return {
+        "draftLen": len(p),
+        "outputLen": len(y),
+        "prefixOverlap": prefix,
+        "longestOverlap": longest,
+        "copyRatio": copy_ratio,
+        "copyAlert": copy_alert,
+    }
+
+
+def _budget_probe_user_prompt(tokenizer, system_text: str, user_text: str, max_prompt_tokens: int = 2048) -> str:
+    """
+    Trims user_text from the middle BEFORE rendering the chat template so right-truncation
+    can never chop off the assistant header (`<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n`).
+    """
+    rendered = _apply_chat(
+        tokenizer,
+        [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}],
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    if not callable(getattr(tokenizer, "encode", None)):
+        return rendered
+    ids = tokenizer.encode(rendered, add_special_tokens=False)
+    if len(ids) <= max_prompt_tokens:
+        return rendered
+
+    overhead_rendered = _apply_chat(
+        tokenizer,
+        [{"role": "system", "content": system_text}, {"role": "user", "content": ""}],
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    overhead_len = len(tokenizer.encode(overhead_rendered, add_special_tokens=False))
+    user_budget = max(64, max_prompt_tokens - overhead_len - 8)
+    user_ids = tokenizer.encode(user_text, add_special_tokens=False)
+    if len(user_ids) > user_budget:
+        head_keep = int(user_budget * 0.4)
+        tail_keep = max(16, user_budget - head_keep)
+        trimmed_ids = user_ids[:head_keep] + user_ids[-tail_keep:]
+        user_text = tokenizer.decode(trimmed_ids, skip_special_tokens=True)
+    return _apply_chat(
+        tokenizer,
+        [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}],
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
 
 
 class EddaTrainerCallback(TrainerCallback):
@@ -1376,31 +1496,42 @@ class EddaTrainerCallback(TrainerCallback):
             self._generate_sample(model, step)
         return control
 
-    def _generate_sample(self, model, step: int) -> None:
+    def _generate_sample(self, model, step: int, tag: str = "") -> Optional[Dict[str, Any]]:
         if self.stop_event.is_set() or self._is_discarding():
             self._log(f"[Sample] Skipped probe generation at step {step} because stop was requested.")
-            return
-        self._log(f"[Sample] Generating probe novel excerpt at step {step}...")
+            return None
+        label_suffix = f" ({tag})" if tag else ""
+        self._log(f"[Sample] Generating probe novel excerpt at step {step}{label_suffix}...")
         was_training = model.training
         prev_cache = getattr(model.config, "use_cache", False)
+        # Isolate RNG state so enabling/disabling probes never alters training randomness/gradients
+        py_rng_state = random.getstate()
+        torch_cpu_state = torch.get_rng_state() if callable(getattr(torch, "get_rng_state", None)) else None
+        torch_cuda_states = (
+            torch.cuda.get_rng_state_all()
+            if (
+                hasattr(torch, "cuda")
+                and callable(getattr(torch.cuda, "is_available", None))
+                and callable(getattr(torch.cuda, "get_rng_state_all", None))
+                and torch.cuda.is_available()
+            )
+            else None
+        )
         try:
             model.eval()
             model.config.use_cache = True
-            msgs = [
-                {
-                    "role": "system",
-                    "content": self.sample_system_prompt,
-                },
-                {"role": "user", "content": self.sample_prompt},
-            ]
-            prompt_text = _apply_chat(self.tokenizer, msgs, add_generation_prompt=True, enable_thinking=False)
-            inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=True, max_length=2048)
+            prompt_text = _budget_probe_user_prompt(
+                self.tokenizer, self.sample_system_prompt, self.sample_prompt, max_prompt_tokens=2048
+            )
+            inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=False)
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
+            max_new = 640
             gen_kwargs: Dict[str, Any] = {
-                "max_new_tokens": 640,
+                "max_new_tokens": max_new,
                 "do_sample": True,
                 "temperature": 0.78,
                 "top_p": 0.9,
+                "top_k": 0,
                 "pad_token_id": self.tokenizer.eos_token_id,
             }
             try:
@@ -1420,9 +1551,11 @@ class EddaTrainerCallback(TrainerCallback):
                 out_ids = model.generate(**inputs, **gen_kwargs)
             if self.stop_event.is_set() or self._is_discarding():
                 self._log(f"[Sample] Aborted probe generation at step {step} due to stop request.")
-                return
+                return None
             gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
+            finish_reason = "length" if len(gen_ids) >= max_new else "stop"
             text = self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+            copy_metrics = _measure_probe_copy_metrics(self.sample_prompt, text)
             self.emit(
                 {
                     "type": "train_sample",
@@ -1432,10 +1565,34 @@ class EddaTrainerCallback(TrainerCallback):
                     "output": text,
                 }
             )
-            self._log(f"[Sample] Probe excerpt recorded ({len(text)} chars).")
+            self._log(
+                f"[Sample][Gate] step={step}{label_suffix} | protocol={self.sample_protocol_mode} | "
+                f"chars={len(text)} | finish={finish_reason} | "
+                f"prefix_copy={copy_metrics['prefixOverlap']} | longest_copy={copy_metrics['longestOverlap']} "
+                f"({copy_metrics['copyRatio'] * 100:.1f}%)"
+            )
+            if copy_metrics["copyAlert"]:
+                self._log(
+                    f"[Sample][WARN] step={step}{label_suffix} 触发拷贝退化告警："
+                    f"开头连续重合 {copy_metrics['prefixOverlap']} 字，最长连续重合 {copy_metrics['longestOverlap']} 字！"
+                    f"仅凭 eval_loss 下降不能说明该权重可用，请对比更早步数检查点或降低 LoRA 强度复测。"
+                )
+            return copy_metrics
         except Exception as exc:
             self._log(f"[Sample] Probe generation skipped due to error: {exc}")
+            return None
         finally:
+            random.setstate(py_rng_state)
+            if torch_cpu_state is not None:
+                try:
+                    torch.set_rng_state(torch_cpu_state)
+                except Exception:
+                    pass
+            if torch_cuda_states is not None:
+                try:
+                    torch.cuda.set_rng_state_all(torch_cuda_states)
+                except Exception:
+                    pass
             model.config.use_cache = prev_cache
             if was_training:
                 model.train()
@@ -1470,6 +1627,7 @@ def _build_training_args(
     has_val: bool,
     is_full_ft: bool = False,
     is_sft: bool = True,
+    is_dpo: bool = False,
     default_lr: float = 2e-5,
     train_dataset_size: Optional[int] = None,
     log_fn: Optional[Callable[[str], None]] = None,
@@ -1542,6 +1700,9 @@ def _build_training_args(
 
     if neftune_alpha > 0 and "neftune_noise_alpha" in ta_sig:
         ta_kwargs["neftune_noise_alpha"] = neftune_alpha
+
+    if is_dpo and "label_names" in ta_sig:
+        ta_kwargs["label_names"] = ["chosen_labels", "rejected_labels"]
 
     if "gradient_checkpointing_kwargs" in ta_sig and grad_ckpt:
         ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
@@ -1780,6 +1941,12 @@ def _execute_strategy_core(
             )
 
         log(f"[Model] Loading base weights {base_model} ({resolved_base_model})...")
+        # Seed RNG deterministically BEFORE LoRA parameter initialization so runs are reproducible
+        random.seed(seed)
+        if hasattr(torch, "manual_seed"):
+            torch.manual_seed(seed)
+        if hasattr(torch, "cuda") and callable(getattr(torch.cuda, "is_available", None)) and torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
         model = load_pretrained_text_model(resolved_base_model, load_kwargs)
         model.config.use_cache = False
 
@@ -1869,6 +2036,7 @@ def _execute_strategy_core(
             has_val=val_ds is not None,
             is_full_ft=is_full_ft,
             is_sft=(train_method == "sft_lora"),
+            is_dpo=is_dpo,
             default_lr=default_lr,
             train_dataset_size=len(train_ds),
             log_fn=log,
@@ -1933,19 +2101,28 @@ def _execute_strategy_core(
                 "trainMethod": train_method,
             }
 
+        exported_weight_step = final_step
+        best_ckpt_name = None
         if using_best_ckpt and getattr(trainer.state, "best_model_checkpoint", None):
+            best_ckpt_name = Path(trainer.state.best_model_checkpoint).name
+            m_step = re.search(r"checkpoint-(\d+)", best_ckpt_name)
+            if m_step:
+                exported_weight_step = int(m_step.group(1))
             log(
-                f"[Save] 已自动回滚至验证集最优权重 {Path(trainer.state.best_model_checkpoint).name} "
-                f"(best eval_loss={trainer.state.best_metric:.4f})。"
+                f"[Save] 已自动回滚至验证集最优权重 {best_ckpt_name} "
+                f"(exported_step={exported_weight_step}, final_step={final_step}, best eval_loss={trainer.state.best_metric:.4f})。"
             )
 
+        # Always probe the actual exported weights when rollback changed steps or final step wasn't probed
+        rolled_back_to_earlier = bool(best_ckpt_name and exported_weight_step != final_step)
         if (
             sample_prompt.strip()
             and final_step > 0
-            and (sample_steps <= 0 or final_step % sample_steps != 0)
             and not stopped_now
+            and (rolled_back_to_earlier or sample_steps <= 0 or final_step % sample_steps != 0)
         ):
-            callback._generate_sample(model, final_step)
+            probe_tag = f"exported_best@{exported_weight_step}" if rolled_back_to_earlier else f"exported_final@{exported_weight_step}"
+            callback._generate_sample(model, exported_weight_step, tag=probe_tag)
 
         if _should_discard():
             log("[Save] Force-discard received before export; releasing GPU immediately.")
@@ -1968,9 +2145,9 @@ def _execute_strategy_core(
             model.save_pretrained(str(output_dir), safe_serialization=True)
             artifact_type = "lora"
             # Normalize base_model_name_or_path to the canonical logical ID (e.g. 'Qwen/Qwen3-14B')
-            # so other inference hosts do not fail on a training-host-specific local path.
+            # ONLY when not trained on top of a custom full-FT parent checkpoint.
             adapter_cfg_path = output_dir / "adapter_config.json"
-            if adapter_cfg_path.is_file():
+            if adapter_cfg_path.is_file() and not (resume_adapter_dir is not None and not resume_from_lora):
                 try:
                     cfg_data = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
                     if cfg_data.get("base_model_name_or_path") != base_model:
@@ -1996,6 +2173,27 @@ def _execute_strategy_core(
                     log(f"[Save] Saved compact {str(target_dt).replace('torch.', '')} adapter ({sf_path.stat().st_size / (1024 * 1024):.1f} MB).")
                 except Exception as cast_exc:
                     log(f"[Save] Kept original adapter dtype ({cast_exc}).")
+
+        # Write immutable training provenance metadata alongside weights
+        try:
+            meta_payload = {
+                "runId": run_id,
+                "baseModel": base_model,
+                "resolvedBaseModel": str(resolved_base_model),
+                "trainMethod": train_method,
+                "artifactType": artifact_type,
+                "parentAdapterName": resume_adapter_name or None,
+                "resumedFromFullFt": bool(resume_adapter_dir is not None and not resume_from_lora),
+                "finalStep": final_step,
+                "exportedWeightStep": exported_weight_step,
+                "bestCheckpoint": best_ckpt_name,
+                "seed": seed,
+            }
+            (output_dir / "edda_meta.json").write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
 
         return {
             "stopped": stopped_now,

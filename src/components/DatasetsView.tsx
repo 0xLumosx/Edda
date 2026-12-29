@@ -31,8 +31,15 @@ import type {
 } from '../types';
 
 interface DatasetsViewProps {
+  isActive?: boolean;
   currentUser: AuthUser;
   datasetsVersion: number;
+  onSynthActivityChange?: (info: {
+    active: boolean;
+    current: number;
+    total: number;
+    fileName: string;
+  }) => void;
   showToast: (msg: string) => void;
   onStartTrainingWithDataset: (datasetId: string) => void;
 }
@@ -249,8 +256,10 @@ function summarizeCleaningStats(list: DatasetCleaningStats[]): string | null {
 }
 
 export const DatasetsView: React.FC<DatasetsViewProps> = ({
+  isActive = true,
   currentUser,
   datasetsVersion,
+  onSynthActivityChange,
   showToast,
   onStartTrainingWithDataset,
 }) => {
@@ -301,6 +310,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [checkpoints, setCheckpoints] = useState<Record<string, SynthCheckpointInfo>>({});
   const [editorBrain, setEditorBrain] = useState<EditorBrainConfig | null>(null);
   const [synthTargets, setSynthTargets] = useState<DatasetItem[]>([]);
+  const [synthDrawerOpen, setSynthDrawerOpen] = useState(false);
   const [synthOutputName, setSynthOutputName] = useState('');
   const [synthNameSuffix, setSynthNameSuffix] = useState('-SFT');
   const [synthExtraTagsInput, setSynthExtraTagsInput] = useState('');
@@ -355,11 +365,57 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   }, [datasetsVersion]);
 
   useEffect(() => {
-    return () => {
-      synthStopRef.current = true;
-      synthAbortRef.current?.abort();
+    if (!onSynthActivityChange) return;
+    if (synthRunning) {
+      onSynthActivityChange({
+        active: true,
+        current: synthProgress?.current || 0,
+        total: synthProgress?.total || 0,
+        fileName: synthProgress?.fileName || synthTargets[0]?.name || '',
+      });
+      return;
+    }
+    const serverRunning = Object.values(checkpoints).find((c) => c.running);
+    if (serverRunning) {
+      onSynthActivityChange({
+        active: true,
+        current: serverRunning.completedCount || 0,
+        total: serverRunning.totalTarget || 0,
+        fileName: serverRunning.datasetName || '',
+      });
+      return;
+    }
+    onSynthActivityChange({ active: false, current: 0, total: 0, fileName: '' });
+  }, [synthRunning, synthProgress, synthTargets, checkpoints, onSynthActivityChange]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (synthDrawerOpen) {
+          setSynthDrawerOpen(false);
+          if (!synthRunning) setSynthTargets([]);
+        } else if (viewerDs) {
+          setViewerDs(null);
+        }
+      }
     };
-  }, []);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isActive, synthDrawerOpen, synthRunning, viewerDs]);
+
+  const hasServerRunningSynth = useMemo(
+    () => !synthRunning && Object.values(checkpoints).some((c) => c.running),
+    [synthRunning, checkpoints]
+  );
+
+  useEffect(() => {
+    if (!hasServerRunningSynth) return;
+    const timer = window.setInterval(() => {
+      loadDatasets(true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [hasServerRunningSynth]);
 
   useEffect(() => {
     api
@@ -468,7 +524,19 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
   };
 
+  const closeSynthDrawer = () => {
+    setSynthDrawerOpen(false);
+    if (!synthRunning) {
+      setSynthTargets([]);
+    }
+  };
+
   const openSynthesizer = (targets: DatasetItem | DatasetItem[]) => {
+    if (synthRunning) {
+      setSynthDrawerOpen(true);
+      showToast('当前已有 SFT 提炼任务在后台运行，已为你展开进度窗口');
+      return;
+    }
     const list = Array.isArray(targets) ? targets : [targets];
     const eligible = list.filter((d) => d.format === 'text_cpt');
     if (eligible.length === 0) {
@@ -476,6 +544,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       return;
     }
     setSynthTargets(eligible);
+    setSynthDrawerOpen(true);
     if (eligible.length === 1) {
       const ck = checkpoints[eligible[0].id];
       const defSuffix = synthMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
@@ -500,6 +569,16 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
     setSynthItemStatuses(initStatuses);
     synthStopRef.current = false;
+  };
+
+  const handleStopRemoteSynthesize = async (datasetId: string, datasetName: string) => {
+    try {
+      await api.stopSynthesizeSft(datasetId);
+      showToast(`已停止「${datasetName}」的后台提炼，已完成进度已落盘保存`);
+      await loadDatasets(true);
+    } catch (err: any) {
+      showToast(err?.message || '停止失败');
+    }
   };
 
   const handleStopSynthesize = () => {
@@ -682,8 +761,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
 
     if (failed.length > 0) {
-      setSynthError(failed.join('；'));
+      const errMsg = failed.join('；');
+      setSynthError(errMsg);
+      showToast(`SFT 提炼异常：${errMsg}`);
     } else if (!pausedAny && !synthStopRef.current) {
+      setSynthDrawerOpen(false);
       setSynthTargets([]);
       setSelectedIds([]);
     }
@@ -1483,6 +1565,58 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </span>
             </div>
 
+            {synthRunning && !synthDrawerOpen && (
+              <div className="ds-bg-synth-bar" role="status" aria-live="polite">
+                <div className="ds-bg-synth-main">
+                  <div className="ds-bg-synth-title-row">
+                    <span className="status-dot status-dot--streaming" />
+                    <span className="ds-bg-synth-title">
+                      后台正在提炼 SFT：
+                      {synthProgress?.fileTotal && synthProgress.fileTotal > 1
+                        ? `第 ${synthProgress.fileIndex}/${synthProgress.fileTotal} 份 · ${synthProgress.fileName}`
+                        : synthProgress?.fileName || synthTargets[0]?.name || '处理中'}
+                    </span>
+                    <span className="panel-meta mono tabular">
+                      {synthProgress?.current || 0} / {synthProgress?.total || 0}
+                      {synthProgress?.keptCount !== undefined
+                        ? ` · 保留 ${synthProgress.keptCount}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="progress-track" style={{ marginTop: 6 }}>
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            ((synthProgress?.current || 0) / Math.max(1, synthProgress?.total || 1)) * 100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="ds-bg-synth-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setSynthDrawerOpen(true)}
+                  >
+                    展开进度
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--ghost ds-danger-btn"
+                    onClick={handleStopSynthesize}
+                  >
+                    <Stop size={13} weight="fill" />
+                    <span>停止</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {allTeamTags.length > 0 && (
               <div className="tag-filter-bar" role="tablist" aria-label="按标签筛选数据集">
                 <button
@@ -1659,9 +1793,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                           {checkpoints[ds.id] && (
                             <span
                               className="model-tag model-tag--lora mono"
-                              title="已逐段落盘保存进度，点击继续提炼即可断点续传"
+                              title={
+                                checkpoints[ds.id].running
+                                  ? '服务端正在后台提炼并逐段落盘'
+                                  : '已逐段落盘保存进度，点击继续提炼即可断点续传'
+                              }
                             >
-                              断点 {checkpoints[ds.id].completedCount}/{checkpoints[ds.id].totalTarget}
+                              {checkpoints[ds.id].running ? '后台提炼中 ' : '断点 '}
+                              {checkpoints[ds.id].completedCount}/{checkpoints[ds.id].totalTarget}
                             </span>
                           )}
                         </button>
@@ -1685,15 +1824,33 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                             <DownloadSimple size={14} />
                           </a>
                           {ds.format === 'text_cpt' && (
-                            <button
-                              type="button"
-                              className="btn btn--ghost"
-                              onClick={() => openSynthesizer(ds)}
-                              title="反向提炼为主旨+角色卡+细纲→正文 SFT（支持逐段落盘断点续传）"
-                            >
-                              <MagicWand size={14} />
-                              <span>{checkpoints[ds.id] ? '继续提炼' : '提炼 SFT'}</span>
-                            </button>
+                            checkpoints[ds.id]?.running && !synthRunning ? (
+                              <button
+                                type="button"
+                                className="btn btn--ghost ds-danger-btn"
+                                onClick={() => handleStopRemoteSynthesize(ds.id, ds.name)}
+                                title="停止当前服务端后台提炼（已完成片段会保留断点）"
+                              >
+                                <Stop size={13} weight="fill" />
+                                <span>停止后台提炼</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn--ghost"
+                                onClick={() => openSynthesizer(ds)}
+                                title="反向提炼为主旨+角色卡+细纲→正文 SFT（支持关闭窗口后台运行与断点续传）"
+                              >
+                                <MagicWand size={14} />
+                                <span>
+                                  {synthRunning && synthTargets.some((t) => t.id === ds.id)
+                                    ? '查看进度'
+                                    : checkpoints[ds.id]
+                                      ? '继续提炼'
+                                      : '提炼 SFT'}
+                                </span>
+                              </button>
+                            )
                           )}
                           <button
                             type="button"
@@ -1860,11 +2017,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       )}
 
       {/* Slide-over Reverse-Outline Memory-Aligned SFT Synthesizer Drawer (Single & Batch) */}
-      {synthTargets.length > 0 && (
+      {synthDrawerOpen && synthTargets.length > 0 && (
         <>
           <div
             className="inspector-backdrop"
-            onClick={() => !synthRunning && setSynthTargets([])}
+            onClick={closeSynthDrawer}
             aria-hidden="true"
           />
           <aside className="inspector-drawer inspector-drawer--wide" aria-label="AI 反向提炼 SFT">
@@ -1883,15 +2040,28 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     : `源语料：${synthTargets[0].name}（${synthTargets[0].sampleCount} 段纯文本）`}
                 </span>
               </div>
-              <button
-                type="button"
-                className="icon-btn"
-                disabled={synthRunning}
-                onClick={() => setSynthTargets([])}
-                aria-label="关闭"
-              >
-                <X size={15} />
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {synthRunning && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost"
+                    style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                    onClick={closeSynthDrawer}
+                    title="收起窗口，提炼任务在后台继续运行不丢进度"
+                  >
+                    后台运行
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={closeSynthDrawer}
+                  aria-label={synthRunning ? '收起到后台' : '关闭'}
+                  title={synthRunning ? '收起到后台继续提炼' : '关闭窗口'}
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
 
             <p className="field-hint">

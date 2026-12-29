@@ -316,10 +316,17 @@ export function parseScenePlan(
     const valid = normalized.filter((b) => b.summary.length >= 10);
     if (valid.length === 0) return fallback;
 
+    // Ensure incomplete planner output never silently drops tail beats
+    const expectedCount = Math.max(1, beatCount);
+    const completed = [...valid];
+    while (completed.length < expectedCount && completed.length < fallback.beats.length) {
+      completed.push(fallback.beats[completed.length]);
+    }
+
     return {
       narrativePov: String(parsed?.narrativePov || fallback.narrativePov).trim(),
-      beats: valid.map((b, i) => ({ ...b, index: i + 1 })),
-      usedFallback: false,
+      beats: completed.map((b, i) => ({ ...b, index: i + 1 })),
+      usedFallback: completed.length !== valid.length,
     };
   } catch {
     return fallback;
@@ -407,22 +414,36 @@ export function buildSceneBeatMessages(opts: {
   ];
 }
 
-// ───────── Scheme A: Two-Stage Decoupled Writing Flow (Editor Brain Logic Draft -> LoRA Style Rewrite) ─────────
+// ───────── Scheme A: Two-Stage Decoupled Writing Flow (Editor Brain Dramatic Scene Script -> LoRA Style Realization) ─────────
 
 export const STYLE_REWRITE_SYSTEM_BASE =
-  '你是资深中文小说文风精修作家。请将给定的「压缩剧情逻辑草稿」展开并改写为目标文风的完整小说正文。\n' +
-  '改写铁律：\n' +
-  '1. 100% 忠实保留草稿中的全部人物、事件顺序、因果逻辑、数字参数与科学/设定推演步骤，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
-  '2. 严禁逐字照搬草稿原句！必须彻底重组句式与叙事节奏，补足贴合目标文风的现场画面、动作细节、冷峻质感与自然对话（将草稿中的间接转述还原为贴合人物性格的现场对白），成稿篇幅通常为草稿的 1.6～2.4 倍。\n' +
-  '3. 直接输出改写后的小说正文，不要写标题、开场白或解释，自然段落之间用空行分隔，严禁重复情节或复读句子。';
+  '从现场动作、环境或人物对白直接起笔，写成目标文风的中文小说正文。\n' +
+  '不要先概述或复述草稿，不要照抄草稿原句，不要写标题或解释。\n' +
+  '保持草稿中的人物、事件顺序、关键数值与因果关系，把潜台词与情绪张力融进具体细节与对白里，写到本场终点即停，自然段之间用空行分隔。';
 
 export function inferNarrativePovFromText(text: string): string {
   const s = String(text || '');
-  if (/第一人称/.test(s) && !/禁止.*第一人称|严禁.*第一人称/.test(s)) return '第一人称';
-  if (/第二人称/.test(s) && !/禁止.*第二人称|严禁.*第二人称/.test(s)) return '第二人称';
+  // Strip negated POV mentions before checking positive explicit POV directives
+  const negFirstRe = /(?:禁止|严禁|不要|请勿|勿用|勿|不用|不得|别|避免|切忌|非|不可)(?:使用|采用|切换(?:为|到)?)?[^\n，。；;]{0,6}第一人称/g;
+  const negSecondRe = /(?:禁止|严禁|不要|请勿|勿用|勿|不用|不得|别|避免|切忌|非|不可)(?:使用|采用|切换(?:为|到)?)?[^\n，。；;]{0,6}第二人称/g;
+  const negThirdRe = /(?:禁止|严禁|不要|请勿|勿用|勿|不用|不得|别|避免|切忌|非|不可)(?:使用|采用|切换(?:为|到)?)?[^\n，。；;]{0,6}第三人称/g;
+
+  const cleanedDirective = s
+    .replace(negFirstRe, '')
+    .replace(negSecondRe, '')
+    .replace(negThirdRe, '');
+
+  const wantsThird = /第三人称/.test(cleanedDirective);
+  const wantsFirst = /第一人称/.test(cleanedDirective);
+  const wantsSecond = /第二人称/.test(cleanedDirective);
+
+  if (wantsThird && !wantsFirst) return '第三人称';
+  if (wantsFirst && !wantsThird) return '第一人称';
+  if (wantsSecond && !wantsThird && !wantsFirst) return '第二人称';
+
   const stripped = s.replace(/“[^”\n]*”|"[^"\n]*"|「[^」\n]*」/g, '');
   const compactLen = stripped.replace(/\s+/g, '').length;
-  if (compactLen >= 80) {
+  if (compactLen >= 80 && !negFirstRe.test(s)) {
     const firstHits = (stripped.match(/我/g) || []).length;
     if (firstHits >= 4 && (firstHits * 100) / compactLen >= 0.5) return '第一人称';
   }
@@ -440,13 +461,14 @@ export function buildLogicDraftMessages(opts: {
   prevEnding?: string;
   existingContent?: string;
 }): ChatMsg[] {
-  const compactDraftTarget = Math.max(300, Math.round(opts.targetWords * 0.5));
+  const compactDraftTarget = Math.max(300, Math.min(1800, Math.round(opts.targetWords * 0.48)));
   const sysParts = [
-    '你是资深中文长篇小说编剧与科学逻辑架构师。请严格依据给定的记忆锚点、物理/世界观硬公理、角色性格底线、信息差矩阵与伏笔状态机，写出一份紧凑、客观平实、因果严密的「压缩剧情逻辑草稿」（后续将由微调文风模型展开精修至约 2 倍篇幅的正文）。',
-    '重要原则：\n' +
-      '1. 优先保证事件因果链严谨、硬设定/物理推演与数字参数自洽、人物不 OOC、严格遵守「不知情」信息差禁区与伏笔推进。\n' +
-      '2. 采用紧凑干瘪的客观事实叙述（字数控制在最终正文的 45%–55%），人物对话用间接转述交代核心意思与情绪立场即可，严禁堆砌华丽修辞、比喻渲染、抒情套话或原地复读。\n' +
-      '3. 每个自然段推进一个清晰的事件/推演节点，段落之间用空行分隔，不要写章节标题或幕标题。',
+    '你是资深中文小说剧作编剧与硬设定逻辑架构师。你的任务不是写平淡的值班工作日志，而是依据给定记忆锚点、物理/世界观公理、人物性格底线与信息差矩阵，写出有戏剧冲突、潜台词与思想张力的「单场戏剧分镜草稿」（随后将由文风模型直接展开为约 2 倍篇幅的完整小说正文）。',
+    '核心创作准则：\n' +
+      '1. 聚焦高密度单场戏：每次只写 1–2 个连续紧绷的现场，严禁写「上午八点→中午→下午」跨时段流水账或走流程式汇报。\n' +
+      '2. 必须立住内涵与张力：明确写出本场的认知冲击/核心困境、人物真实动机与未说出口的潜台词反差、至少一个不可逆的抉择或代价，以及能承载主题的硬核物理/器物落点。\n' +
+      '3. 严格区分信息边界：明确标注谁看见了什么、谁只是猜测、谁尚不知情，严禁把某个角色的推断写成全知事实；保留全部关键数字、单位、参照系与因果链。\n' +
+      '4. 用紧凑平实的剧作叙述写清每步动作变化与对话真实意图（字数控制在约最终正文的 45%–55%），不堆空洞套话，不写章节标题或说明，在明确的戏剧停笔画面收束。',
     opts.compiledMemoryText ? `\n【本场精准编译记忆锚点】\n${opts.compiledMemoryText}` : '',
   ].filter(Boolean);
 
@@ -459,15 +481,19 @@ export function buildLogicDraftMessages(opts: {
   const userParts = [heading];
   if (opts.mode === 'continue' && opts.existingContent?.trim()) {
     userParts.push(
-      `【已写正文末尾（请紧接最后一句继续往下推演，严禁重复已写情节）】\n${buildContinueAssistantContext(opts.existingContent, 1400)}`
+      `【已写正文末尾（以下情节已经发生，严禁重演或重复汇报；请直接从最后一句之后推进尚未发生的新冲突与新后果）】\n${buildContinueAssistantContext(opts.existingContent, 1600)}`
     );
-  } else if (!opts.isShort && opts.prevEnding?.trim()) {
-    userParts.push(`【上一章末尾衔接片段】\n${opts.prevEnding.trim().slice(-1000)}`);
+    userParts.push(
+      `【后续推进要求（请对照已写末尾，只写尚未写到的下一场核心推进，输出约 ${compactDraftTarget} 字的戏剧分镜草稿，最终将展开至约 ${opts.targetWords} 字）】\n${opts.userPrompt.trim() || '紧接上文停笔瞬间推进下一个不可逆的冲突转折。'}`
+    );
+  } else {
+    if (!opts.isShort && opts.prevEnding?.trim()) {
+      userParts.push(`【上一章末尾衔接片段】\n${opts.prevEnding.trim().slice(-1000)}`);
+    }
+    userParts.push(
+      `【本场剧情要求（最终成稿目标约 ${opts.targetWords} 字，请先输出约 ${compactDraftTarget} 字的高张力戏剧分镜草稿）】\n${opts.userPrompt.trim() || '顺接前文自然推进下一场核心冲突。'}`
+    );
   }
-
-  userParts.push(
-    `【本场剧情细纲与推进指令（最终成稿目标约 ${opts.targetWords} 字，请先输出约 ${compactDraftTarget} 字的紧凑剧情逻辑草稿）】\n${opts.userPrompt.trim() || '顺接前文自然推进下一场核心冲突。'}`
-  );
 
   return [
     { role: 'system', content: sysParts.join('\n\n') },
@@ -475,12 +501,32 @@ export function buildLogicDraftMessages(opts: {
   ];
 }
 
+function splitLongParagraphBySentences(para: string, maxChars: number): string[] {
+  const trimmed = String(para || '').trim();
+  if (trimmed.length <= maxChars) return trimmed ? [trimmed] : [];
+  const sentences = trimmed.match(/[^。！？!?]+[。！？!?]+[”’」』）)]*|[^。！？!?]+$/g) || [trimmed];
+  const parts: string[] = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (buf && buf.length + s.length > maxChars) {
+      parts.push(buf.trim());
+      buf = s;
+    } else {
+      buf += s;
+    }
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  return parts;
+}
+
 export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 500): string[] {
   const cleaned = String(draftText || '').replace(/\r\n?/g, '\n').trim();
   if (!cleaned) return [];
-  if (cleaned.length <= targetChunkChars * 1.35) return [cleaned];
+  const hardMax = Math.max(targetChunkChars, Math.round(targetChunkChars * 1.35));
+  if (cleaned.length <= hardMax) return [cleaned];
 
-  const paras = cleaned.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const rawParas = cleaned.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const paras = rawParas.flatMap((p) => (p.length > hardMax ? splitLongParagraphBySentences(p, targetChunkChars) : [p]));
   const chunks: string[] = [];
   let buf = '';
 
@@ -493,7 +539,7 @@ export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 
     }
   }
   if (buf.trim()) {
-    if (chunks.length > 0 && buf.trim().length < 240 && chunks[chunks.length - 1].length + buf.trim().length + 2 <= targetChunkChars * 1.45) {
+    if (chunks.length > 0 && buf.trim().length < 220 && chunks[chunks.length - 1].length + buf.trim().length + 2 <= Math.round(targetChunkChars * 1.45)) {
       chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}\n\n${buf.trim()}`;
     } else {
       chunks.push(buf.trim());

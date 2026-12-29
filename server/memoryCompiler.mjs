@@ -65,11 +65,53 @@ function tokenizeChineseAndLatin(text) {
   return tokens;
 }
 
+function normalizeExactMemoryKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·\-—_:：()（）【】[\]「」『』《》"']+/g, '');
+}
+
+function splitLongParagraphForMemory(para, maxChars) {
+  if (para.length <= maxChars) return [para];
+  const sentences = para.split(/(?<=[。！？；!?;…])/).map((s) => s.trim()).filter(Boolean);
+  if (sentences.length <= 1) {
+    const pieces = [];
+    for (let i = 0; i < para.length; i += maxChars) {
+      pieces.push(para.slice(i, i + maxChars));
+    }
+    return pieces;
+  }
+  const out = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (s.length > maxChars) {
+      if (buf) {
+        out.push(buf);
+        buf = '';
+      }
+      for (let i = 0; i < s.length; i += maxChars) {
+        out.push(s.slice(i, i + maxChars));
+      }
+      continue;
+    }
+    if (buf && buf.length + s.length > maxChars) {
+      out.push(buf);
+      buf = s;
+    } else {
+      buf += s;
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
 function splitProseIntoMemoryBlocks(content, maxChars = 480) {
   const paras = String(content || '')
     .split(/\n+/)
     .map((p) => p.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .flatMap((p) => splitLongParagraphForMemory(p, maxChars));
   const blocks = [];
   let buf = '';
   for (const p of paras) {
@@ -82,6 +124,117 @@ function splitProseIntoMemoryBlocks(content, maxChars = 480) {
   }
   if (buf) blocks.push(buf);
   return blocks.filter((b) => b.length >= 30);
+}
+
+function normalizeLearnedEvents(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const ev of raw) {
+    const name = String(ev?.name || '').trim();
+    const chapterNumber = Math.max(0, Number(ev?.chapterNumber) || 0);
+    const status = ['known', 'unaware', 'misled'].includes(ev?.status) ? ev.status : 'known';
+    if (!name) continue;
+    out.push({ name, chapterNumber, status });
+  }
+  out.sort((a, b) => a.chapterNumber - b.chapterNumber);
+  return out;
+}
+
+function evaluateEpistemicEventsAtChapter(events, maxChapter = Infinity) {
+  const stateByChar = new Map();
+  const ordered = normalizeLearnedEvents(events);
+  for (const ev of ordered) {
+    if (ev.chapterNumber > maxChapter) continue;
+    // Once a character learns a secret (known), earlier unaware is superseded; explicit later event wins
+    const prev = stateByChar.get(ev.name);
+    if (prev === 'known' && ev.status !== 'known') continue;
+    stateByChar.set(ev.name, ev.status);
+  }
+  const knownBy = [];
+  const unknownBy = [];
+  for (const [name, st] of stateByChar.entries()) {
+    if (st === 'known') knownBy.push(name);
+    else unknownBy.push(name);
+  }
+  return { knownBy, unknownBy };
+}
+
+export function resolveCharacterCardAtChapter(card, curNum) {
+  const history = Array.isArray(card?.stateHistory)
+    ? card.stateHistory
+        .filter((h) => h && Number.isFinite(Number(h.chapterNumber)))
+        .map((h) => ({
+          chapterNumber: Number(h.chapterNumber),
+          state: String(h.state || '').trim(),
+          relationships: typeof h.relationships === 'string' ? h.relationships.trim() : undefined,
+        }))
+        .sort((a, b) => a.chapterNumber - b.chapterNumber)
+    : [];
+
+  if (history.length === 0) {
+    return {
+      ...card,
+      currentState: String(card?.currentState || '').trim(),
+      relationships: String(card?.relationships || '').trim(),
+    };
+  }
+
+  let resolvedState = '';
+  let resolvedRel = '';
+  for (const entry of history) {
+    if (entry.chapterNumber > curNum) break;
+    if (entry.state) resolvedState = entry.state;
+    if (entry.relationships !== undefined && entry.relationships !== '') {
+      resolvedRel = entry.relationships;
+    }
+  }
+  return {
+    ...card,
+    currentState: resolvedState,
+    relationships: resolvedRel,
+  };
+}
+
+export function resolveEpistemicFactAtChapter(fact, curNum) {
+  if (!fact || fact.status === 'obsolete') return null;
+  if (Number(fact.introducedChapter || 1) > curNum) return null;
+
+  const events = normalizeLearnedEvents(fact.learnedEvents);
+  if (events.length === 0) {
+    return {
+      ...fact,
+      knownBy: normalizeList(fact.knownBy),
+      unknownBy: normalizeList(fact.unknownBy),
+      effectiveStatus: fact.status || 'active',
+    };
+  }
+  const { knownBy, unknownBy } = evaluateEpistemicEventsAtChapter(events, curNum);
+  const effectiveStatus = unknownBy.length > 0 ? 'active' : fact.status || 'public';
+  return {
+    ...fact,
+    knownBy,
+    unknownBy,
+    effectiveStatus,
+  };
+}
+
+export function resolveForeshadowingAtChapter(item, curNum) {
+  if (!item || item.status === 'dropped') return null;
+  const planted = Math.max(1, Number(item.plantedChapter) || 1);
+  if (planted > curNum) return null;
+  let effectiveStatus = item.status || 'open';
+  let resolvedChapter = item.resolvedChapter != null ? Number(item.resolvedChapter) : null;
+  if (effectiveStatus === 'resolved' && resolvedChapter != null && resolvedChapter > curNum) {
+    // Resolved in a FUTURE chapter — still open at curNum!
+    effectiveStatus = 'open';
+    resolvedChapter = null;
+  }
+  return {
+    ...item,
+    plantedChapter: planted,
+    status: effectiveStatus,
+    resolvedChapter,
+  };
 }
 
 // ───────── Optional OpenAI-Compatible Embedding Client ─────────
@@ -176,6 +329,7 @@ export function mapEpistemicRow(r) {
     introducedChapter: Number(r.introduced_chapter || 1),
     knownBy: safeJson(r.known_by_json || '[]', []),
     unknownBy: safeJson(r.unknown_by_json || '[]', []),
+    learnedEvents: normalizeLearnedEvents(safeJson(r.learned_events_json || '[]', [])),
     status: r.status || 'active',
     updatedAt: Number(r.updated_at || 0),
   };
@@ -185,12 +339,14 @@ export function mapTimelineRow(r) {
   return {
     id: r.id,
     novelId: r.novel_id,
+    chapterId: r.chapter_id || '',
     chapterNumber: Number(r.chapter_number || 1),
     storyTime: r.story_time || '',
     location: r.location || '',
     summary: r.summary || '',
     involvedChars: safeJson(r.involved_chars_json || '[]', []),
     keyItems: safeJson(r.key_items_json || '[]', []),
+    source: r.source === 'manual' ? 'manual' : 'auto',
     createdAt: Number(r.created_at || 0),
   };
 }
@@ -286,25 +442,44 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
   }
 
   if (Array.isArray(payload.epistemicFacts)) {
+    const prevRows = db
+      .prepare('SELECT id, learned_events_json FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
+      .all(novelId, userId);
+    const prevEventsById = new Map(prevRows.map((r) => [r.id, normalizeLearnedEvents(safeJson(r.learned_events_json || '[]', []))]));
+
     db.prepare('DELETE FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?').run(novelId, userId);
     const ins = db.prepare(
       `INSERT INTO novel_epistemic_facts
-       (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const item of payload.epistemicFacts) {
       const factKey = String(item?.factKey || '').trim();
       const factSummary = String(item?.factSummary || '').trim();
       if (!factKey && !factSummary) continue;
+      const rowId = String(item?.id || `epi_${crypto.randomBytes(5).toString('hex')}`);
+      const introChap = Math.max(1, Number(item?.introducedChapter) || 1);
+      const known = normalizeList(item?.knownBy);
+      const unknown = normalizeList(item?.unknownBy).filter((n) => !known.includes(n));
+      let events = Array.isArray(item?.learnedEvents)
+        ? normalizeLearnedEvents(item.learnedEvents)
+        : prevEventsById.get(rowId) || [];
+      if (events.length === 0 && (known.length > 0 || unknown.length > 0)) {
+        events = [
+          ...known.map((name) => ({ name, chapterNumber: introChap, status: 'known' })),
+          ...unknown.map((name) => ({ name, chapterNumber: introChap, status: 'unaware' })),
+        ];
+      }
       ins.run(
-        String(item?.id || `epi_${crypto.randomBytes(5).toString('hex')}`),
+        rowId,
         novelId,
         userId,
         factKey || factSummary.slice(0, 18),
         factSummary,
-        Math.max(1, Number(item?.introducedChapter) || 1),
-        JSON.stringify(normalizeList(item?.knownBy)),
-        JSON.stringify(normalizeList(item?.unknownBy)),
+        introChap,
+        JSON.stringify(known),
+        JSON.stringify(unknown),
+        JSON.stringify(events),
         ['active', 'public', 'obsolete'].includes(item?.status) ? item.status : 'active',
         now
       );
@@ -315,8 +490,8 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
     db.prepare('DELETE FROM novel_timeline_events WHERE novel_id = ? AND user_id = ?').run(novelId, userId);
     const ins = db.prepare(
       `INSERT INTO novel_timeline_events
-       (id, novel_id, user_id, chapter_number, story_time, location, summary, involved_chars_json, key_items_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, novel_id, user_id, chapter_id, chapter_number, story_time, location, summary, involved_chars_json, key_items_json, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const item of payload.timelineEvents) {
       const summary = String(item?.summary || '').trim();
@@ -325,12 +500,14 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
         String(item?.id || `tl_${crypto.randomBytes(5).toString('hex')}`),
         novelId,
         userId,
+        String(item?.chapterId || '').trim(),
         Math.max(1, Number(item?.chapterNumber) || 1),
         String(item?.storyTime || '').trim(),
         String(item?.location || '').trim(),
         summary,
         JSON.stringify(normalizeList(item?.involvedChars)),
         JSON.stringify(normalizeList(item?.keyItems)),
+        item?.source === 'auto' ? 'auto' : 'manual',
         Number(item?.createdAt) || now
       );
     }
@@ -343,19 +520,42 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
 
 export async function indexChapterMemoryChunks({ novelId, userId, chapter, characterNames = [] }) {
   if (!chapter?.id) return { indexed: 0, embedded: 0 };
+
+  const currentChapterRow = db
+    .prepare('SELECT content_version, number, title FROM chapters WHERE id = ? AND user_id = ?')
+    .get(chapter.id, userId);
+  if (!currentChapterRow) return { indexed: 0, embedded: 0, staleSkipped: true };
+
+  const expectedContentVersion =
+    chapter.contentVersion !== undefined
+      ? Number(chapter.contentVersion)
+      : Number(currentChapterRow.content_version || 1);
+  if (Number(currentChapterRow.content_version || 1) !== expectedContentVersion) {
+    return { indexed: 0, embedded: 0, staleSkipped: true };
+  }
+
   const content = String(chapter.content || '').trim();
   if (!content) {
     db.prepare('DELETE FROM novel_memory_chunks WHERE chapter_id = ? AND user_id = ?').run(chapter.id, userId);
     return { indexed: 0, embedded: 0 };
   }
 
+  const embCfg = getEmbeddingConfigForServer();
+  const activeEmbeddingModel = embCfg.ready ? embCfg.model : '';
   const blocks = splitProseIntoMemoryBlocks(content, 480);
   const existingRows = db
-    .prepare('SELECT chunk_index, content_hash, embedding_json FROM novel_memory_chunks WHERE chapter_id = ? AND user_id = ?')
+    .prepare(
+      'SELECT chunk_index, content_hash, embedding_json, embedding_model, chunk_version FROM novel_memory_chunks WHERE chapter_id = ? AND user_id = ?'
+    )
     .all(chapter.id, userId);
   const existingByHash = new Map();
   for (const r of existingRows) {
-    if (r.content_hash && r.embedding_json) {
+    if (
+      r.content_hash &&
+      r.embedding_json &&
+      Number(r.chunk_version || 1) >= 2 &&
+      String(r.embedding_model || '') === activeEmbeddingModel
+    ) {
       existingByHash.set(r.content_hash, r.embedding_json);
     }
   }
@@ -365,8 +565,8 @@ export async function indexChapterMemoryChunks({ novelId, userId, chapter, chara
   const prepared = blocks.map((text, idx) => {
     const hash = sha1(text);
     const entities = characterNames.filter((n) => n.length >= 2 && text.includes(n));
-    const cachedEmb = existingByHash.get(hash) || '';
-    if (!cachedEmb) {
+    const cachedEmb = activeEmbeddingModel ? existingByHash.get(hash) || '' : '';
+    if (activeEmbeddingModel && !cachedEmb) {
       needsEmbedIdx.push(idx);
       needsEmbedTexts.push(text);
     }
@@ -388,28 +588,46 @@ export async function indexChapterMemoryChunks({ novelId, userId, chapter, chara
     }
   }
 
+  // CAS re-check: abort if a newer chapter edit landed while embeddings were in flight
+  const latestRow = db
+    .prepare('SELECT content_version, number, title FROM chapters WHERE id = ? AND user_id = ?')
+    .get(chapter.id, userId);
+  if (!latestRow || Number(latestRow.content_version || 1) !== expectedContentVersion) {
+    return { indexed: 0, embedded: 0, staleSkipped: true };
+  }
+
   const now = Date.now();
-  db.prepare('DELETE FROM novel_memory_chunks WHERE chapter_id = ? AND user_id = ?').run(chapter.id, userId);
   const ins = db.prepare(
     `INSERT INTO novel_memory_chunks
-     (id, novel_id, user_id, chapter_id, chapter_number, chapter_title, chunk_index, content, entities_json, embedding_json, content_hash, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, novel_id, user_id, chapter_id, chapter_number, chapter_title, chunk_index, content, entities_json, embedding_json, content_hash, chunk_version, embedding_model, content_version, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
-  for (const item of prepared) {
-    ins.run(
-      `chk_${chapter.id}_${item.idx}`,
-      novelId,
-      userId,
-      chapter.id,
-      Number(chapter.number || 1),
-      String(chapter.title || ''),
-      item.idx,
-      item.text,
-      JSON.stringify(item.entities),
-      item.embeddingJson,
-      item.hash,
-      now
-    );
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM novel_memory_chunks WHERE chapter_id = ? AND user_id = ?').run(chapter.id, userId);
+    for (const item of prepared) {
+      ins.run(
+        `chk_${chapter.id}_${item.idx}`,
+        novelId,
+        userId,
+        chapter.id,
+        Number(latestRow.number || chapter.number || 1),
+        String(latestRow.title || chapter.title || ''),
+        item.idx,
+        item.text,
+        JSON.stringify(item.entities),
+        item.embeddingJson,
+        item.hash,
+        2,
+        item.embeddingJson ? activeEmbeddingModel : '',
+        expectedContentVersion,
+        now
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 
   return { indexed: prepared.length, embedded: newlyEmbedded };
@@ -605,9 +823,13 @@ export async function compileSceneContext({
   const curNum = Math.max(1, Number(currentChapterNumber) || 1);
   const memoryBundle = getNovelMemoryBundle(novel.id, userId);
 
-  const characterCards = safeJson(novel.character_cards_json || '[]', []).filter((c) => String(c?.name || '').trim());
+  const rawCharacterCards = safeJson(novel.character_cards_json || '[]', []).filter((c) => String(c?.name || '').trim());
+  const characterCards = rawCharacterCards.map((c) => resolveCharacterCardAtChapter(c, curNum));
   const roadmap = safeJson(novel.roadmap_json || '[]', []).sort((a, b) => a.chapterNumber - b.chapterNumber);
-  const fsItems = safeJson(novel.foreshadowing_json || '[]', []).filter((f) => String(f?.title || '').trim());
+  const fsItems = safeJson(novel.foreshadowing_json || '[]', [])
+    .filter((f) => String(f?.title || '').trim())
+    .map((f) => resolveForeshadowingAtChapter(f, curNum))
+    .filter(Boolean);
 
   const curRoad = roadmap.find((r) => r.chapterNumber === curNum);
   const nextRoad = roadmap.find((r) => r.chapterNumber === curNum + 1);
@@ -635,29 +857,17 @@ export async function compileSceneContext({
       prunedCharacterNames.push(name);
     }
   }
-  // If user didn't mention any card names yet, keep top-2 protagonists so voice doesn't vanish
   if (activeCards.length === 0 && characterCards.length > 0) {
     activeCards.push(...characterCards.slice(0, 2));
     prunedCharacterNames.splice(0, Math.min(2, prunedCharacterNames.length));
   }
   const activeCharNames = activeCards.map((c) => String(c.name || '').trim());
 
-  const sections = [];
-  const manifestLayers = [];
-  let usedChars = 0;
+  const truncatedLayers = [];
+  const droppedConstraints = [];
 
-  const pushLayer = (id, label, bodyText, maxCap) => {
-    const remaining = totalBudget - usedChars;
-    if (remaining < 40) return;
-    const cap = Math.min(maxCap, remaining);
-    const trimmed = trimToBudget(bodyText, cap);
-    if (!trimmed) return;
-    sections.push(trimmed);
-    usedChars += trimmed.length + 2;
-    manifestLayers.push({ id, label, chars: trimmed.length, cap });
-  };
-
-  // ── L0: Immutable Canon & Hard Physics/World Rules (~24% budget) ──
+  // ── Build Tier 1 (Guaranteed Hard Constraints) candidates ──
+  // 1) L0: Theme + ALL locked canon rules FIRST, then top unlocked rules + concise world_setting
   const l0Lines = [];
   if (novel.theme?.trim()) {
     const finaleHint =
@@ -666,91 +876,81 @@ export async function compileSceneContext({
         : '';
     l0Lines.push(`主旨底线：${novel.theme.trim()}${finaleHint}`);
   }
-  if (novel.world_setting?.trim()) {
-    l0Lines.push(`世界基调：${trimToBudget(novel.world_setting.trim(), 160)}`);
-  }
-
-  // Rank hard canon rules by keyword match + priority
-  const rankedRules = memoryBundle.canonRules
-    .map((rule) => {
-      const kws = normalizeList(rule.keywords);
-      let rel = rule.priority * 0.5 + (rule.isLocked ? 1.5 : 0);
-      if (probeCorpus.includes(rule.title)) rel += 4;
-      for (const kw of kws) {
-        if (kw.length >= 2 && probeCorpus.includes(kw)) rel += 3;
-      }
-      return { rule, rel };
-    })
-    .sort((a, b) => b.rel - a.rel);
-
-  const selectedRules = rankedRules.slice(0, 5).map((x) => x.rule);
-  if (selectedRules.length > 0) {
-    const catLabels = {
-      theme: '主旨',
-      physics: '物理公理',
-      world_law: '世界铁律',
-      tech_spec: '技术边界',
-      taboo: '叙事红线',
-    };
-    for (const r of selectedRules) {
-      l0Lines.push(`- [${catLabels[r.category] || '铁律'}] ${r.title}：${r.content}`);
+  const catLabels = {
+    theme: '主旨',
+    physics: '物理公理',
+    world_law: '世界铁律',
+    tech_spec: '技术边界',
+    taboo: '叙事红线',
+  };
+  const scoreRule = (rule) => {
+    const kws = normalizeList(rule.keywords);
+    let rel = rule.priority * 0.5 + (rule.isLocked ? 10 : 0);
+    if (probeCorpus.includes(rule.title)) rel += 4;
+    for (const kw of kws) {
+      if (kw.length >= 2 && probeCorpus.includes(kw)) rel += 3;
     }
+    return rel;
+  };
+  const lockedRules = memoryBundle.canonRules
+    .filter((r) => r.isLocked)
+    .sort((a, b) => scoreRule(b) - scoreRule(a));
+  const unlockedRules = memoryBundle.canonRules
+    .filter((r) => !r.isLocked)
+    .sort((a, b) => scoreRule(b) - scoreRule(a));
+  const selectedRules = [...lockedRules, ...unlockedRules.slice(0, Math.max(2, 6 - lockedRules.length))];
+  for (const r of selectedRules) {
+    l0Lines.push(`- [${catLabels[r.category] || '铁律'}${r.isLocked ? '·锁' : ''}] ${r.title}：${r.content}`);
   }
-  if (l0Lines.length > 0) {
-    pushLayer('L0_canon', 'L0 主旨与硬设定公理', `【L0 全书主旨与不可违背硬规则】\n${l0Lines.join('\n')}`, Math.round(totalBudget * 0.25));
+  if (novel.world_setting?.trim()) {
+    l0Lines.push(`世界基调：${trimToBudget(novel.world_setting.trim(), 150)}`);
   }
 
-  // ── L1: Hierarchical Macro Arc + Current Chapter Roadmap (~16% budget) ──
+  // 2) L1: Macro Arc + Current Chapter Goal & Forbidden Redlines
   const l1Lines = [];
   const curArc = memoryBundle.arcs.find((a) => curNum >= a.startChapter && curNum <= a.endChapter);
+  if (curRoad?.forbidden?.trim()) l1Lines.push(`本章禁区（严禁提前揭露或违背）：${curRoad.forbidden.trim()}`);
+  if (curRoad?.goal?.trim()) l1Lines.push(`本章（第${curNum}章）核心目标：${curRoad.goal.trim()}`);
   if (curArc) {
     l1Lines.push(`当前卷/幕（第${curArc.arcNumber}幕·${curArc.title || `第${curArc.startChapter}-${curArc.endChapter}章`}）：${curArc.goal || curArc.summary}`);
   }
-  if (curRoad?.goal?.trim()) l1Lines.push(`本章（第${curNum}章）核心目标：${curRoad.goal.trim()}`);
-  if (curRoad?.forbidden?.trim()) l1Lines.push(`本章禁区（严禁提前揭露或违背）：${curRoad.forbidden.trim()}`);
   if (nextRoad?.goal?.trim()) {
     l1Lines.push(`下章（第${curNum + 1}章）接口：${nextRoad.goal.trim()}（留出钩子，勿提前演完）`);
   }
-  if (l1Lines.length > 0) {
-    pushLayer('L1_roadmap', 'L1 卷幕与本章路线', `【L1 宏观结构与本章禁区】\n${l1Lines.join('\n')}`, Math.round(totalBudget * 0.16));
-  }
 
-  // ── L2A: Scene-Scoped Character State Cards (~18% budget) ──
-  if (activeCards.length > 0) {
-    const charLines = activeCards.slice(0, 6).map((c) => {
-      const segs = [
-        c.name.trim(),
-        c.coreTraits?.trim() ? `底线:${c.coreTraits.trim()}` : '',
-        c.speechStyle?.trim() ? `口癖:${c.speechStyle.trim()}` : '',
-        c.currentState?.trim() ? `现状:${c.currentState.trim()}` : '',
-        c.relationships?.trim() ? `关系:${c.relationships.trim()}` : '',
-      ].filter(Boolean);
-      return `- ${segs.join('｜')}`;
-    });
-    pushLayer('L2_chars', `L2 本场出场角色 (${activeCards.length}/${characterCards.length})`, `【L2 本场角色状态卡（严禁 OOC）】\n${charLines.join('\n')}`, Math.round(totalBudget * 0.19));
-  }
-
-  // ── L2B: Epistemic Matrix (Who Knows What / Anti-Omniscience) (~13% budget) ──
-  const activeFacts = memoryBundle.epistemicFacts.filter((f) => {
-    if (f.status === 'obsolete') return false;
-    if (f.introducedChapter > curNum) return false;
-    const touchesCast =
-      activeCharNames.some((n) => f.knownBy.includes(n) || f.unknownBy.includes(n)) ||
-      probeCorpus.includes(f.factKey);
-    return touchesCast || f.status === 'active';
+  // 3) L2A: Scene-Scoped Character State Cards (temporally bounded at curNum)
+  const charLines = activeCards.slice(0, 6).map((c) => {
+    const segs = [
+      c.name.trim(),
+      c.coreTraits?.trim() ? `底线:${c.coreTraits.trim()}` : '',
+      c.speechStyle?.trim() ? `口癖:${c.speechStyle.trim()}` : '',
+      c.currentState?.trim() ? `现状:${c.currentState.trim()}` : '',
+      c.relationships?.trim() ? `关系:${c.relationships.trim()}` : '',
+    ].filter(Boolean);
+    return `- ${segs.join('｜')}`;
   });
-  if (activeFacts.length > 0) {
-    const epiLines = activeFacts.slice(0, 5).map((f) => {
-      const known = f.knownBy.length > 0 ? `已知:[${f.knownBy.join('、')}]` : '';
-      const unknown = f.unknownBy.length > 0 ? `不知情(禁穿帮):[${f.unknownBy.join('、')}]` : '';
-      return `- ${f.factKey}（${f.factSummary}）｜${[known, unknown].filter(Boolean).join(' ')}`;
-    });
-    pushLayer('L2_epistemic', 'L2 信息差矩阵', `【L2 角色信息差矩阵（严禁不知情角色提前知晓）】\n${epiLines.join('\n')}`, Math.round(totalBudget * 0.13));
-  }
 
-  // ── L2C: Foreshadowing State Machine (~12% budget) ──
+  // 4) L2B: Epistemic Matrix (temporally reconstructed at curNum!)
+  const activeFacts = memoryBundle.epistemicFacts
+    .map((f) => resolveEpistemicFactAtChapter(f, curNum))
+    .filter((f) => {
+      if (!f) return false;
+      const touchesCast =
+        activeCharNames.some((n) => f.knownBy.includes(n) || f.unknownBy.includes(n)) ||
+        probeCorpus.includes(f.factKey);
+      return touchesCast || f.unknownBy.length > 0 || f.effectiveStatus === 'active';
+    })
+    .sort((a, b) => (b.unknownBy.length > 0 ? 1 : 0) - (a.unknownBy.length > 0 ? 1 : 0));
+
+  const epiLines = activeFacts.slice(0, 6).map((f) => {
+    const known = f.knownBy.length > 0 ? `已知:[${f.knownBy.join('、')}]` : '';
+    const unknown = f.unknownBy.length > 0 ? `不知情(禁穿帮):[${f.unknownBy.join('、')}]` : '';
+    return `- ${f.factKey}（${f.factSummary}）｜${[known, unknown].filter(Boolean).join(' ')}`;
+  });
+
+  // 5) L2C: Foreshadowing State Machine (temporally bounded at curNum!)
+  const fsLines = [];
   if (fsItems.length > 0) {
-    const fsLines = [];
     const dueNow = fsItems.filter((f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter === curNum);
     const overdue = fsItems.filter(
       (f) => (f.status === 'open' || f.status === 'reinforced') && f.targetChapter !== null && f.targetChapter < curNum
@@ -772,12 +972,109 @@ export async function compileSceneContext({
     if (resolved.length > 0) {
       fsLines.push(`已回收(勿重演)：${resolved.slice(-5).map((f) => `${f.title}(第${f.resolvedChapter || '?'}章)`).join('；')}`);
     }
-    if (fsLines.length > 0) {
-      pushLayer('L2_foreshadow', 'L2 伏笔状态机', `【L2 伏笔状态机】\n${fsLines.join('\n')}`, Math.round(totalBudget * 0.12));
+  }
+
+  // 6) L3_prev_anchor: Guaranteed immediate predecessor chapter (curNum - 1) anchor
+  // Ensures writing Ch 20 NEVER squeezes out Ch 19's summary / ending state!
+  const prevAnchorLines = [];
+  if (prevChapter) {
+    const prevSum = String(prevChapter.summary || '').trim();
+    const prevFore = String(prevChapter.foreshadowing || '').trim();
+    const prevTl = memoryBundle.timelineEvents.filter((ev) => ev.chapterNumber === prevChapter.number).slice(-2);
+    if (prevSum) {
+      prevAnchorLines.push(`[第${prevChapter.number}章 ${prevChapter.title}] ${prevSum}${prevFore ? `（线索：${prevFore}）` : ''}`);
+    } else if (String(prevChapter.content || '').trim()) {
+      const tail = String(prevChapter.content).trim().slice(-220).replace(/\s+/g, ' ');
+      prevAnchorLines.push(`[第${prevChapter.number}章 ${prevChapter.title}·章末状态] …${tail}`);
+    }
+    if (prevTl.length > 0) {
+      prevAnchorLines.push(
+        `上章末节点：${prevTl
+          .map((ev) => `${ev.storyTime ? `${ev.storyTime}` : ''}${ev.location ? `@${ev.location}` : ''} ${ev.summary}`.trim())
+          .join('；')}`
+      );
     }
   }
 
-  // ── L3A: Multi-Tier Compressed Episodic Ledger (Older Arc Summaries + Recent 3 Chapters + Timeline) ──
+  // Two-pass Priority Budget Allocation for Tier 1 (weights sum strictly to 0.90)
+  const tier1Candidates = [
+    l0Lines.length > 0
+      ? { id: 'L0_canon', label: 'L0 主旨与硬设定公理', weight: 0.24, text: `【L0 全书主旨与不可违背硬规则】\n${l0Lines.join('\n')}` }
+      : null,
+    l1Lines.length > 0
+      ? { id: 'L1_roadmap', label: 'L1 卷幕与本章路线', weight: 0.14, text: `【L1 宏观结构与本章禁区】\n${l1Lines.join('\n')}` }
+      : null,
+    charLines.length > 0
+      ? { id: 'L2_chars', label: `L2 本场出场角色 (${activeCards.length}/${characterCards.length})`, weight: 0.18, text: `【L2 本场角色状态卡（严禁 OOC）】\n${charLines.join('\n')}` }
+      : null,
+    epiLines.length > 0
+      ? { id: 'L2_epistemic', label: 'L2 信息差矩阵', weight: 0.12, text: `【L2 角色信息差矩阵（严禁不知情角色提前知晓）】\n${epiLines.join('\n')}` }
+      : null,
+    fsLines.length > 0
+      ? { id: 'L2_foreshadow', label: 'L2 伏笔状态机', weight: 0.10, text: `【L2 伏笔状态机】\n${fsLines.join('\n')}` }
+      : null,
+    prevAnchorLines.length > 0
+      ? { id: 'L3_prev_anchor', label: `L3 上章锚点 (第${curNum - 1}章)`, weight: 0.12, text: `【L3 紧邻前章衔接锚点（必保）】\n${prevAnchorLines.join('\n')}` }
+      : null,
+  ].filter(Boolean);
+
+  const tier1PoolBudget = Math.round(totalBudget * 0.88);
+  const tier1Caps = new Map();
+  const sumRawTier1 = tier1Candidates.reduce((acc, item) => acc + item.text.length + 2, 0);
+
+  if (sumRawTier1 <= tier1PoolBudget) {
+    for (const item of tier1Candidates) {
+      tier1Caps.set(item.id, item.text.length);
+    }
+  } else {
+    // Allocate guaranteed weighted shares first, then redistribute surplus from short layers to hungry ones
+    const totalWeight = tier1Candidates.reduce((acc, item) => acc + item.weight, 0) || 1;
+    let remainingPool = tier1PoolBudget - tier1Candidates.length * 2;
+    const unresolved = new Set(tier1Candidates.map((item) => item.id));
+    for (const item of tier1Candidates) {
+      const share = Math.max(80, Math.floor((remainingPool * item.weight) / totalWeight));
+      if (item.text.length <= share) {
+        tier1Caps.set(item.id, item.text.length);
+        remainingPool -= item.text.length;
+        unresolved.delete(item.id);
+      }
+    }
+    if (unresolved.size > 0) {
+      const hungryItems = tier1Candidates.filter((item) => unresolved.has(item.id));
+      const hungryWeight = hungryItems.reduce((acc, item) => acc + item.weight, 0) || 1;
+      for (const item of hungryItems) {
+        const cap = Math.max(80, Math.floor((Math.max(0, remainingPool) * item.weight) / hungryWeight));
+        tier1Caps.set(item.id, cap);
+      }
+    }
+  }
+
+  const sections = [];
+  const manifestLayers = [];
+  let usedChars = 0;
+
+  const pushLayer = (id, label, bodyText, maxCap) => {
+    const remaining = totalBudget - usedChars;
+    if (remaining < 40) {
+      droppedConstraints.push(label);
+      return;
+    }
+    const cap = Math.min(maxCap, remaining);
+    const trimmed = trimToBudget(bodyText, cap);
+    if (!trimmed) return;
+    if (trimmed.length < String(bodyText || '').trim().length) {
+      truncatedLayers.push(id);
+    }
+    sections.push(trimmed);
+    usedChars += trimmed.length + 2;
+    manifestLayers.push({ id, label, chars: trimmed.length, cap });
+  };
+
+  for (const item of tier1Candidates) {
+    pushLayer(item.id, item.label, item.text, tier1Caps.get(item.id) || item.text.length);
+  }
+
+  // ── Tier 2: Dynamically Reallocated Elastic Layers (L3 Ledger + L3 Hybrid RAG) ──
   const l3Lines = [];
   const earlierArcs = memoryBundle.arcs.filter((a) => a.endChapter < curNum - 2 && a.summary?.trim());
   for (const arc of earlierArcs) {
@@ -785,8 +1082,9 @@ export async function compileSceneContext({
   }
   const coveredMax = earlierArcs.length > 0 ? Math.max(...earlierArcs.map((a) => a.endChapter)) : 0;
   const recentThreshold = Math.max(coveredMax + 1, curNum - 3);
+  // curNum - 1 is already preserved in L3_prev_anchor, so include curNum - 3 .. curNum - 2 here
   const recentChapters = chapters.filter(
-    (c) => c.number < curNum && c.number >= recentThreshold && (c.summary?.trim() || c.foreshadowing?.trim())
+    (c) => c.number < curNum - 1 && c.number >= recentThreshold && (c.summary?.trim() || c.foreshadowing?.trim())
   );
   for (const c of recentChapters) {
     const sum = c.summary?.trim() || '';
@@ -794,23 +1092,30 @@ export async function compileSceneContext({
     l3Lines.push(`[第${c.number}章 ${c.title}] ${sum}${fore}`);
   }
   const recentTimeline = memoryBundle.timelineEvents
-    .filter((ev) => ev.chapterNumber < curNum)
+    .filter((ev) => ev.chapterNumber < curNum - 1)
     .slice(-5);
   if (recentTimeline.length > 0) {
     l3Lines.push(
-      `近期时间线与物件：${recentTimeline
+      `更早时间线与物件：${recentTimeline
         .map((ev) => `[第${ev.chapterNumber}章${ev.storyTime ? `·${ev.storyTime}` : ''}${ev.location ? `@${ev.location}` : ''}] ${ev.summary}${ev.keyItems.length ? `(物件:${ev.keyItems.join('/')})` : ''}`)
         .join('；')}`
     );
   }
-  if (l3Lines.length > 0) {
-    pushLayer('L3_ledger', 'L3 分级事件与时间线账本', `【L3 分级前情与时间线账本】\n${l3Lines.join('\n')}`, Math.round(totalBudget * 0.18));
-  }
 
-  // ── L3B: Hybrid Vector/BM25 Historical Prose Retrieval (Remaining budget) ──
+  const elasticBudget = Math.max(0, totalBudget - usedChars);
   let retrievedSnippets = [];
   let retrievalMode = 'disabled';
-  if (enableRetrieval && curNum > 1 && totalBudget - usedChars >= 160) {
+
+  if (l3Lines.length > 0 && elasticBudget >= 80) {
+    const ledgerText = `【L3 分级前情与时间线账本】\n${l3Lines.join('\n')}`;
+    const ledgerCap =
+      enableRetrieval && curNum > 1
+        ? Math.min(ledgerText.length, Math.max(160, Math.round(elasticBudget * 0.48)))
+        : elasticBudget;
+    pushLayer('L3_ledger', 'L3 分级事件与时间线账本', ledgerText, ledgerCap);
+  }
+
+  if (enableRetrieval && curNum > 1 && totalBudget - usedChars >= 120) {
     await ensureNovelChunksIndexed(novel.id, userId, chapters, characterCards);
     const canonKeywords = selectedRules.flatMap((r) => normalizeList(r.keywords).concat(r.title));
     const ret = await retrieveHybridHistoricalContext({
@@ -829,7 +1134,12 @@ export async function compileSceneContext({
       const snipText = retrievedSnippets
         .map((s) => `[第${s.chapterNumber}章·${s.chapterTitle}]\n${s.text}`)
         .join('\n\n');
-      pushLayer('L3_rag', `L3 历史原文召回 (${retrievalMode === 'hybrid_vector_bm25' ? '向量+BM25' : 'BM25+实体'})`, `【L3 跨章历史原文召回（核对细节与口癖）】\n${snipText}`, totalBudget - usedChars);
+      pushLayer(
+        'L3_rag',
+        `L3 历史原文召回 (${retrievalMode === 'hybrid_vector_bm25' ? '向量+BM25' : 'BM25+实体'})`,
+        `【L3 跨章历史原文召回（核对细节与口癖）】\n${snipText}`,
+        totalBudget - usedChars
+      );
     }
   }
 
@@ -843,6 +1153,8 @@ export async function compileSceneContext({
       budgetChars: totalBudget,
       retrievalMode,
       layers: manifestLayers,
+      truncatedLayers,
+      droppedConstraints,
     },
   };
 }
@@ -908,18 +1220,51 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
     userId
   );
 
-  // 2. Character dynamic state updates (strictly locking static coreTraits & speechStyle!)
+  // 2. Character dynamic state updates (strictly locking static coreTraits & speechStyle, keeping per-chapter stateHistory!)
   const cards = safeJson(novel.character_cards_json || '[]', []);
   if (Array.isArray(diff?.characterUpdates)) {
     for (const u of diff.characterUpdates) {
       const uname = String(u?.name || '').trim();
       if (!uname) continue;
-      const idx = cards.findIndex((c) => String(c?.name || '').trim() === uname);
+      const newState = String(u.currentState || '').trim();
+      const newRel = String(u.relationships || '').trim();
+      const idx = cards.findIndex((c) => normalizeExactMemoryKey(c?.name) === normalizeExactMemoryKey(uname));
       if (idx !== -1) {
+        const existing = cards[idx];
+        const history = Array.isArray(existing.stateHistory)
+          ? existing.stateHistory.map((h) => ({ ...h }))
+          : [];
+        // Preserve manual baseline state as chapter 0 before appending chapter-stamped states
+        if (history.length === 0 && (String(existing.currentState || '').trim() || String(existing.relationships || '').trim())) {
+          history.push({
+            chapterNumber: 0,
+            state: String(existing.currentState || '').trim(),
+            relationships: String(existing.relationships || '').trim(),
+          });
+        }
+        const existingChapIdx = history.findIndex((h) => Number(h.chapterNumber) === chapter.number);
+        const entry = {
+          chapterNumber: chapter.number,
+          state: newState || (existingChapIdx !== -1 ? history[existingChapIdx].state : String(existing.currentState || '').trim()),
+          relationships: newRel || (existingChapIdx !== -1 ? history[existingChapIdx].relationships : String(existing.relationships || '').trim()),
+        };
+        if (existingChapIdx !== -1) history[existingChapIdx] = entry;
+        else history.push(entry);
+        history.sort((a, b) => Number(a.chapterNumber) - Number(b.chapterNumber));
+
+        const maxChap = history.reduce((m, h) => Math.max(m, Number(h.chapterNumber) || 0), 0);
+        const latest = history[history.length - 1];
         cards[idx] = {
-          ...cards[idx],
-          currentState: String(u.currentState || '').trim() || cards[idx].currentState,
-          relationships: String(u.relationships || '').trim() || cards[idx].relationships,
+          ...existing,
+          stateHistory: history,
+          currentState:
+            chapter.number >= maxChap
+              ? newState || existing.currentState
+              : latest?.state || existing.currentState,
+          relationships:
+            chapter.number >= maxChap
+              ? newRel || existing.relationships
+              : latest?.relationships || existing.relationships,
         };
       } else {
         cards.push({
@@ -927,39 +1272,67 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
           name: uname,
           coreTraits: '',
           speechStyle: '',
-          currentState: String(u.currentState || '').trim(),
-          relationships: String(u.relationships || '').trim(),
+          currentState: newState,
+          relationships: newRel,
+          stateHistory: [
+            {
+              chapterNumber: chapter.number,
+              state: newState,
+              relationships: newRel,
+            },
+          ],
         });
       }
     }
   }
 
-  // 3. Foreshadowing state machine transitions
+  // 3. Foreshadowing state machine transitions (exact ID / normalized title match, monotonic state machine)
   const fsItems = safeJson(novel.foreshadowing_json || '[]', []);
   if (Array.isArray(diff?.foreshadowingUpdates)) {
     for (const upd of diff.foreshadowingUpdates) {
+      const uid = String(upd?.id || '').trim();
       const utitle = String(upd?.title || '').trim();
-      if (!utitle) continue;
+      if (!uid && !utitle) continue;
+      const normTitle = normalizeExactMemoryKey(utitle);
       const idx = fsItems.findIndex(
-        (f) => f.title.trim() === utitle || f.title.includes(utitle) || utitle.includes(f.title.trim())
+        (f) => (uid && f.id === uid) || (normTitle && normalizeExactMemoryKey(f.title) === normTitle)
       );
       if (idx !== -1) {
-        const st = upd.status === 'resolved' ? 'resolved' : upd.status === 'reinforced' ? 'reinforced' : fsItems[idx].status;
+        const prevItem = fsItems[idx];
+        const prevStatus = prevItem.status || 'open';
+        const requested = upd.status === 'resolved' ? 'resolved' : upd.status === 'reinforced' ? 'reinforced' : prevStatus;
+
+        // Enforce state machine: a resolved or dropped foreshadowing must NOT regress to open/reinforced
+        let nextStatus = prevStatus;
+        let nextResolvedChapter = prevItem.resolvedChapter ?? null;
+        if (prevStatus === 'resolved' || prevStatus === 'dropped') {
+          nextStatus = prevStatus;
+          if (prevStatus === 'resolved' && requested === 'resolved' && prevItem.resolvedChapter != null) {
+            nextResolvedChapter = Math.min(Number(prevItem.resolvedChapter), chapter.number);
+          }
+        } else {
+          nextStatus = requested;
+          if (nextStatus === 'resolved') {
+            nextResolvedChapter = chapter.number;
+          }
+        }
+
         fsItems[idx] = {
-          ...fsItems[idx],
-          status: st,
-          resolvedChapter: st === 'resolved' ? chapter.number : fsItems[idx].resolvedChapter,
-          resolutionNote: String(upd.resolutionNote || '').trim() || fsItems[idx].resolutionNote,
+          ...prevItem,
+          status: nextStatus,
+          resolvedChapter: nextResolvedChapter,
+          resolutionNote: String(upd.resolutionNote || '').trim() || prevItem.resolutionNote,
         };
       }
     }
   }
   if (Array.isArray(diff?.newForeshadowing)) {
-    const existingTitles = new Set(fsItems.map((f) => String(f?.title || '').trim()));
+    const existingKeys = new Set(fsItems.map((f) => normalizeExactMemoryKey(f?.title)));
     for (const nf of diff.newForeshadowing) {
       const ntitle = String(nf?.title || '').trim();
-      if (!ntitle || existingTitles.has(ntitle)) continue;
-      existingTitles.add(ntitle);
+      const nkey = normalizeExactMemoryKey(ntitle);
+      if (!ntitle || !nkey || existingKeys.has(nkey)) continue;
+      existingKeys.add(nkey);
       fsItems.unshift({
         id: `fs_${crypto.randomBytes(4).toString('hex')}`,
         title: ntitle,
@@ -973,10 +1346,12 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
     }
   }
 
-  // Advance roadmap status
-  const roadmap = safeJson(novel.roadmap_json || '[]', []).map((r) =>
-    r.chapterNumber === chapter.number ? { ...r, status: contentLen >= 2200 ? 'done' : 'drafting' } : r
-  );
+  // Advance roadmap status without blindly auto-completing purely from char length
+  const roadmap = safeJson(novel.roadmap_json || '[]', []).map((r) => {
+    if (r.chapterNumber !== chapter.number) return r;
+    if (r.status === 'done' || diff?.markChapterDone === true) return { ...r, status: 'done' };
+    return { ...r, status: 'drafting' };
+  });
 
   db.prepare(
     `UPDATE novels
@@ -984,61 +1359,106 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
      WHERE id = ? AND user_id = ?`
   ).run(JSON.stringify(cards), JSON.stringify(fsItems), JSON.stringify(roadmap), now, novel.id, userId);
 
-  // 4. Upsert Epistemic Matrix updates
+  // 4. Upsert Epistemic Matrix updates (exact key match + chapter-stamped learned_events_json)
   if (Array.isArray(diff?.epistemicUpdates)) {
     const existingEpi = db
       .prepare('SELECT * FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
       .all(novel.id, userId);
     for (const ep of diff.epistemicUpdates) {
+      const eid = String(ep?.id || '').trim();
       const key = String(ep?.factKey || '').trim();
       const summary = String(ep?.factSummary || '').trim();
-      if (!key) continue;
-      const found = existingEpi.find((r) => r.fact_key === key || r.fact_key.includes(key) || key.includes(r.fact_key));
+      if (!eid && !key) continue;
+      const normKey = normalizeExactMemoryKey(key);
+      const found = existingEpi.find(
+        (r) => (eid && r.id === eid) || (normKey && normalizeExactMemoryKey(r.fact_key) === normKey)
+      );
       const newKnown = normalizeList(ep?.knownBy);
-      const newUnknown = normalizeList(ep?.unknownBy);
+      const newUnknown = normalizeList(ep?.unknownBy).filter((n) => !newKnown.includes(n));
       const st = ['active', 'public', 'obsolete'].includes(ep?.status) ? ep.status : 'active';
       if (found) {
-        const mergedKnown = [...new Set([...safeJson(found.known_by_json || '[]', []), ...newKnown])];
-        const mergedUnknown = [...new Set([...safeJson(found.unknown_by_json || '[]', []), ...newUnknown])].filter(
-          (n) => !mergedKnown.includes(n)
-        );
+        let events = normalizeLearnedEvents(safeJson(found.learned_events_json || '[]', []));
+        if (events.length === 0) {
+          const baseChap = Math.max(1, Number(found.introduced_chapter) || 1);
+          events = [
+            ...safeJson(found.known_by_json || '[]', []).map((name) => ({ name, chapterNumber: baseChap, status: 'known' })),
+            ...safeJson(found.unknown_by_json || '[]', []).map((name) => ({ name, chapterNumber: baseChap, status: 'unaware' })),
+          ];
+        }
+        // Replace any prior events recorded by THIS same chapter for characters mentioned now, then append
+        const touchedSet = new Set([...newKnown, ...newUnknown]);
+        events = events.filter((ev) => !(ev.chapterNumber === chapter.number && touchedSet.has(ev.name)));
+        for (const name of newKnown) {
+          events.push({ name, chapterNumber: chapter.number, status: 'known' });
+        }
+        for (const name of newUnknown) {
+          events.push({ name, chapterNumber: chapter.number, status: 'unaware' });
+        }
+        events = normalizeLearnedEvents(events);
+        const latestEval = evaluateEpistemicEventsAtChapter(events, Infinity);
+        const nextIntro = Math.min(Number(found.introduced_chapter || chapter.number), chapter.number);
         db.prepare(
           `UPDATE novel_epistemic_facts
-           SET fact_summary = ?, known_by_json = ?, unknown_by_json = ?, status = ?, updated_at = ?
+           SET fact_summary = ?, introduced_chapter = ?, known_by_json = ?, unknown_by_json = ?, learned_events_json = ?, status = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
-        ).run(summary || found.fact_summary, JSON.stringify(mergedKnown), JSON.stringify(mergedUnknown), st, now, found.id, userId);
+        ).run(
+          summary || found.fact_summary,
+          nextIntro,
+          JSON.stringify(latestEval.knownBy),
+          JSON.stringify(latestEval.unknownBy),
+          JSON.stringify(events),
+          st,
+          now,
+          found.id,
+          userId
+        );
       } else if (summary) {
+        const initEvents = normalizeLearnedEvents([
+          ...newKnown.map((name) => ({ name, chapterNumber: chapter.number, status: 'known' })),
+          ...newUnknown.map((name) => ({ name, chapterNumber: chapter.number, status: 'unaware' })),
+        ]);
+        const newRow = {
+          id: `epi_${crypto.randomBytes(5).toString('hex')}`,
+          fact_key: key,
+          fact_summary: summary,
+          introduced_chapter: chapter.number,
+          known_by_json: JSON.stringify(newKnown),
+          unknown_by_json: JSON.stringify(newUnknown),
+          learned_events_json: JSON.stringify(initEvents),
+        };
         db.prepare(
           `INSERT INTO novel_epistemic_facts
-           (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, status, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, status, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
-          `epi_${crypto.randomBytes(5).toString('hex')}`,
+          newRow.id,
           novel.id,
           userId,
           key,
           summary,
           chapter.number,
-          JSON.stringify(newKnown),
-          JSON.stringify(newUnknown.filter((n) => !newKnown.includes(n))),
+          newRow.known_by_json,
+          newRow.unknown_by_json,
+          newRow.learned_events_json,
           st,
           now
         );
+        existingEpi.push(newRow);
       }
     }
   }
 
-  // 5. Replace chapter's auto-extracted timeline events (idempotent re-archive!)
+  // 5. Replace ONLY chapter's auto-extracted timeline events (preserves manual entries and anchors by chapter_id!)
   if (Array.isArray(diff?.timelineEvents) && diff.timelineEvents.length > 0) {
-    db.prepare('DELETE FROM novel_timeline_events WHERE novel_id = ? AND user_id = ? AND chapter_number = ?').run(
-      novel.id,
-      userId,
-      chapter.number
-    );
+    db.prepare(
+      `DELETE FROM novel_timeline_events
+       WHERE novel_id = ? AND user_id = ? AND source = 'auto'
+         AND (chapter_id = ? OR (chapter_id = '' AND chapter_number = ?))`
+    ).run(novel.id, userId, chapter.id, chapter.number);
     const insTl = db.prepare(
       `INSERT INTO novel_timeline_events
-       (id, novel_id, user_id, chapter_number, story_time, location, summary, involved_chars_json, key_items_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, novel_id, user_id, chapter_id, chapter_number, story_time, location, summary, involved_chars_json, key_items_json, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const ev of diff.timelineEvents.slice(0, 5)) {
       const sum = String(ev?.summary || '').trim();
@@ -1047,12 +1467,14 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
         `tl_${crypto.randomBytes(5).toString('hex')}`,
         novel.id,
         userId,
+        chapter.id,
         chapter.number,
         String(ev?.storyTime || '').trim(),
         String(ev?.location || '').trim(),
         sum,
         JSON.stringify(normalizeList(ev?.involvedChars)),
         JSON.stringify(normalizeList(ev?.keyItems)),
+        'auto',
         now
       );
     }
@@ -1064,4 +1486,139 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
     roadmap,
     memoryBundle: getNovelMemoryBundle(novel.id, userId),
   };
+}
+
+// ───────── Transactional Chapter Deletion & Cross-Table Renumbering ─────────
+
+export function deleteChapterAndRemapMemory(chapterId, userId) {
+  const existing = db
+    .prepare('SELECT id, novel_id, number FROM chapters WHERE id = ? AND user_id = ?')
+    .get(chapterId, userId);
+  if (!existing) return { ok: false, status: 404, error: '章节不存在' };
+
+  const allChapters = db
+    .prepare('SELECT id, number FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+    .all(existing.novel_id, userId);
+  if (allChapters.length <= 1) {
+    return { ok: false, status: 400, error: '至少保留一个章节' };
+  }
+
+  const deletedNum = Number(existing.number);
+  const surviving = allChapters.filter((c) => c.id !== existing.id);
+  const survivingCount = surviving.length;
+  const newNumberByChapterId = new Map();
+  surviving.forEach((c, idx) => {
+    newNumberByChapterId.set(c.id, idx + 1);
+  });
+
+  const remapNum = (n) => {
+    if (n == null || !Number.isFinite(Number(n))) return null;
+    const v = Number(n);
+    if (v > deletedNum) return Math.max(1, v - 1);
+    return Math.min(survivingCount, Math.max(1, v));
+  };
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // 1. Delete chapter (cascades novel_memory_chunks for this chapter)
+    db.prepare('DELETE FROM chapters WHERE id = ? AND user_id = ?').run(existing.id, userId);
+
+    // 2. Delete timeline events belonging to the deleted chapter
+    db.prepare(
+      `DELETE FROM novel_timeline_events
+       WHERE novel_id = ? AND user_id = ?
+         AND (chapter_id = ? OR (chapter_id = '' AND chapter_number = ?))`
+    ).run(existing.novel_id, userId, existing.id, deletedNum);
+
+    // 3. Renumber surviving chapters & their memory chunks / anchored timeline events
+    const updChap = db.prepare('UPDATE chapters SET number = ? WHERE id = ? AND user_id = ?');
+    const updChunk = db.prepare('UPDATE novel_memory_chunks SET chapter_number = ? WHERE chapter_id = ? AND user_id = ?');
+    const updTlById = db.prepare('UPDATE novel_timeline_events SET chapter_number = ? WHERE chapter_id = ? AND user_id = ?');
+    for (const [cid, nextNum] of newNumberByChapterId.entries()) {
+      updChap.run(nextNum, cid, userId);
+      updChunk.run(nextNum, cid, userId);
+      updTlById.run(nextNum, cid, userId);
+    }
+
+    // Legacy timeline events without chapter_id: shift chapter_number > deletedNum
+    db.prepare(
+      `UPDATE novel_timeline_events
+       SET chapter_number = chapter_number - 1
+       WHERE novel_id = ? AND user_id = ? AND chapter_id = '' AND chapter_number > ?`
+    ).run(existing.novel_id, userId, deletedNum);
+
+    // 4. Remap epistemic facts (introduced_chapter + learned_events_json)
+    const epiRows = db
+      .prepare('SELECT id, introduced_chapter, learned_events_json FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
+      .all(existing.novel_id, userId);
+    const updEpi = db.prepare(
+      'UPDATE novel_epistemic_facts SET introduced_chapter = ?, learned_events_json = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+    );
+    const now = Date.now();
+    for (const row of epiRows) {
+      const nextIntro = remapNum(row.introduced_chapter) || 1;
+      const events = normalizeLearnedEvents(safeJson(row.learned_events_json || '[]', [])).map((ev) => ({
+        ...ev,
+        chapterNumber: ev.chapterNumber === 0 ? 0 : remapNum(ev.chapterNumber) || 1,
+      }));
+      updEpi.run(nextIntro, JSON.stringify(events), now, row.id, userId);
+    }
+
+    // 5. Remap macro arcs
+    const arcRows = db
+      .prepare('SELECT id, start_chapter, end_chapter FROM novel_arcs WHERE novel_id = ? AND user_id = ?')
+      .all(existing.novel_id, userId);
+    const updArc = db.prepare(
+      'UPDATE novel_arcs SET start_chapter = ?, end_chapter = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+    );
+    for (const arc of arcRows) {
+      const nextStart = remapNum(arc.start_chapter) || 1;
+      const nextEnd = Math.max(nextStart, remapNum(arc.end_chapter) || nextStart);
+      updArc.run(nextStart, nextEnd, now, arc.id, userId);
+    }
+
+    // 6. Remap novel JSON fields: roadmap_json, foreshadowing_json, character_cards_json.stateHistory
+    const novelRow = db
+      .prepare('SELECT roadmap_json, foreshadowing_json, character_cards_json FROM novels WHERE id = ? AND user_id = ?')
+      .get(existing.novel_id, userId);
+    if (novelRow) {
+      const roadmap = safeJson(novelRow.roadmap_json || '[]', [])
+        .filter((r) => Number(r?.chapterNumber) !== deletedNum)
+        .map((r) => ({
+          ...r,
+          chapterNumber: Number(r.chapterNumber) > deletedNum ? Number(r.chapterNumber) - 1 : Number(r.chapterNumber),
+        }))
+        .sort((a, b) => a.chapterNumber - b.chapterNumber);
+
+      const fsItems = safeJson(novelRow.foreshadowing_json || '[]', []).map((f) => ({
+        ...f,
+        plantedChapter: remapNum(f.plantedChapter) || 1,
+        targetChapter: f.targetChapter != null ? remapNum(f.targetChapter) : null,
+        resolvedChapter: f.resolvedChapter != null ? remapNum(f.resolvedChapter) : null,
+      }));
+
+      const cards = safeJson(novelRow.character_cards_json || '[]', []).map((c) => {
+        if (!Array.isArray(c?.stateHistory)) return c;
+        const nextHistory = c.stateHistory
+          .filter((h) => Number(h?.chapterNumber) !== deletedNum)
+          .map((h) => ({
+            ...h,
+            chapterNumber:
+              Number(h.chapterNumber) > deletedNum ? Number(h.chapterNumber) - 1 : Number(h.chapterNumber),
+          }))
+          .sort((a, b) => a.chapterNumber - b.chapterNumber);
+        return { ...c, stateHistory: nextHistory };
+      });
+
+      db.prepare(
+        'UPDATE novels SET roadmap_json = ?, foreshadowing_json = ?, character_cards_json = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+      ).run(JSON.stringify(roadmap), JSON.stringify(fsItems), JSON.stringify(cards), now, existing.novel_id, userId);
+    }
+
+    db.exec('COMMIT');
+    return { ok: true, deletedChapterNumber: deletedNum, remainingCount: survivingCount };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }

@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS chapters (
   tokens_per_sec REAL,
   duration_sec REAL,
   snapshots_json TEXT NOT NULL DEFAULT '[]',
+  content_version INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL,
   FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -221,6 +222,7 @@ CREATE TABLE IF NOT EXISTS novel_epistemic_facts (
   introduced_chapter INTEGER NOT NULL DEFAULT 1,
   known_by_json TEXT NOT NULL DEFAULT '[]',
   unknown_by_json TEXT NOT NULL DEFAULT '[]',
+  learned_events_json TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active',
   updated_at INTEGER NOT NULL,
   FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
@@ -231,12 +233,14 @@ CREATE TABLE IF NOT EXISTS novel_timeline_events (
   id TEXT PRIMARY KEY,
   novel_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
+  chapter_id TEXT NOT NULL DEFAULT '',
   chapter_number INTEGER NOT NULL,
   story_time TEXT NOT NULL DEFAULT '',
   location TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL,
   involved_chars_json TEXT NOT NULL DEFAULT '[]',
   key_items_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'auto',
   created_at INTEGER NOT NULL,
   FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -254,6 +258,9 @@ CREATE TABLE IF NOT EXISTS novel_memory_chunks (
   entities_json TEXT NOT NULL DEFAULT '[]',
   embedding_json TEXT NOT NULL DEFAULT '',
   content_hash TEXT NOT NULL,
+  chunk_version INTEGER NOT NULL DEFAULT 2,
+  embedding_model TEXT NOT NULL DEFAULT '',
+  content_version INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL,
   FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
   FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
@@ -295,6 +302,13 @@ ensureColumn('novels', 'work_mode', "TEXT NOT NULL DEFAULT 'long'");
 ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'foreshadowing', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'archived_content_len', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('chapters', 'content_version', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('novel_epistemic_facts', 'learned_events_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('novel_timeline_events', 'chapter_id', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('novel_timeline_events', 'source', "TEXT NOT NULL DEFAULT 'auto'");
+ensureColumn('novel_memory_chunks', 'chunk_version', 'INTEGER NOT NULL DEFAULT 2');
+ensureColumn('novel_memory_chunks', 'embedding_model', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('novel_memory_chunks', 'content_version', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('training_runs', 'train_method', "TEXT NOT NULL DEFAULT 'sft_lora'");
 ensureColumn('training_runs', 'dataset_file_path', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('training_runs', 'dataset_format', "TEXT NOT NULL DEFAULT ''");

@@ -19,12 +19,16 @@ export interface StreamChatParams {
  * Streams OpenAI-compatible SSE chunks from /api/chat/stream and cleanly splits
  * Qwen3 thinking traces whether returned via `reasoning_content` or inline `<think>...</think>`.
  */
+export type StreamFinishReason = 'stop' | 'length' | 'abort' | 'incomplete' | string;
+
 export async function streamNovelCompletion(params: StreamChatParams): Promise<{
   content: string;
   thinking: string;
   tokenCount: number;
   durationSec: number;
   tokensPerSec: number | null;
+  finishReason: StreamFinishReason;
+  effectiveLoraScale?: number;
 }> {
   const startedAt = performance.now();
 
@@ -77,6 +81,10 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
   let rawContent = '';
   let separateReasoning = '';
   let tokenCount = 0;
+  let backendCompletionTokens = 0;
+  let finishReason: StreamFinishReason = '';
+  let effectiveLoraScale: number | undefined = undefined;
+  let sawDoneMarker = false;
 
   const splitInlineThink = (raw: string): { thinking: string; content: string } => {
     const startTag = '<think>';
@@ -114,7 +122,10 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
       const line = rawLine.trim();
       if (!line || !line.startsWith('data:')) continue;
       const dataStr = line.slice(5).trim();
-      if (dataStr === '[DONE]') continue;
+      if (dataStr === '[DONE]') {
+        sawDoneMarker = true;
+        continue;
+      }
 
       let parsed: any;
       try {
@@ -127,7 +138,17 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
         throw new Error(typeof parsed.error === 'string' ? parsed.error : parsed.error.message || '流式推理中断');
       }
 
-      const delta = parsed?.choices?.[0]?.delta;
+      if (typeof parsed?.usage?.completion_tokens === 'number' && parsed.usage.completion_tokens > 0) {
+        backendCompletionTokens = parsed.usage.completion_tokens;
+      }
+      if (typeof parsed?.edda_meta?.effectiveLoraScale === 'number') {
+        effectiveLoraScale = parsed.edda_meta.effectiveLoraScale;
+      }
+      const choice = parsed?.choices?.[0];
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+      const delta = choice?.delta;
       if (!delta) continue;
 
       let changed = false;
@@ -166,13 +187,18 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
     ? separateReasoning + (finalInline.thinking ? `\n${finalInline.thinking}` : '')
     : finalInline.thinking;
   const durationSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
-  const tokensPerSec = tokenCount > 0 ? Number((tokenCount / durationSec).toFixed(1)) : null;
+  const effectiveTokens = backendCompletionTokens > 0 ? backendCompletionTokens : tokenCount;
+  const tokensPerSec = effectiveTokens > 0 ? Number((effectiveTokens / durationSec).toFixed(1)) : null;
+  const resolvedFinishReason: StreamFinishReason =
+    finishReason || (sawDoneMarker ? 'stop' : params.signal.aborted ? 'abort' : 'incomplete');
 
   return {
     content: finalInline.content,
     thinking: finalThinking,
-    tokenCount,
+    tokenCount: effectiveTokens,
     durationSec: Number(durationSec.toFixed(1)),
     tokensPerSec,
+    finishReason: resolvedFinishReason,
+    effectiveLoraScale,
   };
 }
