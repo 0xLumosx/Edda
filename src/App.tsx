@@ -56,6 +56,16 @@ export default function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [datasetsVersion, setDatasetsVersion] = useState(0);
   const [runUpdateTick, setRunUpdateTick] = useState(0);
+  const [writeActivity, setWriteActivity] = useState<{ active: boolean; label: string }>({
+    active: false,
+    label: '',
+  });
+  const [synthActivity, setSynthActivity] = useState<{
+    active: boolean;
+    current: number;
+    total: number;
+    fileName: string;
+  }>({ active: false, current: 0, total: 0, fileName: '' });
 
   type LiveRunEvent =
     | { type: 'metric'; runId: string; item: TrainingMetric }
@@ -307,6 +317,8 @@ export default function App() {
     setWorkers([]);
     setRuns([]);
     setModelsData(null);
+    setWriteActivity({ active: false, label: '' });
+    setSynthActivity({ active: false, current: 0, total: 0, fileName: '' });
   };
 
   if (authLoading) {
@@ -330,17 +342,6 @@ export default function App() {
       />
     );
   }
-
-  const [writeActivity, setWriteActivity] = useState<{ active: boolean; label: string }>({
-    active: false,
-    label: '',
-  });
-  const [synthActivity, setSynthActivity] = useState<{
-    active: boolean;
-    current: number;
-    total: number;
-    fileName: string;
-  }>({ active: false, current: 0, total: 0, fileName: '' });
 
   const hasRunningJob = runs.some((r) => r.status === 'running' || r.status === 'queued');
   const primaryWorker = workers[0] || null;
