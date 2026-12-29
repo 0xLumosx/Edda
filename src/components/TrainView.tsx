@@ -90,7 +90,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
   const [resumeAdapterId, setResumeAdapterId] = useState<string>('');
   const [runName, setRunName] = useState('');
   const [baseModel, setBaseModel] = useState(DEFAULT_BASE_MODEL);
-  const [activePreset, setActivePreset] = useState<string>('5090-14b-qlora');
+  const [activePreset, setActivePreset] = useState<string>('5090-14b-style-rewrite');
   const [cfg, setCfg] = useState<TrainingConfig>({ ...DEFAULT_TRAINING_CONFIG });
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -314,8 +314,9 @@ export const TrainView: React.FC<TrainViewProps> = ({
         return {
           ...prev,
           trainMethod: method,
-          learningRate: 5e-5,
+          learningRate: 1e-5,
           dpoBeta: prev.dpoBeta || 0.1,
+          neftuneNoiseAlpha: 0,
         };
       }
       if (method === 'cpt_lora') {
@@ -324,12 +325,14 @@ export const TrainView: React.FC<TrainViewProps> = ({
           trainMethod: method,
           trainMode: 'cpt',
           packing: true,
+          neftuneNoiseAlpha: 0,
         };
       }
       return {
         ...prev,
         trainMethod: 'sft_lora',
         trainMode: 'sft',
+        neftuneNoiseAlpha: prev.neftuneNoiseAlpha ?? 5,
       };
     });
   };
@@ -1515,10 +1518,42 @@ export const TrainView: React.FC<TrainViewProps> = ({
                         value={cfg.targetModules}
                         disabled={isResumingLora}
                         onChange={(e) => patchCfg('targetModules', e.target.value)}
-                        placeholder="all-linear 或 q_proj,v_proj"
+                        placeholder="all-linear 或 q_proj,k_proj,v_proj,o_proj"
                       />
                     </div>
                   )}
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="p-neft">
+                      NEFTune 噪声 (防复读, 0=关)
+                    </label>
+                    <input
+                      id="p-neft"
+                      type="number"
+                      min={0}
+                      max={15}
+                      step={1}
+                      className="minimal-input mono"
+                      value={cfg.neftuneNoiseAlpha ?? 5}
+                      onChange={(e) => patchCfg('neftuneNoiseAlpha', Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="p-es">
+                      早停耐心值 (Eval 次数, 0=关)
+                    </label>
+                    <input
+                      id="p-es"
+                      type="number"
+                      min={0}
+                      max={20}
+                      step={1}
+                      className="minimal-input mono"
+                      value={cfg.earlyStoppingPatience ?? 3}
+                      onChange={(e) => patchCfg('earlyStoppingPatience', Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </div>
                 </div>
 
                 <div className="form-row-2" style={{ marginTop: 12 }}>
@@ -1604,6 +1639,16 @@ export const TrainView: React.FC<TrainViewProps> = ({
                     />
                     <span>Gradient Checkpointing（省显存）</span>
                   </label>
+                  {!isFullFt && (
+                    <label className="check-pill">
+                      <input
+                        type="checkbox"
+                        checked={cfg.loadBestModelAtEnd !== false}
+                        onChange={(e) => patchCfg('loadBestModelAtEnd', e.target.checked)}
+                      />
+                      <span>按 Eval Loss 自动回滚最优权重（防过拟合）</span>
+                    </label>
+                  )}
                   {!isFullFt && (
                     <>
                       <label className="check-pill">

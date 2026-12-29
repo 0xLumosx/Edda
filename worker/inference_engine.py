@@ -50,6 +50,124 @@ def _clean_chunk(txt: str) -> str:
 DEFAULT_REPEAT_WINDOW = 384
 DEFAULT_NGRAM_SIZE = 12
 DEFAULT_NGRAM_WINDOW = 1024
+DEFAULT_DRY_BASE = 1.75
+DEFAULT_DRY_ALLOWED_LENGTH = 3
+DEFAULT_DRY_WINDOW = 1024
+
+
+def _apply_dry_repetition_scores(
+    input_ids,
+    scores,
+    prompt_len: int,
+    multiplier: float = 0.8,
+    base: float = DEFAULT_DRY_BASE,
+    allowed_length: int = DEFAULT_DRY_ALLOWED_LENGTH,
+    window_size: int = DEFAULT_DRY_WINDOW,
+    breaker_ids: Optional[set] = None,
+    hard_exempt_ids: Optional[set] = None,
+):
+    """
+    DRY (Don't Repeat Yourself) exponential n-gram continuation penalty applied ONLY to
+    generated tokens (never penalizes prompt names, terms, or memory anchors).
+    Kills both short phrase loops and verbatim paragraph loops while leaving natural
+    Chinese punctuation, function words, and character names intact.
+    """
+    if multiplier <= 0.0 or input_ids.shape[1] <= prompt_len + allowed_length:
+        return scores
+
+    gen_ids = input_ids[:, prompt_len:]
+    gen_len = gen_ids.shape[1]
+    win = max(allowed_length * 4, int(window_size))
+    breakers = breaker_ids or set()
+    hard_exempt = hard_exempt_ids or set()
+    eff_base = max(1.05, float(base))
+
+    for b in range(gen_ids.shape[0]):
+        seq = (gen_ids[b, -win:] if gen_len > win else gen_ids[b]).tolist()
+        n = len(seq)
+        if n <= allowed_length:
+            continue
+        last_tok = seq[-1]
+        if last_tok in breakers:
+            continue
+
+        # Track longest matching suffix ending before each candidate next token
+        max_match_for_next: Dict[int, int] = {}
+        # Scan backwards through generated history (exclude the final position itself)
+        for pos in range(n - 2, -1, -1):
+            if seq[pos] != last_tok:
+                continue
+            nxt = seq[pos + 1]
+            if nxt in hard_exempt or nxt in breakers:
+                continue
+            match_len = 1
+            i_hist = pos - 1
+            i_tail = n - 2
+            while i_hist >= 0 and i_tail >= 0 and seq[i_hist] == seq[i_tail]:
+                if seq[i_tail] in breakers:
+                    break
+                match_len += 1
+                i_hist -= 1
+                i_tail -= 1
+                if match_len >= 16:
+                    break
+            if match_len >= allowed_length:
+                prev_best = max_match_for_next.get(nxt, 0)
+                if match_len > prev_best:
+                    max_match_for_next[nxt] = match_len
+
+        for tok_id, mlen in max_match_for_next.items():
+            exponent = min(8, mlen - allowed_length)
+            penalty = float(multiplier) * (eff_base ** exponent)
+            scores[b, tok_id] = scores[b, tok_id] - penalty
+
+    return scores
+
+
+def _apply_generated_repetition_penalty(
+    input_ids,
+    scores,
+    penalty: float,
+    prompt_len: int,
+    exempt_ids: Optional[set] = None,
+    window_size: int = 512,
+):
+    """
+    HuggingFace-style multiplicative repetition penalty restricted STRICTLY to recent
+    generated tokens (never penalizes prompt character names, lore, or physics terms).
+    """
+    if penalty <= 1.0 or input_ids.shape[1] <= prompt_len:
+        return scores
+    gen_ids = input_ids[:, prompt_len:]
+    gen_len = gen_ids.shape[1]
+    win = max(64, int(window_size))
+    exempt = exempt_ids or set()
+    for b in range(gen_ids.shape[0]):
+        recent = gen_ids[b, -win:] if gen_len > win else gen_ids[b]
+        uniq = torch.unique(recent)
+        if exempt:
+            mask = torch.ones_like(uniq, dtype=torch.bool)
+            for eid in exempt:
+                mask &= uniq != eid
+            uniq = uniq[mask]
+        if uniq.numel() > 0:
+            vals = scores[b, uniq]
+            scores[b, uniq] = torch.where(vals < 0, vals * penalty, vals / penalty)
+    return scores
+
+
+def _apply_min_p_scores(scores, min_p: float):
+    """Adaptive Min-P filter: keeps tokens with p >= min_p * max_p (always keeping top-1)."""
+    if min_p <= 0.0 or min_p >= 1.0:
+        return scores
+    probs = torch.softmax(scores.float(), dim=-1)
+    top_probs, _ = probs.max(dim=-1, keepdim=True)
+    threshold = top_probs * float(min_p)
+    remove_mask = probs < threshold
+    # Never mask out the highest-probability token
+    top_indices = probs.argmax(dim=-1, keepdim=True)
+    remove_mask.scatter_(-1, top_indices, False)
+    return scores.masked_fill(remove_mask, float("-inf"))
 
 
 def _apply_anti_repetition_scores(
@@ -64,19 +182,14 @@ def _apply_anti_repetition_scores(
     ngram_window: int = DEFAULT_NGRAM_WINDOW,
 ):
     """
-    Long-form anti-repetition processor for 2K-8K+ Chinese prose:
-    1. Sliding-window presence + frequency compound penalty (last `window_size` generated tokens),
-       preventing global vocabulary saturation at 2500-8000 chars while escalating penalty when a
-       token repeats inside recent context.
-    2. Sliding-window long-phrase N-gram repeat blocker (`ngram_size` tokens ≈ 16-22 Chinese chars
-       within last `ngram_window` generated tokens), stopping verbatim dialogue/paragraph loops.
+    Sliding-window presence penalty (with punctuation/function-word exemptions) + long-phrase
+    N-gram repeat guard over generated tokens only.
     """
     if penalty <= 0.0 or input_ids.shape[1] <= prompt_len:
         return scores
 
     gen_ids = input_ids[:, prompt_len:]
     gen_len = gen_ids.shape[1]
-    freq_weight = penalty * 0.25
     exempt_set = exempt_ids or set()
     hard_set = hard_exempt_ids or set()
     win = max(32, int(window_size))
@@ -85,17 +198,14 @@ def _apply_anti_repetition_scores(
 
     for b in range(gen_ids.shape[0]):
         recent = gen_ids[b, -win:] if gen_len > win else gen_ids[b]
-        unique_ids, counts = torch.unique(recent, return_counts=True)
+        unique_ids = torch.unique(recent)
         if exempt_set:
             mask = torch.ones_like(unique_ids, dtype=torch.bool)
             for eid in exempt_set:
                 mask &= unique_ids != eid
             unique_ids = unique_ids[mask]
-            counts = counts[mask]
         if unique_ids.numel() > 0:
-            extra_repeats = torch.clamp(counts - 1, min=0, max=6).to(scores.dtype)
-            delta = penalty + freq_weight * extra_repeats
-            scores[b, unique_ids] = scores[b, unique_ids] - delta
+            scores[b, unique_ids] = scores[b, unique_ids] - float(penalty)
 
         if ng_size >= 4 and gen_len >= ng_size:
             ng_slice = gen_ids[b, -ng_win:] if gen_len > ng_win else gen_ids[b]
@@ -291,7 +401,13 @@ class EddaInferenceEngine:
 
         param_b = estimate_param_billions(self.base_model_id)
         min_full_vram_gb = max(22.0, param_b * 2.4)
-        use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
+        quant_override = os.environ.get("EDDA_INFER_QUANT", "auto").strip().lower()
+        if quant_override in ("bf16", "fp16", "none"):
+            use_4bit = False
+        elif quant_override == "4bit":
+            use_4bit = torch.cuda.is_available()
+        else:
+            use_4bit = torch.cuda.is_available() and vram_gb < min_full_vram_gb
         compute_dtype = torch.bfloat16 if cc_major >= 8 else torch.float16
 
         load_kwargs: Dict[str, Any] = {
@@ -420,8 +536,11 @@ class EddaInferenceEngine:
         exempt = self._collect_hard_exempt_ids()
         if self.tokenizer is None:
             return exempt
-        # Never penalize newlines or core Chinese punctuation so paragraph breaks and sentence endings stay natural.
-        for sym in ("\n", "\n\n", "\r\n", "。", "，", "、", "：", "“", "”", "？", "！"):
+        # Never penalize newlines, core Chinese punctuation, or high-frequency grammatical particles.
+        for sym in (
+            "\n", "\n\n", "\r\n", " ", "。", "，", "、", "：", "；", "“", "”", "？", "！", "—", "……",
+            "的", "了", "是", "在", "不", "着", "地", "得", "他", "她", "它", "我", "你", "一", "这", "那",
+        ):
             try:
                 ids = self.tokenizer.encode(sym, add_special_tokens=False)
                 if len(ids) == 1:
@@ -429,6 +548,33 @@ class EddaInferenceEngine:
             except Exception:
                 pass
         return exempt
+
+    def _collect_dry_breaker_ids(self) -> set:
+        breakers = self._collect_hard_exempt_ids()
+        if self.tokenizer is None:
+            return breakers
+        for sym in ("\n", "\n\n", "。", "！", "？", "”", "」"):
+            try:
+                ids = self.tokenizer.encode(sym, add_special_tokens=False)
+                if len(ids) == 1:
+                    breakers.add(ids[0])
+            except Exception:
+                pass
+        return breakers
+
+    def _encode_prompt_safely(self, prompt_text: str) -> Dict[str, torch.Tensor]:
+        """
+        Encodes prompt within max_model_len. If prompt overflows, trims from the middle
+        so the top system constraints AND the bottom scene outline + assistant header stay intact.
+        """
+        full_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False, truncation=False)
+        if len(full_ids) > self.max_model_len:
+            head_keep = int(self.max_model_len * 0.35)
+            tail_keep = self.max_model_len - head_keep
+            full_ids = full_ids[:head_keep] + full_ids[-tail_keep:]
+        input_ids = torch.tensor([full_ids], dtype=torch.long, device=self.model.device)
+        attention_mask = torch.ones_like(input_ids)
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
 
     def stream_chat(
         self,
@@ -441,8 +587,10 @@ class EddaInferenceEngine:
         enable_thinking: bool,
         stop_event: threading.Event,
         on_chunk: Callable[[str], None],
-        top_k: int = 20,
-        presence_penalty: float = 0.6,
+        top_k: int = 0,
+        min_p: float = 0.06,
+        presence_penalty: float = 0.15,
+        dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
     ) -> None:
         from transformers import (
@@ -457,22 +605,53 @@ class EddaInferenceEngine:
             def __call__(self, input_ids, scores, **kwargs) -> bool:
                 return stop_event.is_set()
 
-        class _PresencePenaltyProcessor(LogitsProcessor):
-            def __init__(self, penalty: float, prompt_len: int, exempt_ids: set, hard_exempt_ids: set):
-                self.penalty = float(penalty)
+        class _CreativeDecodingProcessor(LogitsProcessor):
+            def __init__(
+                self,
+                prompt_len: int,
+                presence_pen: float,
+                rep_pen: float,
+                dry_mult: float,
+                min_p_val: float,
+                exempt_ids: set,
+                hard_exempt_ids: set,
+                breaker_ids: set,
+            ):
                 self.prompt_len = max(0, int(prompt_len))
+                self.presence_pen = float(presence_pen)
+                self.rep_pen = float(rep_pen)
+                self.dry_mult = float(dry_mult)
+                self.min_p_val = float(min_p_val)
                 self.exempt_ids = exempt_ids
                 self.hard_exempt_ids = hard_exempt_ids
+                self.breaker_ids = breaker_ids
 
             def __call__(self, input_ids, scores):
-                return _apply_anti_repetition_scores(
-                    input_ids,
-                    scores,
-                    self.penalty,
-                    self.prompt_len,
-                    exempt_ids=self.exempt_ids,
-                    hard_exempt_ids=self.hard_exempt_ids,
-                )
+                if self.rep_pen > 1.0:
+                    scores = _apply_generated_repetition_penalty(
+                        input_ids, scores, self.rep_pen, self.prompt_len, exempt_ids=self.exempt_ids
+                    )
+                if self.presence_pen > 0.0:
+                    scores = _apply_anti_repetition_scores(
+                        input_ids,
+                        scores,
+                        self.presence_pen,
+                        self.prompt_len,
+                        exempt_ids=self.exempt_ids,
+                        hard_exempt_ids=self.hard_exempt_ids,
+                    )
+                if self.dry_mult > 0.0:
+                    scores = _apply_dry_repetition_scores(
+                        input_ids,
+                        scores,
+                        self.prompt_len,
+                        multiplier=self.dry_mult,
+                        breaker_ids=self.breaker_ids,
+                        hard_exempt_ids=self.hard_exempt_ids,
+                    )
+                if self.min_p_val > 0.0:
+                    scores = _apply_min_p_scores(scores, self.min_p_val)
+                return scores
 
         with self.gpu_lock:
             if self.model is None or self.tokenizer is None:
@@ -493,13 +672,7 @@ class EddaInferenceEngine:
                 )
 
             prefilled_think = prompt_text.rstrip().endswith("<think>")
-            inputs = self.tokenizer(
-                [prompt_text],
-                return_tensors="pt",
-                truncation=True,
-                max_length=self.max_model_len,
-            )
-            inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
+            inputs = self._encode_prompt_safely(prompt_text)
             prompt_len = int(inputs["input_ids"].shape[1])
 
             streamer = TextIteratorStreamer(
@@ -522,15 +695,29 @@ class EddaInferenceEngine:
                 gen_kwargs["top_p"] = max(0.1, min(float(top_p), 1.0))
                 if top_k and int(top_k) > 0:
                     gen_kwargs["top_k"] = max(1, min(int(top_k), 200))
-            if repetition_penalty and repetition_penalty > 1.0:
-                gen_kwargs["repetition_penalty"] = float(repetition_penalty)
 
             eff_presence = max(0.0, min(2.0, float(presence_penalty or 0.0)))
-            if eff_presence > 0.0:
+            eff_rep = max(1.0, min(1.5, float(repetition_penalty or 1.0)))
+            eff_dry = max(0.0, min(3.0, float(dry_multiplier or 0.0)))
+            eff_min_p = max(0.0, min(0.5, float(min_p or 0.0))) if do_sample else 0.0
+
+            if eff_presence > 0.0 or eff_rep > 1.0 or eff_dry > 0.0 or eff_min_p > 0.0:
                 exempt_ids = self._collect_presence_exempt_ids()
                 hard_exempt_ids = self._collect_hard_exempt_ids()
+                breaker_ids = self._collect_dry_breaker_ids()
                 gen_kwargs["logits_processor"] = LogitsProcessorList(
-                    [_PresencePenaltyProcessor(eff_presence, prompt_len, exempt_ids, hard_exempt_ids)]
+                    [
+                        _CreativeDecodingProcessor(
+                            prompt_len=prompt_len,
+                            presence_pen=eff_presence,
+                            rep_pen=eff_rep,
+                            dry_mult=eff_dry,
+                            min_p_val=eff_min_p,
+                            exempt_ids=exempt_ids,
+                            hard_exempt_ids=hard_exempt_ids,
+                            breaker_ids=breaker_ids,
+                        )
+                    ]
                 )
 
             eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
@@ -637,12 +824,18 @@ class VllmInferenceEngine:
         ]
 
         if not self.active_model_key:
-            cmd.extend(["--enable-lora", "--max-lora-rank", "64", "--max-loras", "4"])
+            cmd.extend(["--enable-lora", "--max-lora-rank", "128", "--max-loras", "8"])
 
         dtype_str = "bfloat16" if cc_major >= 8 else "float16"
         cmd.extend(["--dtype", dtype_str])
 
-        if use_4bit:
+        vllm_quant = os.environ.get("EDDA_VLLM_QUANT", os.environ.get("EDDA_INFER_QUANT", "auto")).strip().lower()
+        if vllm_quant == "fp8":
+            cmd.extend(["--quantization", "fp8"])
+            self.precision_mode = f"vllm-fp8-{dtype_str}"
+        elif vllm_quant in ("bf16", "fp16", "none"):
+            self.precision_mode = f"vllm-{dtype_str}"
+        elif vllm_quant == "4bit" or use_4bit:
             cmd.extend(["--quantization", "bitsandbytes", "--load-format", "bitsandbytes"])
             self.precision_mode = f"vllm-4bit-{dtype_str}"
         else:
@@ -741,6 +934,54 @@ class VllmInferenceEngine:
             self.loaded_loras[adapter_key] = path_str
             return list(self.loaded_loras.keys())
 
+    def _ensure_scaled_lora_mounted(self, adapter_key: str, scale: float) -> str:
+        """
+        vLLM's OpenAI API does not accept per-request LoRA scaling, so when lora_scale != 1.0
+        we materialize a lightweight symlinked wrapper directory whose adapter_config.json has
+        lora_alpha = base_alpha * scale and mount it dynamically as `<adapter_key>__s<pct>`.
+        """
+        eff = max(0.05, min(1.5, float(scale)))
+        if abs(eff - 1.0) <= 0.02:
+            return adapter_key
+        src_path_str = self.loaded_loras.get(adapter_key)
+        if not src_path_str:
+            return adapter_key
+        pct = int(round(eff * 100))
+        scaled_key = f"{adapter_key}__s{pct}"
+        if scaled_key in self.loaded_loras:
+            return scaled_key
+
+        src_dir = Path(src_path_str)
+        cfg_file = src_dir / "adapter_config.json"
+        if not cfg_file.is_file():
+            return adapter_key
+
+        scaled_dir = src_dir.parent / "_scaled" / scaled_key
+        scaled_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            base_alpha = float(cfg.get("lora_alpha", cfg.get("r", 16)))
+            cfg["lora_alpha"] = round(base_alpha * eff, 4)
+            (scaled_dir / "adapter_config.json").write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            for child in src_dir.iterdir():
+                if child.name == "adapter_config.json":
+                    continue
+                dest = scaled_dir / child.name
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+                os.symlink(child.resolve(), dest)
+            self.mount_adapter(scaled_key, scaled_dir)
+            print(
+                f"[Edda Infer:vllm] Mounted scaled LoRA '{scaled_key}' (scale={eff:.2f}, alpha={cfg['lora_alpha']}).",
+                flush=True,
+            )
+            return scaled_key
+        except Exception as exc:
+            print(f"[Edda Infer:vllm] Scaled LoRA '{scaled_key}' fallback to 1.0 ({exc}).", flush=True)
+            return adapter_key
+
     def stream_chat(
         self,
         model_id: str,
@@ -752,15 +993,25 @@ class VllmInferenceEngine:
         enable_thinking: bool,
         stop_event: threading.Event,
         on_chunk: Callable[[str], None],
-        top_k: int = 20,
-        presence_penalty: float = 0.6,
+        top_k: int = 0,
+        min_p: float = 0.06,
+        presence_penalty: float = 0.15,
+        dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
     ) -> None:
-        del lora_scale  # vLLM OpenAI API does not support per-request adapter alpha scaling
+        del dry_multiplier  # vLLM OpenAI API does not expose DRY; guarded via min_p + gentle presence_penalty
         if not self.is_loaded():
             raise RuntimeError("vLLM server is not running")
 
-        served_model = model_id if model_id in self.loaded_loras else (self.active_model_key or self.base_model_id)
+        eff_lora_scale = max(0.0, min(1.5, float(lora_scale if lora_scale is not None else 1.0)))
+        if model_id in self.loaded_loras:
+            if eff_lora_scale <= 0.01:
+                served_model = self.active_model_key or self.base_model_id
+            else:
+                served_model = self._ensure_scaled_lora_mounted(model_id, eff_lora_scale)
+        else:
+            served_model = self.active_model_key or self.base_model_id
+
         body: Dict[str, Any] = {
             "model": served_model,
             "messages": messages,
@@ -772,10 +1023,13 @@ class VllmInferenceEngine:
         }
         if top_k and int(top_k) > 0:
             body["top_k"] = max(1, min(int(top_k), 200))
+        else:
+            body["top_k"] = -1
+        if min_p and float(min_p) > 0.0:
+            body["min_p"] = round(max(0.0, min(0.5, float(min_p))), 4)
+        # Never inject unbounded frequency_penalty in vLLM (it destroys Chinese punctuation/names in 2K+ chapters)
         if presence_penalty and float(presence_penalty) > 0.0:
-            eff_p = max(0.0, min(2.0, float(presence_penalty)))
-            body["presence_penalty"] = eff_p
-            body["frequency_penalty"] = round(min(1.0, eff_p * 0.25), 3)
+            body["presence_penalty"] = round(max(0.0, min(1.5, float(presence_penalty))), 3)
         if repetition_penalty and repetition_penalty > 1.0:
             body["repetition_penalty"] = float(repetition_penalty)
 

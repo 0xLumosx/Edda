@@ -264,8 +264,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [batchMode, setBatchMode] = useState<'separate' | 'merged'>('separate');
   const [autoClean, setAutoClean] = useState(true);
   const [splitMode, setSplitMode] = useState<'chapter' | 'length'>('chapter');
-  const [chunkChars, setChunkChars] = useState(1800);
-  const [overlapChars, setOverlapChars] = useState(150);
+  const [chunkChars, setChunkChars] = useState(1000);
+  const [overlapChars, setOverlapChars] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number; fileName: string } | null>(
     null
@@ -301,8 +301,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [synthNameSuffix, setSynthNameSuffix] = useState('-SFT');
   const [synthExtraTagsInput, setSynthExtraTagsInput] = useState('');
   const [synthTheme, setSynthTheme] = useState('');
-  const [synthStyleHint, setSynthStyleHint] = useState('白描冷峻，克制精准，靠动作与景物推进张力');
-  const [synthMaxSamples, setSynthMaxSamples] = useState(30);
+  const [synthStyleHint, setSynthStyleHint] = useState('');
+  const [synthMode, setSynthMode] = useState<'style_rewrite' | 'outline_prose'>('style_rewrite');
+  const [synthMinQuality, setSynthMinQuality] = useState(3);
+  const [synthMixReplay, setSynthMixReplay] = useState(true);
+  const [synthMaxSamples, setSynthMaxSamples] = useState(120);
   const [synthResume, setSynthResume] = useState(true);
   const [synthProvider, setSynthProvider] = useState<'editor_api' | 'worker' | 'external'>('editor_api');
   const [extBaseUrl, setExtBaseUrl] = useState('https://api.deepseek.com/v1');
@@ -315,6 +318,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     fileName: string;
     current: number;
     total: number;
+    keptCount?: number;
+    skippedLowQuality?: number;
+    skippedFailed?: number;
     resumedFrom?: number;
   } | null>(null);
   const [synthItemStatuses, setSynthItemStatuses] = useState<Record<string, BatchSynthItemStatus>>({});
@@ -468,9 +474,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     setSynthTargets(eligible);
     if (eligible.length === 1) {
       const ck = checkpoints[eligible[0].id];
-      setSynthOutputName(ck?.outputName || `${eligible[0].name}-SFT`);
+      const defSuffix = synthMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
+      setSynthOutputName(ck?.outputName || `${eligible[0].name}${defSuffix}`);
       if (ck?.maxSamples) {
-        setSynthMaxSamples(Math.max(1, Math.min(500, ck.maxSamples)));
+        setSynthMaxSamples(Math.max(1, Math.min(2000, ck.maxSamples)));
       }
     }
     setSynthResume(true);
@@ -561,6 +568,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             outputName: outName,
             bookTheme: synthTheme.trim(),
             styleHint: synthStyleHint.trim(),
+            synthMode,
+            minQualityScore: synthMinQuality,
+            mixGeneralReplay: synthMixReplay,
+            replayRatio: synthMixReplay ? 0.2 : 0,
             maxSamples: synthMaxSamples,
             extraTags,
             resume: synthResume,
@@ -584,6 +595,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 fileName: ds.name,
                 current: cur,
                 total: tot,
+                keptCount: evt.keptCount,
+                skippedLowQuality: evt.skippedLowQuality,
+                skippedFailed: evt.skippedFailed,
                 resumedFrom: evt.resumedFrom,
               });
               setSynthItemStatuses((prev) => ({
@@ -1370,7 +1384,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   <div className="form-row-2">
                     <div className="field-group">
                       <label className="field-label" htmlFor="ds-chunk">
-                        单段目标字数
+                        单段目标字数（方案A推荐 900–1100，自动去章标题与重复段）
                       </label>
                       <input
                         id="ds-chunk"
@@ -1380,12 +1394,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         step={100}
                         className="minimal-input mono"
                         value={chunkChars}
-                        onChange={(e) => setChunkChars(Number(e.target.value) || 1800)}
+                        onChange={(e) => setChunkChars(Number(e.target.value) || 1000)}
                       />
                     </div>
                     <div className="field-group">
                       <label className="field-label" htmlFor="ds-overlap">
-                        段落重叠字数
+                        段落重叠字数（SFT 推荐 0，纯 CPT 可设 100）
                       </label>
                       <input
                         id="ds-overlap"
@@ -1871,8 +1885,45 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             </div>
 
             <p className="field-hint">
-              自动逐段反推出【全书主旨 + 本章目标与禁区 + 角色状态卡 + 伏笔状态机 + 前序账本】配对正文。每完成 1 段即实时落盘，断网、关闭页面或手动停止后均可随时从断点续传。
+              只需上传原始小说 .txt，提炼时会自动剥离章节标题/脚注/重叠、按 600–1200 字切完整场景，并由 DeepSeek 自动过滤水文噪声、严格校验 JSON（失败重试/跳过不灌垃圾）。每完成 1 段实时落盘支持断点续传。
             </p>
+
+            <div className="field-group" style={{ marginBottom: 10 }}>
+              <label className="field-label">反推构造范式</label>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`segmented-item ${synthMode === 'style_rewrite' ? 'is-active' : ''}`}
+                  disabled={synthRunning}
+                  onClick={() => {
+                    setSynthMode('style_rewrite');
+                    if (synthTargets.length === 1) {
+                      setSynthOutputName(`${synthTargets[0].name}-StyleRewrite-SFT`);
+                    }
+                  }}
+                >
+                  方案 A：同构文风改写（推荐 · 根治复读与掉逻辑）
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${synthMode === 'outline_prose' ? 'is-active' : ''}`}
+                  disabled={synthRunning}
+                  onClick={() => {
+                    setSynthMode('outline_prose');
+                    if (synthTargets.length === 1) {
+                      setSynthOutputName(`${synthTargets[0].name}-Outline-SFT`);
+                    }
+                  }}
+                >
+                  方案 B：记忆对齐细纲直写
+                </button>
+              </div>
+              <p className="field-hint" style={{ marginTop: 4 }}>
+                {synthMode === 'style_rewrite'
+                  ? 'DeepSeek 将每段原著洗成等长平实白话逻辑初稿，构造「普通逻辑稿 → 原著文风」1:1 映射；推理时由强模型写逻辑稿，14B LoRA 专注改文风。'
+                  : '反推主旨、角色、细纲与前情账本（已修复跨章串台、主旨覆盖与 JSON 静默降级）。'}
+              </p>
+            </div>
 
             {synthTargets.some((t) => checkpoints[t.id]) && (
               <div className="subpanel" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2002,30 +2053,60 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               <div className="form-row-2">
                 <div className="field-group">
                   <label className="field-label" htmlFor="sy-style">
-                    文风基调参考
+                    目标文风标签（选填，建议简短统一；留空则无条件迁移）
                   </label>
                   <input
                     id="sy-style"
                     className="minimal-input"
                     value={synthStyleHint}
                     onChange={(e) => setSynthStyleHint(e.target.value)}
+                    placeholder="例：刘慈欣硬科幻（写作时输同名即可触发，不输也生效）"
                     disabled={synthRunning}
                   />
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor="sy-max">
-                    {synthTargets.length > 1 ? '每份最多提炼段数（1–500）' : '本次最多提炼段数（1–500）'}
+                    {synthTargets.length > 1 ? '每份最多提炼段数（1–2000）' : '本次最多提炼段数（1–2000）'}
                   </label>
                   <input
                     id="sy-max"
                     type="number"
                     min={1}
-                    max={500}
+                    max={2000}
                     className="minimal-input mono"
                     value={synthMaxSamples}
-                    onChange={(e) => setSynthMaxSamples(Math.max(1, Math.min(500, Number(e.target.value) || 30)))}
+                    onChange={(e) => setSynthMaxSamples(Math.max(1, Math.min(2000, Number(e.target.value) || 120)))}
                     disabled={synthRunning}
                   />
+                </div>
+              </div>
+
+              <div className="form-row-2">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="sy-qfloor">
+                    DeepSeek 场景去水阈值（1–5 分，低于此分自动过滤）
+                  </label>
+                  <input
+                    id="sy-qfloor"
+                    type="number"
+                    min={1}
+                    max={5}
+                    className="minimal-input mono"
+                    value={synthMinQuality}
+                    onChange={(e) => setSynthMinQuality(Math.max(1, Math.min(5, Number(e.target.value) || 3)))}
+                    disabled={synthRunning}
+                  />
+                </div>
+                <div className="field-group" style={{ justifyContent: 'flex-end' }}>
+                  <label className="check-pill" style={{ display: 'flex', height: 34, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={synthMixReplay}
+                      disabled={synthRunning}
+                      onChange={(e) => setSynthMixReplay(e.target.checked)}
+                    />
+                    <span>自动混入约 20% 中文逻辑/多轮防遗忘回放样本</span>
+                  </label>
                 </div>
               </div>
 
@@ -2123,6 +2204,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     </span>
                     <span className="mono">
                       {synthProgress.current} / {synthProgress.total}
+                      {synthProgress.keptCount !== undefined
+                        ? ` · 保留 ${synthProgress.keptCount} / 滤除 ${(synthProgress.skippedLowQuality || 0) + (synthProgress.skippedFailed || 0)}`
+                        : ''}
                     </span>
                   </div>
                   <div className="progress-track">

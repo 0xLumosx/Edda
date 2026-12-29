@@ -3,12 +3,16 @@ import type {
   AuthUser,
   Chapter,
   CharacterCard,
+  CompiledContextResponse,
   DatasetCleaningStats,
   DatasetContentResponse,
   DatasetItem,
   EditorBrainConfig,
+  ForeshadowingItem,
   GpuWorker,
+  MemoryDiffProposal,
   ModelsResponse,
+  NovelMemoryBundle,
   NovelSummary,
   NovelWorkMode,
   NovelWorkspace,
@@ -18,6 +22,7 @@ import type {
   TrainMethod,
   TrainingConfig,
   TrainingRun,
+  ChapterRoadmapItem,
 } from '../types';
 
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -107,6 +112,56 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getNovelMemory: (novelId: string) => request<NovelMemoryBundle>(`/api/novels/${novelId}/memory`),
+  saveNovelMemory: (novelId: string, payload: Partial<NovelMemoryBundle>) =>
+    request<{ ok: boolean } & NovelMemoryBundle>(`/api/novels/${novelId}/memory`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  compileContext: (
+    novelId: string,
+    payload: {
+      currentChapterNumber: number;
+      scenePrompt: string;
+      currentChapterContent?: string;
+      budgetChars?: number;
+      enableRetrieval?: boolean;
+      maxSnippets?: number;
+    }
+  ) =>
+    request<CompiledContextResponse>(`/api/novels/${novelId}/compile-context`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  indexNovelMemory: (novelId: string) =>
+    request<{ ok: boolean; totalIndexed: number; totalEmbedded: number; chunkStats: NovelMemoryBundle['chunkStats'] }>(
+      `/api/novels/${novelId}/index-memory`,
+      { method: 'POST', body: '{}' }
+    ),
+  extractMemoryDiff: (novelId: string, payload: { chapterId: string; content?: string }) =>
+    request<{
+      ok: boolean;
+      chapterId: string;
+      chapterNumber: number;
+      provider: string;
+      model: string;
+      diff: MemoryDiffProposal;
+    }>(`/api/novels/${novelId}/extract-memory-diff`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  applyMemoryDiff: (novelId: string, payload: { chapterId: string; diff: MemoryDiffProposal }) =>
+    request<{
+      ok: boolean;
+      chapter: Chapter;
+      characterCards: CharacterCard[];
+      foreshadowingItems: ForeshadowingItem[];
+      roadmap: ChapterRoadmapItem[];
+      memoryBundle: NovelMemoryBundle;
+    }>(`/api/novels/${novelId}/apply-memory-diff`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   createChapter: (novelId: string, payload: Partial<Chapter>) =>
     request<{ chapter: Chapter }>(`/api/novels/${novelId}/chapters`, {
       method: 'POST',
@@ -185,6 +240,10 @@ export const api = {
       outputName: string;
       bookTheme?: string;
       styleHint?: string;
+      synthMode?: 'style_rewrite' | 'outline_prose';
+      minQualityScore?: number;
+      mixGeneralReplay?: boolean;
+      replayRatio?: number;
       maxSamples?: number;
       extraTags?: string[];
       resume?: boolean;
@@ -197,9 +256,22 @@ export const api = {
       current?: number;
       total?: number;
       completed?: number;
+      keptCount?: number;
+      skippedLowQuality?: number;
+      skippedFailed?: number;
+      mixedReplayCount?: number;
       resumedFrom?: number;
       completedCount?: number;
       totalTarget?: number;
+      synthStats?: {
+        synthMode: string;
+        totalProcessed: number;
+        keptNovelSamples: number;
+        skippedLowQuality: number;
+        skippedFailed: number;
+        mixedReplayCount: number;
+        totalSaved: number;
+      } | null;
       dataset?: DatasetItem;
       error?: string;
     }) => void,
@@ -343,6 +415,22 @@ export const api = {
     }),
   testEditorApi: (payload: { baseUrl?: string; model?: string; apiKey?: string }) =>
     request<{ ok: boolean; model: string; latencyMs: number; reply: string }>('/api/admin/editor-api/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateEmbeddingApi: (payload: {
+    enabled?: boolean;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }) =>
+    request<{ ok: boolean; embeddingApi: EditorBrainConfig }>('/api/admin/embedding-api', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testEmbeddingApi: (payload: { baseUrl?: string; model?: string; apiKey?: string }) =>
+    request<{ ok: boolean; model: string; dims: number; latencyMs: number }>('/api/admin/embedding-api/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

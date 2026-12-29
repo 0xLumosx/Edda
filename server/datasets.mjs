@@ -483,19 +483,74 @@ function extractCleanOverlapTail(text, maxOverlapChars) {
   return picked.join('\n\n').trim();
 }
 
+const SCENE_BREAK_LINE_RE =
+  /^(?:[\s　]*(?:\*[\s　]*){3,}|[\s　]*(?:—|－|-|=|~|·|•|◆|◇|■|□|★|☆){3,}[\s　]*)$/;
+
+export function isChapterHeadingLine(line) {
+  const clean = String(line || '').trim();
+  if (!clean || clean.length > 60) return false;
+  return CHAPTER_HEADING_RE.test(clean);
+}
+
+export function stripLeadingChapterHeading(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  let chapterTitle = '';
+  let idx = 0;
+  while (idx < lines.length && !lines[idx].trim()) idx += 1;
+  if (idx < lines.length && isChapterHeadingLine(lines[idx])) {
+    chapterTitle = lines[idx].trim();
+    idx += 1;
+    while (idx < lines.length && !lines[idx].trim()) idx += 1;
+  }
+  return {
+    chapterTitle,
+    body: lines.slice(idx).join('\n').trim(),
+  };
+}
+
+function deduplicateRepeatedParagraphs(text) {
+  const paras = String(text || '')
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const kept = [];
+  const freq = new Map();
+  let prevNorm = '';
+  for (const p of paras) {
+    const norm = p.replace(/[\s\u3000，。！？、；：“”"‘’'（）()【】\[\]]+/g, '');
+    // Skip consecutive identical paragraphs (>=16 chars) or spam paragraphs repeated >3 times
+    if (norm.length >= 16) {
+      if (norm === prevNorm) continue;
+      const cnt = (freq.get(norm) || 0) + 1;
+      freq.set(norm, cnt);
+      if (norm.length >= 28 && cnt > 3) continue;
+    }
+    prevNorm = norm;
+    kept.push(p);
+  }
+  return kept.join('\n\n');
+}
+
 /**
- * Splits raw novel text (.txt / .md) into clean training chunks by chapter heading
- * or target character length with optional sentence/paragraph-aligned overlap,
- * always preserving standard double-newline (\n\n) paragraph breaks.
+ * Splits raw novel text (.txt / .md) into clean scene/paragraph-aligned chunks:
+ * - Strips chapter heading lines from prose body (stores them in `chapterTitle` & `chapterStart` metadata)
+ *   so SFT targets never inherit raw "第一章" headings.
+ * - Respects scene breaks (*** / ---) and deduplicates repeated filler paragraphs.
+ * - Defaults to zero-overlap ~1000-char scenes ideal for Scheme A style-rewrite SFT while
+ *   still supporting custom overlap for CPT.
  */
 export function chunkRawNovelText(rawText, options = {}) {
   const mode = options.splitMode === 'chapter' ? 'chapter' : 'length';
-  const chunkChars = Math.max(300, Math.min(8000, Number(options.chunkChars) || 1800));
-  const overlapChars = Math.max(0, Math.min(Math.floor(chunkChars / 3), Number(options.overlapChars) || 150));
+  const chunkChars = Math.max(300, Math.min(8000, Number(options.chunkChars) || 1000));
+  const overlapChars =
+    options.overlapChars === undefined || options.overlapChars === null
+      ? 0
+      : Math.max(0, Math.min(Math.floor(chunkChars / 3), Number(options.overlapChars) || 0));
 
   const cleaned = rawText.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!cleaned) return [];
 
+  /** @type {Array<{ chapterTitle: string, body: string }>} */
   const blocks = [];
 
   if (mode === 'chapter') {
@@ -505,39 +560,81 @@ export function chunkRawNovelText(rawText, options = {}) {
         const start = matches[i].index ?? 0;
         const end = i + 1 < matches.length ? matches[i + 1].index : cleaned.length;
         const segment = cleaned.slice(start, end).trim();
-        if (segment.length >= 80) {
-          blocks.push(segment);
+        const { chapterTitle, body } = stripLeadingChapterHeading(segment);
+        const dedupedBody = deduplicateRepeatedParagraphs(body);
+        if (dedupedBody.length >= 40) {
+          blocks.push({ chapterTitle, body: dedupedBody });
         }
       }
     }
   }
 
-  // Fallback to paragraph-aware length chunking (also breaks overlong chapters cleanly)
-  const sources = blocks.length > 0 ? blocks : [cleaned];
+  if (blocks.length === 0) {
+    const { chapterTitle, body } = stripLeadingChapterHeading(cleaned);
+    const dedupedBody = deduplicateRepeatedParagraphs(body || cleaned);
+    if (dedupedBody.length >= 40) {
+      blocks.push({ chapterTitle, body: dedupedBody });
+    }
+  }
+
+  /** @type {Array<{ text: string, chapterTitle?: string, chapterStart?: boolean }>} */
   const chunks = [];
 
-  for (const src of sources) {
-    if (src.length <= chunkChars * 1.35 && mode === 'chapter') {
-      chunks.push(normalizeParagraphBreaks(src));
+  for (const src of blocks) {
+    const pushChunk = (txt, isFirstInChapter) => {
+      const normalized = normalizeParagraphBreaks(txt);
+      if (normalized.length < 40) return;
+      const item = { text: normalized };
+      if (src.chapterTitle) item.chapterTitle = src.chapterTitle;
+      if (isFirstInChapter) item.chapterStart = true;
+      chunks.push(item);
+    };
+
+    if (src.body.length <= chunkChars * 1.3 && mode === 'chapter') {
+      pushChunk(src.body, true);
       continue;
     }
-    const paragraphs = src.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+
+    const rawParas = src.body.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+    const chapterChunks = [];
     let current = '';
-    for (const para of paragraphs) {
+
+    for (const para of rawParas) {
+      // Explicit scene separator inside a chapter -> flush current chunk if reasonably sized
+      if (SCENE_BREAK_LINE_RE.test(para)) {
+        if (current.trim().length >= Math.round(chunkChars * 0.45)) {
+          chapterChunks.push(current.trim());
+          current = '';
+        }
+        continue;
+      }
+
       if (current && current.length + para.length + 2 > chunkChars) {
-        chunks.push(current.trim());
+        chapterChunks.push(current.trim());
         const tail = overlapChars > 0 ? extractCleanOverlapTail(current, overlapChars) : '';
         current = tail ? `${tail}\n\n${para}` : para;
       } else {
         current = current ? `${current}\n\n${para}` : para;
       }
     }
-    if (current.trim().length >= 40) {
-      chunks.push(current.trim());
+
+    if (current.trim().length > 0) {
+      // Merge tiny trailing orphan paragraphs (<220 chars) back into the last chunk of the same chapter
+      if (
+        chapterChunks.length > 0 &&
+        current.trim().length < 220 &&
+        chapterChunks[chapterChunks.length - 1].length + current.trim().length + 2 <= chunkChars * 1.45
+      ) {
+        chapterChunks[chapterChunks.length - 1] = `${chapterChunks[chapterChunks.length - 1]}\n\n${current.trim()}`;
+      } else if (current.trim().length >= 60) {
+        chapterChunks.push(current.trim());
+      }
     }
+
+    chapterChunks.forEach((seg, idx) => pushChunk(seg, idx === 0));
   }
 
-  return chunks.map((text) => ({ text }));
+  return chunks;
 }
 
 export function saveDatasetRecords({ userId, name, filename, format, records, tags = [] }) {

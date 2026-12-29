@@ -15,6 +15,8 @@ import {
   getStorageConfigForWorker,
   getEditorBrainConfigForServer,
   getPublicEditorBrainConfig,
+  getEmbeddingConfigForServer,
+  getPublicEmbeddingConfig,
   createNovelForUser,
   listNovelsForUser,
   ensureDefaultNovelForUser,
@@ -38,6 +40,16 @@ import {
   retrieveHistoricalContext,
   synthesizeMemoryAlignedSft,
 } from './memory.mjs';
+import {
+  applyMemoryDiffToNovel,
+  buildMemoryDiffExtractionMessages,
+  compileSceneContext,
+  ensureNovelChunksIndexed,
+  fetchEmbeddings,
+  getNovelMemoryBundle,
+  indexChapterMemoryChunks,
+  saveNovelMemoryBundle,
+} from './memoryCompiler.mjs';
 import { workerHub } from './workerHub.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -168,7 +180,22 @@ function safeParseJson(str, fallback) {
   }
 }
 
+function stripJsonFenceServer(raw) {
+  const trimmed = String(raw || '').trim();
+  const thinkEnd = trimmed.lastIndexOf('</think>');
+  const cleaned = thinkEnd !== -1 ? trimmed.slice(thinkEnd + '</think>'.length).trim() : trimmed;
+  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) return fenced[1].trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return cleaned;
+}
+
 function mapNovelRow(novel) {
+  const bundle = novel?.id && novel?.user_id ? getNovelMemoryBundle(novel.id, novel.user_id) : null;
   return {
     id: novel.id,
     title: novel.title,
@@ -179,6 +206,11 @@ function mapNovelRow(novel) {
     characterCards: safeParseJson(novel.character_cards_json || '[]', []),
     roadmap: safeParseJson(novel.roadmap_json || '[]', []),
     foreshadowingItems: safeParseJson(novel.foreshadowing_json || '[]', []),
+    canonRules: bundle?.canonRules || [],
+    arcs: bundle?.arcs || [],
+    epistemicFacts: bundle?.epistemicFacts || [],
+    timelineEvents: bundle?.timelineEvents || [],
+    chunkStats: bundle?.chunkStats || { totalChunks: 0, embeddedChunks: 0 },
     autoArchive: novel.auto_archive === undefined ? true : Boolean(novel.auto_archive),
     autoCritic: Boolean(novel.auto_critic),
     recap: '',
@@ -1004,6 +1036,28 @@ const server = http.createServer(async (req, res) => {
           existing.id,
           user.id
         );
+        // Keep L3 memory chunk index fresh in background whenever prose content changes
+        if (typeof body.content === 'string' && body.content !== existing.content) {
+          const parentNovel = db
+            .prepare('SELECT id, character_cards_json FROM novels WHERE id = ? AND user_id = ?')
+            .get(existing.novel_id, user.id);
+          if (parentNovel) {
+            const charNames = safeParseJson(parentNovel.character_cards_json || '[]', [])
+              .map((c) => String(c?.name || '').trim())
+              .filter((n) => n.length >= 2);
+            void indexChapterMemoryChunks({
+              novelId: existing.novel_id,
+              userId: user.id,
+              chapter: {
+                id: existing.id,
+                number: existing.number,
+                title: String(body.title ?? existing.title),
+                content: body.content,
+              },
+              characterNames: charNames,
+            }).catch(() => {});
+          }
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1029,6 +1083,188 @@ const server = http.createServer(async (req, res) => {
           maxSnippets: Math.max(1, Math.min(8, Number(body.maxSnippets || 4))),
         });
         return sendJson(res, 200, { snippets });
+      }
+
+      // ───────── 50K-Word Hierarchical Memory CRUD, Context Compiler & Diff Archive ─────────
+      const memMatch = pathname.match(/^\/api\/novels\/([^/]+)\/memory$/);
+      if (memMatch && method === 'GET') {
+        const novel = db
+          .prepare('SELECT id FROM novels WHERE id = ? AND user_id = ?')
+          .get(memMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        return sendJson(res, 200, getNovelMemoryBundle(novel.id, user.id));
+      }
+
+      if (memMatch && method === 'PUT') {
+        const novel = db
+          .prepare('SELECT id FROM novels WHERE id = ? AND user_id = ?')
+          .get(memMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        const body = await readJsonBody(req);
+        const updated = saveNovelMemoryBundle(novel.id, user.id, body);
+        return sendJson(res, 200, { ok: true, ...updated });
+      }
+
+      const compileMatch = pathname.match(/^\/api\/novels\/([^/]+)\/compile-context$/);
+      if (compileMatch && method === 'POST') {
+        const novel = db
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+          .get(compileMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        const body = await readJsonBody(req);
+        const chapters = db
+          .prepare('SELECT id, number, title, content, summary, foreshadowing FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+          .all(novel.id, user.id);
+
+        const compiled = await compileSceneContext({
+          novel,
+          chapters,
+          userId: user.id,
+          currentChapterNumber: Number(body.currentChapterNumber || 1),
+          scenePrompt: String(body.scenePrompt || body.prompt || ''),
+          currentChapterContent: String(body.currentChapterContent || ''),
+          budgetChars: Number(body.budgetChars || 2200),
+          enableRetrieval: body.enableRetrieval !== false,
+          maxSnippets: Math.max(1, Math.min(6, Number(body.maxSnippets || 3))),
+        });
+        return sendJson(res, 200, compiled);
+      }
+
+      const indexMemMatch = pathname.match(/^\/api\/novels\/([^/]+)\/index-memory$/);
+      if (indexMemMatch && method === 'POST') {
+        const novel = db
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+          .get(indexMemMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        const chapters = db
+          .prepare('SELECT id, number, title, content FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+          .all(novel.id, user.id);
+        const charNames = safeParseJson(novel.character_cards_json || '[]', [])
+          .map((c) => String(c?.name || '').trim())
+          .filter((n) => n.length >= 2);
+        let totalIndexed = 0;
+        let totalEmbedded = 0;
+        for (const ch of chapters) {
+          const r = await indexChapterMemoryChunks({
+            novelId: novel.id,
+            userId: user.id,
+            chapter: ch,
+            characterNames: charNames,
+          });
+          totalIndexed += r.indexed;
+          totalEmbedded += r.embedded;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          totalIndexed,
+          totalEmbedded,
+          chunkStats: getNovelMemoryBundle(novel.id, user.id).chunkStats,
+        });
+      }
+
+      const extractDiffMatch = pathname.match(/^\/api\/novels\/([^/]+)\/extract-memory-diff$/);
+      if (extractDiffMatch && method === 'POST') {
+        const novel = db
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+          .get(extractDiffMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        const body = await readJsonBody(req);
+        const ch = db
+          .prepare('SELECT * FROM chapters WHERE id = ? AND novel_id = ? AND user_id = ?')
+          .get(String(body.chapterId || ''), novel.id, user.id);
+        if (!ch) return sendJson(res, 404, { error: '章节不存在' });
+        if (typeof body.content === 'string' && body.content.trim()) {
+          ch.content = body.content;
+        }
+        if (!String(ch.content || '').trim()) {
+          return sendJson(res, 400, { error: '章节正文为空，无法抽取记忆增量' });
+        }
+
+        const memoryBundle = getNovelMemoryBundle(novel.id, user.id);
+        const messages = buildMemoryDiffExtractionMessages({ novel, chapter: ch, memoryBundle });
+
+        const brainCfg = getEditorBrainConfigForServer();
+        let rawContent = '';
+        let usedProvider = 'worker';
+        let usedModel = DEFAULT_BASE_MODEL;
+        if (brainCfg.ready) {
+          rawContent = await callExternalOpenAi({
+            baseUrl: brainCfg.baseUrl,
+            apiKey: brainCfg.apiKey,
+            model: brainCfg.model,
+            messages,
+            temperature: 0.15,
+            maxTokens: 1600,
+          });
+          usedProvider = 'editor_api';
+          usedModel = brainCfg.model;
+        } else {
+          rawContent = await workerHub.runCompletionOnce({
+            messages,
+            temperature: 0.15,
+            topP: 0.85,
+            maxTokens: 1600,
+            enableThinking: false,
+          });
+          usedModel = workerHub.pickInferenceWorker()?.baseModel || DEFAULT_BASE_MODEL;
+        }
+
+        const parsed = JSON.parse(stripJsonFenceServer(rawContent));
+        return sendJson(res, 200, {
+          ok: true,
+          chapterId: ch.id,
+          chapterNumber: ch.number,
+          provider: usedProvider,
+          model: usedModel,
+          diff: {
+            summary: String(parsed?.summary || '').trim(),
+            foreshadowing: String(parsed?.foreshadowing || '').trim(),
+            characterUpdates: Array.isArray(parsed?.characterUpdates) ? parsed.characterUpdates : [],
+            foreshadowingUpdates: Array.isArray(parsed?.foreshadowingUpdates) ? parsed.foreshadowingUpdates : [],
+            newForeshadowing: Array.isArray(parsed?.newForeshadowing) ? parsed.newForeshadowing : [],
+            epistemicUpdates: Array.isArray(parsed?.epistemicUpdates) ? parsed.epistemicUpdates : [],
+            timelineEvents: Array.isArray(parsed?.timelineEvents) ? parsed.timelineEvents : [],
+          },
+        });
+      }
+
+      const applyDiffMatch = pathname.match(/^\/api\/novels\/([^/]+)\/apply-memory-diff$/);
+      if (applyDiffMatch && method === 'POST') {
+        const novel = db
+          .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
+          .get(applyDiffMatch[1], user.id);
+        if (!novel) return sendJson(res, 404, { error: '作品不存在' });
+        const body = await readJsonBody(req);
+        const ch = db
+          .prepare('SELECT * FROM chapters WHERE id = ? AND novel_id = ? AND user_id = ?')
+          .get(String(body.chapterId || ''), novel.id, user.id);
+        if (!ch) return sendJson(res, 404, { error: '章节不存在' });
+
+        const applied = applyMemoryDiffToNovel({
+          novel,
+          chapter: ch,
+          userId: user.id,
+          diff: body.diff || {},
+        });
+        const charNames = (applied.characterCards || [])
+          .map((c) => String(c?.name || '').trim())
+          .filter((n) => n.length >= 2);
+        await indexChapterMemoryChunks({
+          novelId: novel.id,
+          userId: user.id,
+          chapter: ch,
+          characterNames: charNames,
+        }).catch(() => {});
+
+        const updatedChapter = db.prepare('SELECT * FROM chapters WHERE id = ?').get(ch.id);
+        return sendJson(res, 200, {
+          ok: true,
+          chapter: mapChapterRow(updatedChapter),
+          characterCards: applied.characterCards,
+          foreshadowingItems: applied.foreshadowingItems,
+          roadmap: applied.roadmap,
+          memoryBundle: getNovelMemoryBundle(novel.id, user.id),
+        });
       }
 
       const addChapMatch = pathname.match(/^\/api\/novels\/([^/]+)\/chapters$/);
@@ -1057,8 +1293,8 @@ const server = http.createServer(async (req, res) => {
           String(body.title || `第${nextNum}章`),
           String(body.modelId || DEFAULT_BASE_MODEL),
           String(body.modelLabel || 'Edda Base'),
-          String(body.styleId || 'minimal-cold'),
-          String(body.styleLabel || '白描冷峻'),
+          String(body.styleId || ''),
+          String(body.styleLabel || ''),
           Number(body.targetWords || 2000),
           body.thinkingEnabled === false ? 0 : 1,
           now
@@ -1108,6 +1344,28 @@ const server = http.createServer(async (req, res) => {
           existing.id,
           user.id
         );
+        // Keep L3 memory chunk index fresh in background whenever prose content changes
+        if (typeof body.content === 'string' && body.content !== existing.content) {
+          const parentNovel = db
+            .prepare('SELECT id, character_cards_json FROM novels WHERE id = ? AND user_id = ?')
+            .get(existing.novel_id, user.id);
+          if (parentNovel) {
+            const charNames = safeParseJson(parentNovel.character_cards_json || '[]', [])
+              .map((c) => String(c?.name || '').trim())
+              .filter((n) => n.length >= 2);
+            void indexChapterMemoryChunks({
+              novelId: existing.novel_id,
+              userId: user.id,
+              chapter: {
+                id: existing.id,
+                number: existing.number,
+                title: String(body.title ?? existing.title),
+                content: body.content,
+              },
+              characterNames: charNames,
+            }).catch(() => {});
+          }
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1191,14 +1449,16 @@ const server = http.createServer(async (req, res) => {
           modelId: requestedModel,
           adapterInfo: adapterInfo || null,
           messages: Array.isArray(body.messages) ? body.messages : [],
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.75,
-          topP: typeof body.top_p === 'number' ? body.top_p : 0.85,
-          topK: typeof body.top_k === 'number' ? body.top_k : 20,
-          repetitionPenalty: typeof body.repetition_penalty === 'number' ? body.repetition_penalty : 1.05,
-          presencePenalty: typeof body.presence_penalty === 'number' ? body.presence_penalty : 0.6,
-          loraScale: typeof body.lora_scale === 'number' ? body.lora_scale : isLoraAdapter ? 0.65 : 1.0,
+          temperature: typeof body.temperature === 'number' ? body.temperature : 0.78,
+          topP: typeof body.top_p === 'number' ? body.top_p : 0.9,
+          topK: typeof body.top_k === 'number' ? body.top_k : 0,
+          minP: typeof body.min_p === 'number' ? body.min_p : 0.06,
+          repetitionPenalty: typeof body.repetition_penalty === 'number' ? body.repetition_penalty : 1.0,
+          presencePenalty: typeof body.presence_penalty === 'number' ? body.presence_penalty : 0.15,
+          dryMultiplier: typeof body.dry_multiplier === 'number' ? body.dry_multiplier : 0.8,
+          loraScale: typeof body.lora_scale === 'number' ? body.lora_scale : isLoraAdapter ? 0.85 : 1.0,
           maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : 3200,
-          enableThinking: typeof body.enable_thinking === 'boolean' ? body.enable_thinking : true,
+          enableThinking: typeof body.enable_thinking === 'boolean' ? body.enable_thinking : false,
         });
         return;
       }
@@ -1401,16 +1661,20 @@ const server = http.createServer(async (req, res) => {
             outputName: body.outputName,
             bookTheme: body.bookTheme,
             styleHint: body.styleHint,
+            synthMode: body.synthMode === 'outline_prose' ? 'outline_prose' : 'style_rewrite',
+            minQualityScore: body.minQualityScore !== undefined ? Number(body.minQualityScore) : 3,
+            mixGeneralReplay: body.mixGeneralReplay !== false,
+            replayRatio: body.replayRatio !== undefined ? Number(body.replayRatio) : 0.2,
             maxSamples: body.maxSamples,
             provider: reqProvider,
             externalConfig: effectiveExternal,
             resume: body.resume !== false,
             signal: abortCtrl.signal,
-            runWorkerCompletion: (messages) =>
+            runWorkerCompletion: (messages, opts = {}) =>
               workerHub.runCompletionOnce({
                 messages,
-                temperature: 0.3,
-                maxTokens: 1100,
+                temperature: opts.temperature ?? 0.3,
+                maxTokens: opts.maxTokens ?? 2200,
                 enableThinking: false,
                 signal: abortCtrl.signal,
               }),
@@ -1475,6 +1739,7 @@ const server = http.createServer(async (req, res) => {
 
           sendEvt({
             type: 'done',
+            synthStats: result.synthStats || null,
             dataset: {
               id: saved.id,
               ownerId: user.id,
@@ -2107,6 +2372,7 @@ const server = http.createServer(async (req, res) => {
             defaultBaseModel: DEFAULT_BASE_MODEL,
             storage: getPublicStorageSettings(),
             editorBrain: getPublicEditorBrainConfig(),
+            embeddingApi: getPublicEmbeddingConfig(),
             invites,
             members: members.map((m) => ({
               id: m.id,
@@ -2136,6 +2402,54 @@ const server = http.createServer(async (req, res) => {
             setSetting('editor_api_enabled', body.enabled ? '1' : '0');
           }
           return sendJson(res, 200, { ok: true, editorBrain: getPublicEditorBrainConfig() });
+        }
+
+        if (pathname === '/api/admin/embedding-api' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (body.baseUrl !== undefined) {
+            setSetting('embedding_api_base_url', String(body.baseUrl || '').trim() || 'https://api.siliconflow.cn/v1');
+          }
+          if (body.model !== undefined) {
+            setSetting('embedding_api_model', String(body.model || '').trim() || 'BAAI/bge-m3');
+          }
+          if (body.clearApiKey) {
+            setSetting('embedding_api_key', '');
+            setSetting('embedding_api_enabled', '0');
+          } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+            setSetting('embedding_api_key', body.apiKey.trim());
+          }
+          if (body.enabled !== undefined) {
+            setSetting('embedding_api_enabled', body.enabled ? '1' : '0');
+          }
+          return sendJson(res, 200, { ok: true, embeddingApi: getPublicEmbeddingConfig() });
+        }
+
+        if (pathname === '/api/admin/embedding-api/test' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const saved = getEmbeddingConfigForServer();
+          const baseUrl = String(body.baseUrl || saved.baseUrl || 'https://api.siliconflow.cn/v1').trim();
+          const model = String(body.model || saved.model || 'BAAI/bge-m3').trim();
+          const apiKey =
+            typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : saved.apiKey;
+          const t0 = Date.now();
+          const resEmb = await fetch(`${baseUrl.replace(/\/+$/, '')}/embeddings`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+            },
+            body: JSON.stringify({ model, input: ['测试中文长篇小说语义向量召回'] }),
+          });
+          const data = await resEmb.json().catch(() => ({}));
+          if (!resEmb.ok || !Array.isArray(data?.data?.[0]?.embedding)) {
+            return sendJson(res, 400, { error: data?.error?.message || `Embedding 接口测试失败 (HTTP ${resEmb.status})` });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            model,
+            dims: data.data[0].embedding.length,
+            latencyMs: Date.now() - t0,
+          });
         }
 
         if (pathname === '/api/admin/editor-api/test' && method === 'POST') {

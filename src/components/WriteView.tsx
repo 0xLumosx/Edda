@@ -24,36 +24,54 @@ import {
 } from '@phosphor-icons/react';
 import {
   DEFAULT_BASE_MODEL,
-  STYLE_PRESETS,
   TARGET_WORD_OPTIONS,
 } from '../data/presets';
 import { api } from '../lib/api';
 import { streamNovelCompletion } from '../lib/stream';
 import {
   buildBeatPlannerMessages,
+  buildLogicDraftMessages,
   buildManualContinueMessages,
   buildSceneBeatMessages,
+  buildStyleRewriteMessages,
+  inferNarrativePovFromText,
   parseScenePlan,
   recommendBeatCount,
+  splitDraftForStyleRewrite,
   stripSeamOverlap,
 } from '../lib/writingFlow';
 import type {
+  CanonRule,
+  CanonRuleCategory,
   Chapter,
   ChapterRoadmapItem,
   CharacterCard,
+  CompiledContextResponse,
   ConsistencyIssue,
   DraftSnapshot,
   EditorBrainConfig,
+  EpistemicFact,
   ForeshadowingItem,
   ForeshadowingStatus,
   LoraAdapter,
+  MemoryDiffProposal,
   ModelsResponse,
+  NovelArc,
   NovelSummary,
   NovelWorkMode,
   NovelWorkspace,
   RetrievedSnippet,
+  TimelineEvent,
   WritingParams,
 } from '../types';
+
+const CANON_CAT_LABEL: Record<CanonRuleCategory, string> = {
+  physics: '物理公理',
+  world_law: '世界铁律',
+  tech_spec: '技术边界',
+  taboo: '叙事红线',
+  theme: '核心主旨',
+};
 
 const FORESHADOW_STATUS_LABEL: Record<ForeshadowingStatus, string> = {
   open: '已埋未收',
@@ -154,20 +172,36 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [novelActionBusy, setNovelActionBusy] = useState(false);
 
   const [params, setParams] = useState<WritingParams>({
-    styleId: 'minimal-cold',
+    styleId: '',
     customStyle: '',
     targetWords: 2000,
-    enableThinking: true,
-    temperature: 0.75,
-    topP: 0.85,
-    topK: 20,
-    repetitionPenalty: 1.05,
-    presencePenalty: 0.6,
-    loraScale: 0.6,
+    enableThinking: false,
+    temperature: 0.78,
+    topP: 0.9,
+    topK: 0,
+    minP: 0.06,
+    repetitionPenalty: 1.0,
+    presencePenalty: 0.15,
+    dryMultiplier: 0.8,
+    loraScale: 0.85,
+    twoStageStyleRewrite: true,
+    memoryBudgetChars: 2200,
     autoExpand: true,
     includePrevEnding: true,
     enableMemoryRetrieval: true,
   });
+
+  const [compiledContext, setCompiledContext] = useState<CompiledContextResponse | null>(null);
+  const [pendingMemoryDiff, setPendingMemoryDiff] = useState<{
+    chapterId: string;
+    chapterNumber: number;
+    provider: string;
+    model: string;
+    diff: MemoryDiffProposal;
+  } | null>(null);
+  const [applyingMemoryDiff, setApplyingMemoryDiff] = useState(false);
+  const [reindexingMemory, setReindexingMemory] = useState(false);
+  const memoryBundleSaveTimer = useRef<number | null>(null);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [beatProgress, setBeatProgress] = useState<{
@@ -204,7 +238,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [customBaseInput, setCustomBaseInput] = useState('');
-  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [styleInputOpen, setStyleInputOpen] = useState(false);
   const [lengthMenuOpen, setLengthMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -213,7 +247,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const archivingChapterIdsRef = useRef<Set<string>>(new Set());
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
-  const styleMenuRef = useRef<HTMLDivElement | null>(null);
   const lengthMenuRef = useRef<HTMLDivElement | null>(null);
   const novelMenuRef = useRef<HTMLDivElement | null>(null);
   const bookTitleRef = useRef<HTMLInputElement | null>(null);
@@ -239,12 +272,22 @@ export const WriteView: React.FC<WriteViewProps> = ({
       setLastRetrieved([]);
       setErrorMsg(null);
       if (firstCh) {
-        const validStyle = STYLE_PRESETS.some((s) => s.id === firstCh.styleId)
-          ? firstCh.styleId
-          : 'minimal-cold';
+        const legacyPresetIds = new Set([
+          'minimal-cold',
+          'classic-literary',
+          'suspense-noir',
+          'poetic-lyrical',
+          'webnovel-brisk',
+          'lora-native',
+        ]);
+        const restoredCustom =
+          firstCh.styleId === 'custom' && firstCh.styleLabel && !legacyPresetIds.has(firstCh.styleId)
+            ? firstCh.styleLabel.trim()
+            : '';
         setParams((prev) => ({
           ...prev,
-          styleId: validStyle,
+          styleId: restoredCustom ? 'custom' : '',
+          customStyle: restoredCustom,
           targetWords: firstCh.targetWords || prev.targetWords,
         }));
       }
@@ -314,9 +357,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
       if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelMenuOpen(false);
       }
-      if (styleMenuOpen && styleMenuRef.current && !styleMenuRef.current.contains(target)) {
-        setStyleMenuOpen(false);
-      }
       if (lengthMenuOpen && lengthMenuRef.current && !lengthMenuRef.current.contains(target)) {
         setLengthMenuOpen(false);
       }
@@ -327,7 +367,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
-        setStyleMenuOpen(false);
         setLengthMenuOpen(false);
         setNovelMenuOpen(false);
         setInspectorOpen(false);
@@ -340,7 +379,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
       document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, styleMenuOpen, lengthMenuOpen, novelMenuOpen]);
+  }, [modelMenuOpen, lengthMenuOpen, novelMenuOpen]);
 
   const activeChapter = useMemo(
     () => chapters.find((c) => c.id === activeChapterId) || chapters[0] || null,
@@ -422,6 +461,158 @@ export const WriteView: React.FC<WriteViewProps> = ({
     scheduleNovelSave(next);
   };
 
+  const updateNovelMemoryBundle = (
+    patch: Partial<Pick<NovelWorkspace, 'canonRules' | 'arcs' | 'epistemicFacts' | 'timelineEvents'>>
+  ) => {
+    if (!novel) return;
+    const next: NovelWorkspace = { ...novel, ...patch, updatedAt: Date.now() };
+    setNovel(next);
+    if (memoryBundleSaveTimer.current) window.clearTimeout(memoryBundleSaveTimer.current);
+    const targetNovelId = next.id;
+    const payload = {
+      canonRules: next.canonRules || [],
+      arcs: next.arcs || [],
+      epistemicFacts: next.epistemicFacts || [],
+      timelineEvents: next.timelineEvents || [],
+    };
+    memoryBundleSaveTimer.current = window.setTimeout(() => {
+      memoryBundleSaveTimer.current = null;
+      api.saveNovelMemory(targetNovelId, payload).catch(() => {});
+    }, 450);
+  };
+
+  const handleAddCanonRule = () => {
+    if (!novel) return;
+    const next: CanonRule = {
+      id: `rule_${Date.now().toString(36)}`,
+      category: 'physics',
+      title: '',
+      content: '',
+      keywords: '',
+      isLocked: true,
+      priority: 8,
+    };
+    updateNovelMemoryBundle({ canonRules: [next, ...(novel.canonRules || [])] });
+  };
+
+  const handleUpdateCanonRule = (id: string, patch: Partial<CanonRule>) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      canonRules: (novel.canonRules || []).map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    });
+  };
+
+  const handleDeleteCanonRule = (id: string) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      canonRules: (novel.canonRules || []).filter((r) => r.id !== id),
+    });
+  };
+
+  const handleAddArc = () => {
+    if (!novel) return;
+    const list = novel.arcs || [];
+    const nextNum = list.length + 1;
+    const startCh = list.length > 0 ? Math.max(...list.map((a) => a.endChapter)) + 1 : 1;
+    const nextArc: NovelArc = {
+      id: `arc_${Date.now().toString(36)}`,
+      arcNumber: nextNum,
+      title: `第${nextNum}幕`,
+      startChapter: startCh,
+      endChapter: startCh + 4,
+      goal: '',
+      summary: '',
+      status: 'planned',
+    };
+    updateNovelMemoryBundle({ arcs: [...list, nextArc] });
+  };
+
+  const handleUpdateArc = (id: string, patch: Partial<NovelArc>) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      arcs: (novel.arcs || []).map((a) => (a.id === id ? { ...a, ...patch } : a)),
+    });
+  };
+
+  const handleDeleteArc = (id: string) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      arcs: (novel.arcs || []).filter((a) => a.id !== id),
+    });
+  };
+
+  const handleAddEpistemicFact = () => {
+    if (!novel) return;
+    const nextFact: EpistemicFact = {
+      id: `epi_${Date.now().toString(36)}`,
+      factKey: '',
+      factSummary: '',
+      introducedChapter: activeChapter?.number || 1,
+      knownBy: [],
+      unknownBy: [],
+      status: 'active',
+    };
+    updateNovelMemoryBundle({ epistemicFacts: [nextFact, ...(novel.epistemicFacts || [])] });
+  };
+
+  const handleUpdateEpistemicFact = (id: string, patch: Partial<EpistemicFact>) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      epistemicFacts: (novel.epistemicFacts || []).map((f) => (f.id === id ? { ...f, ...patch } : f)),
+    });
+  };
+
+  const handleDeleteEpistemicFact = (id: string) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      epistemicFacts: (novel.epistemicFacts || []).filter((f) => f.id !== id),
+    });
+  };
+
+  const handleAddTimelineEvent = () => {
+    if (!novel) return;
+    const nextEv: TimelineEvent = {
+      id: `tl_${Date.now().toString(36)}`,
+      chapterNumber: activeChapter?.number || 1,
+      storyTime: '',
+      location: '',
+      summary: '',
+      involvedChars: [],
+      keyItems: [],
+    };
+    updateNovelMemoryBundle({ timelineEvents: [...(novel.timelineEvents || []), nextEv] });
+  };
+
+  const handleUpdateTimelineEvent = (id: string, patch: Partial<TimelineEvent>) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      timelineEvents: (novel.timelineEvents || []).map((ev) => (ev.id === id ? { ...ev, ...patch } : ev)),
+    });
+  };
+
+  const handleDeleteTimelineEvent = (id: string) => {
+    if (!novel) return;
+    updateNovelMemoryBundle({
+      timelineEvents: (novel.timelineEvents || []).filter((ev) => ev.id !== id),
+    });
+  };
+
+  const handleReindexNovelMemory = async () => {
+    if (!novel || reindexingMemory) return;
+    setReindexingMemory(true);
+    try {
+      const res = await api.indexNovelMemory(novel.id);
+      setNovel((prev) => (prev ? { ...prev, chunkStats: res.chunkStats } : prev));
+      showToast(
+        `已完成 L3 记忆建库：共 ${res.chunkStats.totalChunks} 个历史块（其中 ${res.chunkStats.embeddedChunks} 块已向量化）`
+      );
+    } catch (err: any) {
+      showToast(err?.message || '重建记忆索引失败');
+    } finally {
+      setReindexingMemory(false);
+    }
+  };
+
   const updateActiveChapter = useCallback(
     (patch: Partial<Chapter>, saveImmediately = false) => {
       if (!activeChapter) return;
@@ -498,11 +689,15 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const handlePickTrainedModel = (ad: LoraAdapter) => {
     onSelectModelId(ad.adapterKey);
     setModelMenuOpen(false);
-    // Default thinking off for fine-tuned prose models to preserve style fidelity
-    if (params.enableThinking) {
-      setParams((p) => ({ ...p, enableThinking: false }));
-      showToast(`已选「${ad.name}」，已默认关闭思考模式以保持微调文风（可手动重开）`);
-    }
+    setParams((p) => ({
+      ...p,
+      enableThinking: false,
+    }));
+    showToast(
+      editorBrain?.ready
+        ? `已选「${ad.name}」：已默认关闭思考，支持「方案A 两阶段」写作（文风可填与 SFT 提炼一致的标签，或直接留空）`
+        : `已选「${ad.name}」：已默认关闭思考，文风可按需填写或留空`
+    );
     if (!ad.compatibleOnline && modelsData?.anyWorkerConnected) {
       requestModelHotSwitch({
         adapterKey: ad.adapterKey,
@@ -768,15 +963,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setNovelActionBusy(true);
     try {
       await flushPendingSaves();
-      const activeStyleLabel =
-        params.styleId === 'custom'
-          ? params.customStyle.trim() || '自定义文风'
-          : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+      const activeStyleLabel = params.customStyle.trim();
       const res = await api.createNovel({
         workMode: mode,
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
-        styleId: params.styleId,
+        styleId: activeStyleLabel ? 'custom' : '',
         styleLabel: activeStyleLabel,
         targetWords: params.targetWords,
       });
@@ -876,15 +1068,12 @@ export const WriteView: React.FC<WriteViewProps> = ({
     try {
       const nextNum = chapters.length > 0 ? Math.max(...chapters.map((c) => c.number)) + 1 : 1;
       const road = (novel.roadmap || []).find((r) => r.chapterNumber === nextNum);
-      const activeStyleLabel =
-        params.styleId === 'custom'
-          ? params.customStyle.trim() || '自定义文风'
-          : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+      const activeStyleLabel = params.customStyle.trim();
       const res = await api.createChapter(novel.id, {
         title: road?.title ? `第${nextNum}章　${road.title}` : `第${nextNum}章`,
         modelId: currentModelDisplay.id,
         modelLabel: currentModelDisplay.label,
-        styleId: params.styleId,
+        styleId: activeStyleLabel ? 'custom' : '',
         styleLabel: activeStyleLabel,
         targetWords: params.targetWords,
       });
@@ -929,16 +1118,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const buildSystemContent = (
     mode: 'write' | 'continue',
     snippets: RetrievedSnippet[],
-    options: { omitLengthRule?: boolean } = {}
+    options: { omitLengthRule?: boolean; compiledMemoryText?: string } = {}
   ): string => {
     const isShort = novel?.workMode === 'short';
-    const preset = STYLE_PRESETS.find((s) => s.id === params.styleId);
-    const styleGuide =
-      params.styleId === 'custom'
-        ? params.customStyle.trim()
-          ? `文风要求：${params.customStyle.trim()}`
-          : ''
-        : preset?.instruction || '';
+    const styleGuide = params.customStyle.trim() ? `目标文风：${params.customStyle.trim()}` : '';
 
     const sceneTarget = isShort
       ? params.targetWords
@@ -966,6 +1149,15 @@ export const WriteView: React.FC<WriteViewProps> = ({
     ].filter(Boolean);
 
     if (novel?.injectIntoPrompt) {
+      if (!isShort && options.compiledMemoryText && options.compiledMemoryText.trim()) {
+        const cleanTitle = novel.title.trim();
+        const titleLine =
+          cleanTitle && cleanTitle !== '未命名长篇' ? `【作品名】${cleanTitle}\n\n` : '';
+        systemParts.push(
+          `\n请严格遵循以下由上下文编译器按预算裁剪的四层长篇记忆锚点：\n${titleLine}${options.compiledMemoryText.trim()}`
+        );
+        return systemParts.join('\n');
+      }
       const loreBlocks: string[] = [];
       const cleanTitle = novel.title.trim();
       if (cleanTitle && cleanTitle !== '未命名长篇' && cleanTitle !== '未命名短篇' && !/^短篇新稿\s*\d+$/.test(cleanTitle)) {
@@ -1135,10 +1327,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const buildMessages = (
     userPrompt: string,
     mode: 'write' | 'continue',
-    snippets: RetrievedSnippet[]
+    snippets: RetrievedSnippet[],
+    compiledMemoryText = ''
   ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> => {
     const isShort = novel?.workMode === 'short';
-    const systemContent = buildSystemContent(mode, snippets);
+    const systemContent = buildSystemContent(mode, snippets, { compiledMemoryText });
 
     if (mode === 'continue' && activeChapter?.content.trim()) {
       const remembered = lastWritePromptRef.current[activeChapter.id] || '';
@@ -1205,22 +1398,29 @@ export const WriteView: React.FC<WriteViewProps> = ({
       lastWritePromptRef.current[activeChapter.id] = promptText;
     }
 
-    // Fetch lightweight cross-chapter historical prose snippets before streaming (long serialized mode only)
+    // Compile scene-scoped, budget-enforced 50K-word 4-layer memory context (L0 Canon/Physics + L1 Arc/Roadmap + L2 Cast/Epistemic/Foreshadow + L3 Ledger/Hybrid-RAG)
     let retrieved: RetrievedSnippet[] = [];
-    if (!isShort && novel.injectIntoPrompt && params.enableMemoryRetrieval && activeChapter.number > 1) {
+    let compiledMemoryText = '';
+    if (!isShort && novel.injectIntoPrompt) {
       try {
-        const ret = await api.retrieveContext(novel.id, {
+        const compiled = await api.compileContext(novel.id, {
           currentChapterNumber: activeChapter.number,
-          prompt: `${promptText}\n${activeChapter.content.slice(-400)}`,
-          characterCards: novel.characterCards,
-          maxSnippets: 4,
+          scenePrompt: promptText,
+          currentChapterContent: activeChapter.content.slice(-500),
+          budgetChars: params.memoryBudgetChars,
+          enableRetrieval: params.enableMemoryRetrieval && activeChapter.number > 1,
+          maxSnippets: 3,
         });
-        retrieved = ret.snippets || [];
+        compiledMemoryText = compiled.compiledMemoryText || '';
+        retrieved = compiled.retrievedSnippets || [];
+        setCompiledContext(compiled);
         setLastRetrieved(retrieved);
       } catch {
+        setCompiledContext(null);
         setLastRetrieved([]);
       }
     } else {
+      setCompiledContext(null);
       setLastRetrieved([]);
     }
 
@@ -1250,16 +1450,13 @@ export const WriteView: React.FC<WriteViewProps> = ({
       nextSnapshots = [snap, ...nextSnapshots].slice(0, 8);
     }
 
-    const activeStyleLabel =
-      params.styleId === 'custom'
-        ? params.customStyle.trim() || '自定义文风'
-        : STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+    const activeStyleLabel = params.customStyle.trim();
 
     const chapterId = activeChapter.id;
     const runMetaPatch: Partial<Chapter> = {
       modelId: currentModelDisplay.id,
       modelLabel: currentModelDisplay.label,
-      styleId: params.styleId,
+      styleId: activeStyleLabel ? 'custom' : '',
       styleLabel: activeStyleLabel,
       targetWords: params.targetWords,
       thinkingEnabled: params.enableThinking,
@@ -1308,6 +1505,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
     const plannedBeats =
       mode === 'write' && params.autoExpand ? recommendBeatCount(params.targetWords) : 1;
     const effLoraScale = currentModelDisplay.kind === 'lora' ? params.loraScale : 1.0;
+    const useTwoStageRewrite = Boolean(
+      params.twoStageStyleRewrite && currentModelDisplay.kind !== 'base' && editorBrain?.ready
+    );
 
     try {
       let finalContent = baseContent;
@@ -1315,7 +1515,145 @@ export const WriteView: React.FC<WriteViewProps> = ({
       let finalTokensPerSec: number | null = null;
       let finalDurationSec: number | null = null;
 
-      if (plannedBeats > 1) {
+      if (useTwoStageRewrite) {
+        // ───────── Scheme A Two-Stage Pipeline: Editor Brain Logic Draft -> Local LoRA Style Rewrite ─────────
+        setBeatProgress({
+          stage: 'planning',
+          index: 0,
+          total: 2,
+          title: `阶段 1/2 · ${editorBrain?.model || '编辑脑'} 撰写严密逻辑初稿`,
+        });
+
+        const shortMemoryFallback =
+          isShort && novel.injectIntoPrompt
+            ? [
+                novel.theme?.trim() ? `主旨：${novel.theme.trim()}` : '',
+                novel.worldSetting?.trim() ? `世界观：${novel.worldSetting.trim()}` : '',
+                (novel.characterCards || []).filter((c) => c.name.trim()).length > 0
+                  ? `主要角色：\n${(novel.characterCards || [])
+                      .filter((c) => c.name.trim())
+                      .map((c) => `- ${c.name}｜底线:${c.coreTraits}｜口癖:${c.speechStyle}｜现状:${c.currentState}`)
+                      .join('\n')}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : '';
+
+        const stage1TargetWords = Math.min(3600, Math.max(800, params.targetWords));
+        const logicMsgs = buildLogicDraftMessages({
+          compiledMemoryText: compiledMemoryText || shortMemoryFallback,
+          userPrompt: promptText,
+          targetWords: stage1TargetWords,
+          isShort,
+          mode,
+          title: novel.title,
+          chapterTitle: activeChapter.title,
+          prevEnding: params.includePrevEnding ? prevChapter?.content : '',
+          existingContent: mode === 'continue' ? prevContent : '',
+        });
+
+        const draftRes = await api.editorComplete(
+          {
+            messages: logicMsgs,
+            temperature: 0.45,
+            maxTokens: Math.min(4096, Math.round(stage1TargetWords * 1.55) + 400),
+            prefer: 'editor_api',
+          },
+          controller.signal
+        );
+        const logicDraft = String(draftRes.content || '').trim();
+        if (!logicDraft) {
+          throw new Error('阶段 1 编辑脑未返回有效剧情逻辑初稿');
+        }
+
+        const draftThinkingBanner = `[方案 A · 阶段 1 编辑脑（${draftRes.model}）剧情逻辑初稿]\n\n${logicDraft}`;
+        syncLiveChapter(baseContent, draftThinkingBanner);
+
+        const rewriteChunks = splitDraftForStyleRewrite(logicDraft, 900);
+        const inferredPov = inferNarrativePovFromText(`${promptText}\n${logicDraft}`);
+        const customStyleNote = params.customStyle.trim();
+
+        let accumulatedStyled = baseContent.trimEnd();
+        let totalGenTokens = 0;
+        let totalDuration = 0;
+
+        for (let cIdx = 0; cIdx < rewriteChunks.length; cIdx++) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const plainChunk = rewriteChunks[cIdx];
+          setBeatProgress({
+            stage: 'writing',
+            index: cIdx + 1,
+            total: rewriteChunks.length,
+            title: `阶段 2/2 · ${currentModelDisplay.label} 同构文风重写`,
+          });
+
+          const prevStyledTail = accumulatedStyled ? accumulatedStyled.slice(-240) : '';
+          const rewriteMsgs = buildStyleRewriteMessages({
+            plainDraft: plainChunk,
+            prevStyledTail,
+            narrativePov: inferredPov,
+            styleNote: customStyleNote,
+          });
+
+          const chunkMaxTokens = Math.min(3200, Math.round(plainChunk.length * 1.65) + 250);
+          const prefixBeforeChunk = accumulatedStyled;
+          const tokensBefore = totalGenTokens;
+
+          const chunkRes = await streamNovelCompletion({
+            model: currentModelDisplay.id,
+            messages: rewriteMsgs,
+            temperature: params.temperature,
+            topP: params.topP,
+            topK: params.topK,
+            minP: params.minP,
+            repetitionPenalty: params.repetitionPenalty,
+            presencePenalty: params.presencePenalty,
+            dryMultiplier: params.dryMultiplier,
+            loraScale: effLoraScale,
+            maxTokens: chunkMaxTokens,
+            enableThinking: false,
+            signal: controller.signal,
+            onDelta: ({ content, tokenCount }) => {
+              setLiveTokens(tokensBefore + tokenCount);
+              const cleanedSeg = prefixBeforeChunk ? stripSeamOverlap(prefixBeforeChunk, content) : content;
+              const combined =
+                prefixBeforeChunk && cleanedSeg
+                  ? `${prefixBeforeChunk}\n\n${cleanedSeg}`
+                  : prefixBeforeChunk || cleanedSeg;
+              syncLiveChapter(combined, draftThinkingBanner);
+            },
+          });
+
+          const finalSeg = prefixBeforeChunk
+            ? stripSeamOverlap(prefixBeforeChunk, chunkRes.content).trim()
+            : chunkRes.content.trim();
+          accumulatedStyled =
+            prefixBeforeChunk && finalSeg
+              ? `${prefixBeforeChunk}\n\n${finalSeg}`
+              : prefixBeforeChunk || finalSeg;
+          totalGenTokens += chunkRes.tokenCount;
+          totalDuration += chunkRes.durationSec;
+
+          syncLiveChapter(accumulatedStyled, draftThinkingBanner);
+          scheduleChapterSave(
+            {
+              ...baseChapterSnapshot,
+              content: accumulatedStyled,
+              thinking: draftThinkingBanner,
+              updatedAt: Date.now(),
+            },
+            true
+          );
+        }
+
+        finalContent = accumulatedStyled;
+        finalThinking = draftThinkingBanner;
+        finalDurationSec = Number(totalDuration.toFixed(1));
+        finalTokensPerSec = totalDuration > 0.1 ? Number((totalGenTokens / totalDuration).toFixed(1)) : null;
+      } else if (plannedBeats > 1) {
         setBeatProgress({
           stage: 'planning',
           index: 0,
@@ -1357,7 +1695,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
         }
 
         const plan = parseScenePlan(rawPlan, promptText, plannedBeats, params.targetWords);
-        const baseSystem = buildSystemContent('write', retrieved, { omitLengthRule: true });
+        const baseSystem = buildSystemContent('write', retrieved, {
+          omitLengthRule: true,
+          compiledMemoryText,
+        });
         let accumulatedProse = '';
         const thinkingBlocks: string[] = [];
         let totalGenTokens = 0;
@@ -1403,8 +1744,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
             temperature: params.temperature,
             topP: params.topP,
             topK: params.topK,
+            minP: params.minP,
             repetitionPenalty: params.repetitionPenalty,
             presencePenalty: params.presencePenalty,
+            dryMultiplier: params.dryMultiplier,
             loraScale: effLoraScale,
             maxTokens: beatMaxTokens,
             enableThinking: params.enableThinking,
@@ -1472,12 +1815,14 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
         const result = await streamNovelCompletion({
           model: currentModelDisplay.id,
-          messages: buildMessages(promptText, mode, retrieved),
+          messages: buildMessages(promptText, mode, retrieved, compiledMemoryText),
           temperature: params.temperature,
           topP: params.topP,
           topK: params.topK,
+          minP: params.minP,
           repetitionPenalty: params.repetitionPenalty,
           presencePenalty: params.presencePenalty,
+          dryMultiplier: params.dryMultiplier,
           loraScale: effLoraScale,
           maxTokens: estimatedMaxTokens,
           enableThinking: params.enableThinking,
@@ -1592,7 +1937,44 @@ export const WriteView: React.FC<WriteViewProps> = ({
     }
   };
 
-  // Extract chapter ledger + character state diff (locking coreTraits/speechStyle) + foreshadowing state machine transitions
+  // Extract 4-layer memory diff (summary + character dynamic states + foreshadowing + epistemic facts + timeline)
+  // Manual runs open a Diff Review panel first so writers verify changes before committing (prevents 50k-word drift).
+  const applyMemoryDiffNow = async (chapterId: string, diff: MemoryDiffProposal, silent = false) => {
+    if (!novel) return;
+    if (!silent) setApplyingMemoryDiff(true);
+    try {
+      const res = await api.applyMemoryDiff(novel.id, { chapterId, diff });
+      setChapters((prev) => prev.map((item) => (item.id === res.chapter.id ? res.chapter : item)));
+      setNovel((prev) =>
+        prev
+          ? {
+              ...prev,
+              characterCards: res.characterCards,
+              foreshadowingItems: res.foreshadowingItems,
+              roadmap: res.roadmap,
+              canonRules: res.memoryBundle.canonRules,
+              arcs: res.memoryBundle.arcs,
+              epistemicFacts: res.memoryBundle.epistemicFacts,
+              timelineEvents: res.memoryBundle.timelineEvents,
+              chunkStats: res.memoryBundle.chunkStats,
+              updatedAt: Date.now(),
+            }
+          : prev
+      );
+      setPendingMemoryDiff(null);
+      if (silent) {
+        showToast(`已自动归档第 ${res.chapter.number} 章账本、角色动态、信息差与时间线`);
+      } else {
+        setMemoryTab('ledger');
+        showToast(`已确认写入第 ${res.chapter.number} 章四层记忆，并同步更新 L3 检索索引`);
+      }
+    } catch (err: any) {
+      if (!silent) showToast(`写入记忆失败：${err?.message || '请稍后重试'}`);
+    } finally {
+      if (!silent) setApplyingMemoryDiff(false);
+    }
+  };
+
   const extractChapterMemory = async (targetChapter: Chapter | null, opts: { silent?: boolean } = {}) => {
     const ch = targetChapter || activeChapter;
     if (!ch?.content.trim() || !novel) return;
@@ -1600,156 +1982,27 @@ export const WriteView: React.FC<WriteViewProps> = ({
     archivingChapterIdsRef.current.add(ch.id);
     if (!opts.silent) setIsSummarizing(true);
 
-    const existingCardNames = (novel.characterCards || []).map((c) => c.name).filter(Boolean);
-    const activeFs = (novel.foreshadowingItems || []).filter((f) => f.status !== 'dropped');
-
     try {
-      const res = await api.editorComplete({
-        messages: [
-          {
-            role: 'system',
-            content:
-              '你是长篇小说记忆归档编辑。请客观阅读本章正文，严格输出一个合法 JSON 对象（不要额外说明文字），格式如下：\n' +
-              '{\n' +
-              '  "summary": "150-240字客观事实账本，按时间先后记录关键事件、物品变动、伤势与信息差，不写抒情评价",\n' +
-              '  "foreshadowing": "本章线索一句话概括（无则空）",\n' +
-              '  "characterUpdates": [{"name": "角色名", "currentState": "本章结束时的处境、伤势与心理", "relationships": "本章新发生的人物关系变动（无则空）"}],\n' +
-              '  "foreshadowingUpdates": [{"title": "已有伏笔标题", "status": "reinforced 或 resolved", "resolutionNote": "本章如何呼应或回收"}],\n' +
-              '  "newForeshadowing": [{"title": "新埋设伏笔短标题", "detail": "埋设细节", "targetChapter": null}]\n' +
-              '}\n' +
-              '注意：characterUpdates 只能更新动态处境与关系，绝不要改变角色原有性格底线。',
-          },
-          {
-            role: 'user',
-            content:
-              (existingCardNames.length > 0 ? `【已有角色卡名录】${existingCardNames.join('、')}\n` : '') +
-              (activeFs.length > 0
-                ? `【已有伏笔清单】\n${activeFs
-                    .map((f) => `- ${f.title}（${FORESHADOW_STATUS_LABEL[f.status]}，第${f.plantedChapter}章埋${f.detail ? `：${f.detail}` : ''}）`)
-                    .join('\n')}\n`
-                : '') +
-              `【章节】第${ch.number}章 ${ch.title}\n\n${ch.content.slice(0, 9500)}`,
-          },
-        ],
-        temperature: 0.2,
-        maxTokens: 1100,
+      const res = await api.extractMemoryDiff(novel.id, {
+        chapterId: ch.id,
+        content: ch.content,
       });
 
-      const parsed = JSON.parse(stripJsonFence(res.content));
-      const nextSummary = String(parsed?.summary || '').trim();
-      const nextForeshadow = String(parsed?.foreshadowing || '').trim();
-      const archivedLen = countProseChars(ch.content);
-
-      setChapters((prev) =>
-        prev.map((item) => {
-          if (item.id !== ch.id) return item;
-          const nextCh: Chapter = {
-            ...item,
-            summary: nextSummary || item.summary,
-            foreshadowing: nextForeshadow || item.foreshadowing,
-            archivedContentLen: archivedLen,
-            updatedAt: Date.now(),
-          };
-          scheduleChapterSave(nextCh, true);
-          return nextCh;
-        })
-      );
-
-      const novelPatch: Partial<NovelWorkspace> = {};
-
-      // Lock coreTraits & speechStyle: ONLY update currentState & relationships on existing cards
-      const updates: Array<{ name?: string; currentState?: string; relationships?: string }> =
-        Array.isArray(parsed?.characterUpdates) ? parsed.characterUpdates : [];
-      if (updates.length > 0) {
-        const nextCards = [...(novel.characterCards || [])];
-        for (const u of updates) {
-          const uname = String(u?.name || '').trim();
-          if (!uname) continue;
-          const idx = nextCards.findIndex((c) => c.name.trim() === uname);
-          if (idx !== -1) {
-            nextCards[idx] = {
-              ...nextCards[idx],
-              currentState: String(u.currentState || '').trim() || nextCards[idx].currentState,
-              relationships: String(u.relationships || '').trim() || nextCards[idx].relationships,
-            };
-          } else {
-            nextCards.push({
-              id: `char_${Date.now().toString(36)}_${nextCards.length}`,
-              name: uname,
-              coreTraits: '',
-              speechStyle: '',
-              currentState: String(u.currentState || '').trim(),
-              relationships: String(u.relationships || '').trim(),
-            });
-          }
-        }
-        novelPatch.characterCards = nextCards;
-      }
-
-      // Apply Foreshadowing State Machine deltas
-      const fsUpdates: Array<{ title?: string; status?: string; resolutionNote?: string }> =
-        Array.isArray(parsed?.foreshadowingUpdates) ? parsed.foreshadowingUpdates : [];
-      const newFsList: Array<{ title?: string; detail?: string; targetChapter?: number | null }> =
-        Array.isArray(parsed?.newForeshadowing) ? parsed.newForeshadowing : [];
-      if (fsUpdates.length > 0 || newFsList.length > 0) {
-        const nextFs = [...(novel.foreshadowingItems || [])];
-        for (const upd of fsUpdates) {
-          const utitle = String(upd?.title || '').trim();
-          if (!utitle) continue;
-          const idx = nextFs.findIndex(
-            (f) => f.title.trim() === utitle || f.title.includes(utitle) || utitle.includes(f.title.trim())
-          );
-          if (idx !== -1) {
-            const st = upd.status === 'resolved' ? 'resolved' : upd.status === 'reinforced' ? 'reinforced' : nextFs[idx].status;
-            nextFs[idx] = {
-              ...nextFs[idx],
-              status: st,
-              resolvedChapter: st === 'resolved' ? ch.number : nextFs[idx].resolvedChapter,
-              resolutionNote: String(upd.resolutionNote || '').trim() || nextFs[idx].resolutionNote,
-            };
-          }
-        }
-        const existingTitles = new Set(nextFs.map((f) => f.title.trim()));
-        for (const nf of newFsList) {
-          const ntitle = String(nf?.title || '').trim();
-          if (!ntitle || existingTitles.has(ntitle)) continue;
-          existingTitles.add(ntitle);
-          nextFs.unshift({
-            id: `fs_${Date.now().toString(36)}_${nextFs.length}`,
-            title: ntitle,
-            detail: String(nf?.detail || '').trim(),
-            plantedChapter: ch.number,
-            targetChapter: nf?.targetChapter ? Math.max(ch.number + 1, Number(nf.targetChapter)) : null,
-            status: 'open',
-            resolvedChapter: null,
-            resolutionNote: '',
-          });
-        }
-        novelPatch.foreshadowingItems = nextFs;
-      }
-
-      // Auto-advance matching roadmap chapter status
-      if ((novel.roadmap || []).some((r) => r.chapterNumber === ch.number)) {
-        novelPatch.roadmap = (novel.roadmap || []).map((r) =>
-          r.chapterNumber === ch.number
-            ? { ...r, status: archivedLen >= 4000 ? 'done' : 'drafting' }
-            : r
-        );
-      }
-
-      if (Object.keys(novelPatch).length > 0) {
-        updateNovelField(novelPatch);
-      }
-
       if (opts.silent) {
-        showToast(`已自动归档第 ${ch.number} 章账本、角色动态与伏笔状态`);
+        await applyMemoryDiffNow(ch.id, res.diff, true);
       } else {
-        setMemoryTab('ledger');
-        showToast('已归档本章事件账本，并同步更新角色动态与伏笔状态');
+        setPendingMemoryDiff({
+          chapterId: res.chapterId,
+          chapterNumber: res.chapterNumber,
+          provider: res.provider,
+          model: res.model,
+          diff: res.diff,
+        });
+        showToast('已抽取本章四层记忆增量，请在正文下方预览确认后写入');
       }
     } catch (err: any) {
       if (!opts.silent) {
-        showToast(`归档失败：${err?.message || '模型返回格式异常'}`);
+        showToast(`归档抽取失败：${err?.message || '模型返回格式异常'}`);
       }
     } finally {
       archivingChapterIdsRef.current.delete(ch.id);
@@ -2060,7 +2313,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
     .filter(Boolean);
   const hasDraft = paragraphs.length > 0;
   const primaryMode: 'write' | 'continue' = hasDraft ? 'continue' : 'write';
-  const currentStyleLabel = STYLE_PRESETS.find((s) => s.id === params.styleId)?.label || '白描冷峻';
+  const currentStyleLabel = params.customStyle.trim();
   const chapterModelAttr = resolveModelAttribution(
     activeChapter.modelId,
     activeChapter.modelLabel,
@@ -2404,6 +2657,77 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       placeholder="时代背景、地理风貌、核心规则…"
                     />
                   </div>
+                  {!isShortStory && (
+                    <div className="field-group">
+                      <div className="field-label-row">
+                        <span className="field-label">
+                          L0 硬科幻公理 / 世界铁律 ({(novel.canonRules || []).length})
+                        </span>
+                        <button type="button" className="link-btn" onClick={handleAddCanonRule}>
+                          <Plus size={11} style={{ marginRight: 2 }} />
+                          加铁律
+                        </button>
+                      </div>
+                      {(novel.canonRules || []).length === 0 ? (
+                        <p className="field-hint" style={{ fontSize: 11.5 }}>
+                          记录不可违背的物理/技术边界（如光速限制、能耗上限、核心装置代价），写前编译器按关键词自动注入相关铁律。
+                        </p>
+                      ) : (
+                        <div className="roadmap-list">
+                          {(novel.canonRules || []).map((rule) => (
+                            <div key={rule.id} className="fs-card">
+                              <div className="char-card-head">
+                                <select
+                                  className="minimal-input"
+                                  style={{ height: 26, fontSize: 11, width: 82, flexShrink: 0, padding: '0 4px' }}
+                                  value={rule.category}
+                                  onChange={(e) =>
+                                    handleUpdateCanonRule(rule.id, { category: e.target.value as CanonRuleCategory })
+                                  }
+                                >
+                                  {(Object.keys(CANON_CAT_LABEL) as CanonRuleCategory[]).map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {CANON_CAT_LABEL[cat]}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  className="minimal-input"
+                                  style={{ height: 26, fontSize: 12, fontWeight: 600 }}
+                                  value={rule.title}
+                                  onChange={(e) => handleUpdateCanonRule(rule.id, { title: e.target.value })}
+                                  placeholder="公理名（如：智子通信限制）"
+                                />
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ width: 24, height: 24 }}
+                                  onClick={() => handleDeleteCanonRule(rule.id)}
+                                  aria-label="删除铁律"
+                                >
+                                  <Trash size={12} />
+                                </button>
+                              </div>
+                              <input
+                                className="minimal-input"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                value={rule.content}
+                                onChange={(e) => handleUpdateCanonRule(rule.id, { content: e.target.value })}
+                                placeholder="不可违背的具体约束内容…"
+                              />
+                              <input
+                                className="minimal-input"
+                                style={{ height: 24, fontSize: 11 }}
+                                value={rule.keywords}
+                                onChange={(e) => handleUpdateCanonRule(rule.id, { keywords: e.target.value })}
+                                placeholder="触发关键词（逗号分隔，如：通信, 光速, 信号）"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <div className="bible-auto-box">
                     {!isShortStory && (
                       <label className="bible-toggle" style={{ marginBottom: 4 }}>
@@ -2434,8 +2758,84 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
               {!isShortStory && memoryTab === 'roadmap' && (
                 <div className="form-stack">
+                  <div className="field-group">
+                    <div className="field-label-row">
+                      <span className="field-label">L1 宏观卷/幕压缩摘要 ({(novel.arcs || []).length})</span>
+                      <button type="button" className="link-btn" onClick={handleAddArc}>
+                        + 加一幕
+                      </button>
+                    </div>
+                    {(novel.arcs || []).length === 0 ? (
+                      <p className="field-hint" style={{ fontSize: 11.5 }}>
+                        写 5 万字时建议每 3–5 章设一幕并写 150 字卷摘要，远期章节会自动折叠成卷摘要注入，避免注意力被冲散。
+                      </p>
+                    ) : (
+                      <div className="roadmap-list" style={{ marginBottom: 6 }}>
+                        {(novel.arcs || []).map((arc) => (
+                          <div key={arc.id} className="fs-card">
+                            <div className="char-card-head">
+                              <input
+                                className="minimal-input"
+                                style={{ height: 26, fontSize: 12, fontWeight: 600 }}
+                                value={arc.title}
+                                onChange={(e) => handleUpdateArc(arc.id, { title: e.target.value })}
+                                placeholder={`第${arc.arcNumber}幕标题`}
+                              />
+                              <span className="fs-chap-inputs mono" style={{ flexShrink: 0 }}>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  className="fs-mini-num"
+                                  value={arc.startChapter}
+                                  onChange={(e) =>
+                                    handleUpdateArc(arc.id, { startChapter: Math.max(1, Number(e.target.value) || 1) })
+                                  }
+                                />
+                                –
+                                <input
+                                  type="number"
+                                  min={1}
+                                  className="fs-mini-num"
+                                  value={arc.endChapter}
+                                  onChange={(e) =>
+                                    handleUpdateArc(arc.id, { endChapter: Math.max(1, Number(e.target.value) || 1) })
+                                  }
+                                />
+                                章
+                              </span>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 22, height: 22 }}
+                                onClick={() => handleDeleteArc(arc.id)}
+                                aria-label="删除幕"
+                              >
+                                <Trash size={11} />
+                              </button>
+                            </div>
+                            <input
+                              className="minimal-input"
+                              style={{ height: 25, fontSize: 11.5 }}
+                              value={arc.goal}
+                              onChange={(e) => handleUpdateArc(arc.id, { goal: e.target.value })}
+                              placeholder="本幕核心叙事目标…"
+                            />
+                            <textarea
+                              className="minimal-textarea"
+                              rows={2}
+                              style={{ fontSize: 11.5 }}
+                              value={arc.summary}
+                              onChange={(e) => handleUpdateArc(arc.id, { summary: e.target.value })}
+                              placeholder="写完本幕后填 150 字压缩卷摘要（替代远期逐章账本）…"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="field-label-row">
-                    <span className="field-label">10 章分章路线图</span>
+                    <span className="field-label">分章路线图</span>
                     <div className="toolbar-group" style={{ gap: 6 }}>
                       <button
                         type="button"
@@ -2647,6 +3047,75 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       })}
                     </div>
                   )}
+
+                  <div className="field-label-row" style={{ marginTop: 10 }}>
+                    <span className="field-label">
+                      L2 信息差矩阵：谁知道什么 ({(novel.epistemicFacts || []).length})
+                    </span>
+                    <button type="button" className="link-btn" onClick={handleAddEpistemicFact}>
+                      <Plus size={11} style={{ marginRight: 2 }} />
+                      加秘密
+                    </button>
+                  </div>
+                  {(novel.epistemicFacts || []).length === 0 ? (
+                    <p className="field-hint" style={{ fontSize: 11.5 }}>
+                      记录关键机密的“已知角色”与“不知情角色”，防止未在场人物突然未卜先知穿帮。归档章节时也会自动抽取更新。
+                    </p>
+                  ) : (
+                    <div className="roadmap-list">
+                      {(novel.epistemicFacts || []).map((ef) => (
+                        <div key={ef.id} className="fs-card">
+                          <div className="char-card-head">
+                            <input
+                              className="minimal-input"
+                              style={{ height: 26, fontSize: 12, fontWeight: 600 }}
+                              value={ef.factKey}
+                              onChange={(e) => handleUpdateEpistemicFact(ef.id, { factKey: e.target.value })}
+                              placeholder="秘密/事实短名"
+                            />
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={() => handleDeleteEpistemicFact(ef.id)}
+                              aria-label="删除信息差条目"
+                            >
+                              <Trash size={11} />
+                            </button>
+                          </div>
+                          <input
+                            className="minimal-input"
+                            style={{ height: 25, fontSize: 11.5 }}
+                            value={ef.factSummary}
+                            onChange={(e) => handleUpdateEpistemicFact(ef.id, { factSummary: e.target.value })}
+                            placeholder="一句话事实内容"
+                          />
+                          <input
+                            className="minimal-input"
+                            style={{ height: 24, fontSize: 11 }}
+                            value={(ef.knownBy || []).join('、')}
+                            onChange={(e) =>
+                              handleUpdateEpistemicFact(ef.id, {
+                                knownBy: e.target.value.split(/[,，、;；]+/).map((s) => s.trim()).filter(Boolean),
+                              })
+                            }
+                            placeholder="已知角色（顿号分隔）"
+                          />
+                          <input
+                            className="minimal-input"
+                            style={{ height: 24, fontSize: 11 }}
+                            value={(ef.unknownBy || []).join('、')}
+                            onChange={(e) =>
+                              handleUpdateEpistemicFact(ef.id, {
+                                unknownBy: e.target.value.split(/[,，、;；]+/).map((s) => s.trim()).filter(Boolean),
+                              })
+                            }
+                            placeholder="明确不知情角色（严禁穿帮，顿号分隔）"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2756,6 +3225,70 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         <div key={c.id} className="ledger-history-row">
                           <strong>第{c.number}章</strong>
                           <span>{c.summary || c.foreshadowing}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="field-label-row" style={{ marginTop: 8 }}>
+                    <span className="field-label">
+                      L2 时间线与关键物件 ({(novel.timelineEvents || []).length})
+                    </span>
+                    <button type="button" className="link-btn" onClick={handleAddTimelineEvent}>
+                      <Plus size={11} style={{ marginRight: 2 }} />
+                      加节点
+                    </button>
+                  </div>
+                  {(novel.timelineEvents || []).length > 0 && (
+                    <div className="roadmap-list">
+                      {(novel.timelineEvents || []).slice(-10).map((ev) => (
+                        <div key={ev.id} className="fs-card">
+                          <div className="char-card-head">
+                            <span className="model-tag mono" style={{ flexShrink: 0 }}>
+                              第{ev.chapterNumber}章
+                            </span>
+                            <input
+                              className="minimal-input"
+                              style={{ height: 24, fontSize: 11 }}
+                              value={ev.storyTime}
+                              onChange={(e) => handleUpdateTimelineEvent(ev.id, { storyTime: e.target.value })}
+                              placeholder="故事时间点"
+                            />
+                            <input
+                              className="minimal-input"
+                              style={{ height: 24, fontSize: 11 }}
+                              value={ev.location}
+                              onChange={(e) => handleUpdateTimelineEvent(ev.id, { location: e.target.value })}
+                              placeholder="地点"
+                            />
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={() => handleDeleteTimelineEvent(ev.id)}
+                              aria-label="删除时间线节点"
+                            >
+                              <Trash size={11} />
+                            </button>
+                          </div>
+                          <input
+                            className="minimal-input"
+                            style={{ height: 25, fontSize: 11.5 }}
+                            value={ev.summary}
+                            onChange={(e) => handleUpdateTimelineEvent(ev.id, { summary: e.target.value })}
+                            placeholder="不可逆关键事件描述…"
+                          />
+                          <input
+                            className="minimal-input"
+                            style={{ height: 24, fontSize: 11 }}
+                            value={(ev.keyItems || []).join('、')}
+                            onChange={(e) =>
+                              handleUpdateTimelineEvent(ev.id, {
+                                keyItems: e.target.value.split(/[,，、;；]+/).map((s) => s.trim()).filter(Boolean),
+                              })
+                            }
+                            placeholder="涉及物件/数据归属（顿号分隔）"
+                          />
                         </div>
                       ))}
                     </div>
@@ -3133,6 +3666,112 @@ export const WriteView: React.FC<WriteViewProps> = ({
               </div>
             )}
 
+            {pendingMemoryDiff && pendingMemoryDiff.chapterId === activeChapter.id && (
+              <section className="critic-panel" aria-label="写后四层记忆增量审核">
+                <div className="critic-head">
+                  <div className="toolbar-group" style={{ gap: 7 }}>
+                    <BookOpenText size={15} style={{ color: 'var(--accent)' }} />
+                    <strong className="critic-title">
+                      第 {pendingMemoryDiff.chapterNumber} 章记忆增量待确认（{pendingMemoryDiff.model} 抽取）
+                    </strong>
+                    <span className="panel-meta">核对无误后入库，防止误抽取滚雪球污染后续章节</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 26, height: 26 }}
+                    onClick={() => setPendingMemoryDiff(null)}
+                    aria-label="放弃本次增量"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+
+                <div className="form-stack" style={{ padding: '10px 14px 14px' }}>
+                  <div className="field-group">
+                    <label className="field-label">本章客观事实账本（可先手动修正）</label>
+                    <textarea
+                      className="minimal-textarea"
+                      rows={3}
+                      value={pendingMemoryDiff.diff.summary}
+                      onChange={(e) =>
+                        setPendingMemoryDiff((prev) =>
+                          prev ? { ...prev, diff: { ...prev.diff, summary: e.target.value } } : null
+                        )
+                      }
+                    />
+                  </div>
+                  {pendingMemoryDiff.diff.characterUpdates.length > 0 && (
+                    <div className="subpanel">
+                      <span className="field-label">角色动态状态更新（静态性格底线已锁定不改）</span>
+                      {pendingMemoryDiff.diff.characterUpdates.map((cu, idx) => (
+                        <p key={idx} className="field-hint" style={{ margin: '4px 0 0' }}>
+                          <strong>{cu.name}</strong>：{cu.currentState}
+                          {cu.relationships ? `｜关系：${cu.relationships}` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {(pendingMemoryDiff.diff.foreshadowingUpdates.length > 0 ||
+                    pendingMemoryDiff.diff.newForeshadowing.length > 0) && (
+                    <div className="subpanel">
+                      <span className="field-label">伏笔状态流转</span>
+                      {pendingMemoryDiff.diff.foreshadowingUpdates.map((fu, idx) => (
+                        <p key={`u-${idx}`} className="field-hint" style={{ margin: '4px 0 0' }}>
+                          [{fu.status === 'resolved' ? '已回收' : '呼应'}] {fu.title}：{fu.resolutionNote}
+                        </p>
+                      ))}
+                      {pendingMemoryDiff.diff.newForeshadowing.map((nf, idx) => (
+                        <p key={`n-${idx}`} className="field-hint" style={{ margin: '4px 0 0' }}>
+                          [新埋伏笔] {nf.title}：{nf.detail}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {pendingMemoryDiff.diff.epistemicUpdates.length > 0 && (
+                    <div className="subpanel">
+                      <span className="field-label">信息差矩阵更新（谁知道 / 谁不知情）</span>
+                      {pendingMemoryDiff.diff.epistemicUpdates.map((ep, idx) => (
+                        <p key={idx} className="field-hint" style={{ margin: '4px 0 0' }}>
+                          <strong>{ep.factKey}</strong>：{ep.factSummary}（已知：{(ep.knownBy || []).join('、') || '—'}｜不知：{(ep.unknownBy || []).join('、') || '—'}）
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {pendingMemoryDiff.diff.timelineEvents.length > 0 && (
+                    <div className="subpanel">
+                      <span className="field-label">时间线与物件节点</span>
+                      {pendingMemoryDiff.diff.timelineEvents.map((ev, idx) => (
+                        <p key={idx} className="field-hint" style={{ margin: '4px 0 0' }}>
+                          [{ev.storyTime || '未标时间'}{ev.location ? `·${ev.location}` : ''}] {ev.summary}
+                          {ev.keyItems?.length ? `（物件：${ev.keyItems.join('/')}）` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  <div className="toolbar-group">
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      disabled={applyingMemoryDiff}
+                      onClick={() => applyMemoryDiffNow(pendingMemoryDiff.chapterId, pendingMemoryDiff.diff, false)}
+                    >
+                      <Check size={13} />
+                      <span>{applyingMemoryDiff ? '正在写入并更新索引…' : '确认写入四层记忆库'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      disabled={applyingMemoryDiff}
+                      onClick={() => setPendingMemoryDiff(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
             {criticResult && criticResult.chapterId === activeChapter.id && (
               <section className="critic-panel" aria-label="写后防穿帮审校结果">
                 <div className="critic-head">
@@ -3240,14 +3879,32 @@ export const WriteView: React.FC<WriteViewProps> = ({
               </div>
             ) : null}
 
-            {params.styleId === 'custom' && (
-              <div className="custom-style-box">
+            {styleInputOpen && (
+              <div className="custom-style-box" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                 <input
                   className="minimal-input"
+                  style={{ flex: 1 }}
                   value={params.customStyle}
-                  onChange={(e) => setParams((p) => ({ ...p, customStyle: e.target.value }))}
-                  placeholder="自定义文风描述（例：汪曾祺式的冲淡白描，少形容词，注重器物与气候）"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setParams((p) => ({ ...p, styleId: val.trim() ? 'custom' : '', customStyle: val }));
+                    updateActiveChapter({ styleId: val.trim() ? 'custom' : '', styleLabel: val.trim() });
+                  }}
+                  placeholder="可选：输入目标文风（例：刘慈欣硬科幻，与 SFT 提炼所填一致；留空则由模型原味输出）"
                 />
+                {params.customStyle.trim() && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost"
+                    style={{ height: 30, padding: '0 8px', fontSize: 12 }}
+                    onClick={() => {
+                      setParams((p) => ({ ...p, styleId: '', customStyle: '' }));
+                      updateActiveChapter({ styleId: '', styleLabel: '' });
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
               </div>
             )}
 
@@ -3283,7 +3940,37 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     onChange={(e) => setParams((p) => ({ ...p, topP: parseFloat(e.target.value) }))}
                   />
                 </div>
-                <div className="slider-item" title="Qwen3 官方建议 Top-K = 20；设为 0 则关闭截断">
+                <div className="slider-item" title="自适应尾概率截断（推荐 0.05–0.08）：优于固定 Top-K，保留文学用词同时砍掉胡言与循环尾词">
+                  <div className="slider-head">
+                    <span>Min-P</span>
+                    <span className="mono">{params.minP > 0 ? params.minP.toFixed(2) : '关闭'}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.25}
+                    step={0.01}
+                    value={params.minP}
+                    onChange={(e) => setParams((p) => ({ ...p, minP: parseFloat(e.target.value) }))}
+                  />
+                </div>
+                <div className="slider-item" title="DRY 指数复读抑制（仅作用于已生成正文，绝不惩罚 Prompt 人名/专名与标点，推荐 0.6–1.0）">
+                  <div className="slider-head">
+                    <span>DRY 反复读</span>
+                    <span className="mono">{params.dryMultiplier > 0 ? params.dryMultiplier.toFixed(2) : '关闭'}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2.0}
+                    step={0.1}
+                    value={params.dryMultiplier}
+                    onChange={(e) =>
+                      setParams((p) => ({ ...p, dryMultiplier: parseFloat(e.target.value) }))
+                    }
+                  />
+                </div>
+                <div className="slider-item" title="启用 Min-P 时建议 Top-K 设为 0（关闭）">
                   <div className="slider-head">
                     <span>Top-K</span>
                     <span className="mono">{params.topK > 0 ? params.topK : '关闭'}</span>
@@ -3297,7 +3984,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     onChange={(e) => setParams((p) => ({ ...p, topK: parseInt(e.target.value, 10) }))}
                   />
                 </div>
-                <div className="slider-item">
+                <div className="slider-item" title="仅作用于生成正文；已启用 DRY 时建议保持 1.00">
                   <div className="slider-head">
                     <span>Repetition Penalty</span>
                     <span className="mono">{params.repetitionPenalty.toFixed(2)}</span>
@@ -3318,7 +4005,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 </div>
                 <div
                   className="slider-item"
-                  title="存在惩罚（Presence Penalty）：压制 Qwen3 非思考模式与 LoRA 复读循环，不惩罚换行和基础标点"
+                  title="轻度存在惩罚（推荐 0.10–0.25，已自动豁免标点/换行与中文常用虚词，vLLM 不再叠加全局 frequency_penalty）"
                 >
                   <div className="slider-head">
                     <span>Presence Penalty</span>
@@ -3327,7 +4014,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   <input
                     type="range"
                     min={0}
-                    max={1.5}
+                    max={1.0}
                     step={0.05}
                     value={params.presencePenalty}
                     onChange={(e) =>
@@ -3370,43 +4057,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
             <div className="composer-footer">
               <div className="composer-chips">
-                <div className="popover-anchor" ref={styleMenuRef}>
-                  <button
-                    type="button"
-                    className={`chip ${styleMenuOpen ? 'is-on' : ''}`}
-                    onClick={() => setStyleMenuOpen((v) => !v)}
-                    aria-expanded={styleMenuOpen}
-                  >
-                    <span>{currentStyleLabel}</span>
-                    <CaretDown size={11} />
-                  </button>
-                  {styleMenuOpen && (
-                    <div className="popover popover--up" role="listbox" aria-label="文风选择">
-                      <div className="popover-list">
-                        {STYLE_PRESETS.map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            role="option"
-                            aria-selected={params.styleId === s.id}
-                            className={`option-row ${params.styleId === s.id ? 'is-selected' : ''}`}
-                            onClick={() => {
-                              setParams((p) => ({ ...p, styleId: s.id }));
-                              updateActiveChapter({ styleId: s.id, styleLabel: s.label });
-                              setStyleMenuOpen(false);
-                            }}
-                          >
-                            <div className="option-top">
-                              <span>{s.label}</span>
-                              {params.styleId === s.id && <Check size={13} />}
-                            </div>
-                            <span className="option-desc">{s.shortDesc}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  className={`chip ${styleInputOpen || currentStyleLabel ? 'is-on' : ''}`}
+                  onClick={() => setStyleInputOpen((v) => !v)}
+                  aria-expanded={styleInputOpen}
+                  title="可选自定义目标文风；留空则不注入任何文风指令，原味释放微调模型"
+                >
+                  <span>
+                    {currentStyleLabel
+                      ? `文风 · ${currentStyleLabel.slice(0, 12)}${currentStyleLabel.length > 12 ? '…' : ''}`
+                      : '文风（留空）'}
+                  </span>
+                </button>
 
                 <div className="popover-anchor" ref={lengthMenuRef}>
                   <button
@@ -3450,7 +4113,30 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   )}
                 </div>
 
-                {params.targetWords >= 2500 && (
+                {currentModelDisplay.kind !== 'base' && (
+                  <button
+                    type="button"
+                    className={`chip ${params.twoStageStyleRewrite && editorBrain?.ready ? 'is-on' : ''}`}
+                    onClick={() => {
+                      if (!editorBrain?.ready) {
+                        showToast('请先在「节点与权限」配置强模型编辑脑 API（如 DeepSeek）即可开启方案 A 两阶段写作');
+                        return;
+                      }
+                      setParams((p) => ({ ...p, twoStageStyleRewrite: !p.twoStageStyleRewrite }));
+                    }}
+                    aria-pressed={Boolean(params.twoStageStyleRewrite && editorBrain?.ready)}
+                    title={
+                      editorBrain?.ready
+                        ? `方案 A 两阶段写作：先由 ${editorBrain.model} 依据四层记忆写逻辑初稿，再由微调模型逐段做同构文风改写（防复读、保逻辑）`
+                        : '需先在「节点与权限」配置强模型编辑脑 API（DeepSeek）'
+                    }
+                  >
+                    <MagicWand size={13} />
+                    <span>方案A 两阶段</span>
+                  </button>
+                )}
+
+                {params.targetWords >= 2500 && !(params.twoStageStyleRewrite && currentModelDisplay.kind !== 'base' && editorBrain?.ready) && (
                   <button
                     type="button"
                     className={`chip ${params.autoExpand ? 'is-on' : ''}`}
@@ -3565,9 +4251,19 @@ export const WriteView: React.FC<WriteViewProps> = ({
             </div>
 
             <div className="side-section">
-              <span className="side-title">长篇记忆开关</span>
+              <div className="field-label-row">
+                <span className="side-title">5 万字记忆与上下文编译器</span>
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={reindexingMemory}
+                  onClick={handleReindexNovelMemory}
+                >
+                  {reindexingMemory ? '建库中…' : '重建索引'}
+                </button>
+              </div>
               <label className="bible-toggle" style={{ padding: '4px 2px' }}>
-                <span>自动衔接上章末尾 2000 字</span>
+                <span>自动衔接上章末尾片段</span>
                 <input
                   type="checkbox"
                   checked={params.includePrevEnding}
@@ -3577,7 +4273,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                 />
               </label>
               <label className="bible-toggle" style={{ padding: '4px 2px' }}>
-                <span>跨章历史原文片段召回</span>
+                <span>L3 跨章混合检索（BM25 / 语义向量）</span>
                 <input
                   type="checkbox"
                   checked={params.enableMemoryRetrieval}
@@ -3586,7 +4282,79 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   }
                 />
               </label>
+              <div className="slider-item" style={{ marginTop: 6 }}>
+                <div className="slider-head">
+                  <span>单场记忆注入预算上限</span>
+                  <span className="mono">{params.memoryBudgetChars} 字</span>
+                </div>
+                <input
+                  type="range"
+                  min={1200}
+                  max={4000}
+                  step={200}
+                  value={params.memoryBudgetChars}
+                  onChange={(e) =>
+                    setParams((p) => ({ ...p, memoryBudgetChars: parseInt(e.target.value, 10) }))
+                  }
+                />
+              </div>
+              <div className="stat-list" style={{ marginTop: 8 }}>
+                <div className="stat-row">
+                  <span className="stat-key">L0 硬公理 / L1 卷幕</span>
+                  <span className="stat-val mono">
+                    {(novel.canonRules || []).length} 条 / {(novel.arcs || []).length} 幕
+                  </span>
+                </div>
+                <div className="stat-row">
+                  <span className="stat-key">L2 信息差 / 时间线</span>
+                  <span className="stat-val mono">
+                    {(novel.epistemicFacts || []).length} 条 / {(novel.timelineEvents || []).length} 条
+                  </span>
+                </div>
+                <div className="stat-row">
+                  <span className="stat-key">L3 历史分块索引</span>
+                  <span className="stat-val mono">
+                    {novel.chunkStats?.totalChunks || 0} 块（{novel.chunkStats?.embeddedChunks || 0} 向量）
+                  </span>
+                </div>
+              </div>
             </div>
+
+            {compiledContext && (
+              <div className="side-section">
+                <span className="side-title">
+                  最近一次上下文编译清单（{compiledContext.manifest.totalChars} / {compiledContext.manifest.budgetChars} 字）
+                </span>
+                <div className="subpanel form-stack" style={{ gap: 5 }}>
+                  <div className="field-hint" style={{ margin: 0 }}>
+                    检索引擎：
+                    <strong className="mono">
+                      {compiledContext.manifest.retrievalMode === 'hybrid_vector_bm25'
+                        ? '语义向量 + BM25'
+                        : compiledContext.manifest.retrievalMode === 'bm25_entity'
+                          ? 'BM25 + 实体加权'
+                          : '无历史块/未启用'}
+                    </strong>
+                  </div>
+                  {compiledContext.activeCharacters.length > 0 && (
+                    <div className="field-hint" style={{ margin: 0 }}>
+                      本场注入角色：{compiledContext.activeCharacters.join('、')}
+                    </div>
+                  )}
+                  {compiledContext.prunedCharacters.length > 0 && (
+                    <div className="field-hint" style={{ margin: 0, color: 'var(--text-muted)' }}>
+                      已裁剪未出场角色：{compiledContext.prunedCharacters.join('、')}
+                    </div>
+                  )}
+                  {compiledContext.manifest.layers.map((layer) => (
+                    <div key={layer.id} className="stat-row" style={{ fontSize: 11.5 }}>
+                      <span className="stat-key">{layer.label}</span>
+                      <span className="stat-val mono">{layer.chars} 字</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {lastRetrieved.length > 0 && (
               <div className="side-section">
@@ -3627,7 +4395,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         <span className="mono">{formatTime(snap.createdAt)}</span>
                       </div>
                       <span className="snapshot-sub">
-                        {snap.styleLabel} · {snap.charCount} 字
+                        {snap.styleLabel ? `${snap.styleLabel} · ` : ''}{snap.charCount} 字
                         {snap.tokensPerSec ? ` · ${snap.tokensPerSec} tok/s` : ''}
                       </span>
                     </button>

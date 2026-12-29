@@ -30,6 +30,7 @@ from torch.utils.data import Dataset
 from transformers import (
     AutoTokenizer,
     BitsAndBytesConfig,
+    EarlyStoppingCallback,
     Trainer,
     TrainerCallback,
     TrainingArguments,
@@ -377,51 +378,124 @@ class ChunkedCausalLMTrainer(Trainer):
         return (final_loss, {"loss": final_loss}) if return_outputs else final_loss
 
 
-def _sequence_logps(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+def _sequence_logps(logits: torch.Tensor, labels: torch.Tensor, average_log_prob: bool = True) -> torch.Tensor:
     shift_logits = logits[:, :-1, :].float()
     shift_labels = labels[:, 1:].clone()
     loss_mask = shift_labels != -100
     shift_labels[~loss_mask] = 0
     log_probs = F.log_softmax(shift_logits, dim=-1)
     per_token_logps = torch.gather(log_probs, dim=2, index=shift_labels.unsqueeze(2)).squeeze(2)
-    return (per_token_logps * loss_mask).sum(dim=-1)
+    token_sum = (per_token_logps * loss_mask).sum(dim=-1)
+    if average_log_prob:
+        counts = loss_mask.sum(dim=-1).clamp(min=1).to(token_sum.dtype)
+        return token_sum / counts
+    return token_sum
+
+
+def _chunked_sequence_logps(
+    model,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    labels: torch.Tensor,
+    chunk_size: int = 512,
+    average_log_prob: bool = True,
+) -> torch.Tensor:
+    """Computes sequence logps in chunks over lm_head to avoid 150k-vocab logits OOM on long novels."""
+    backbone, lm_head = _resolve_causal_backbone_and_head(model)
+    if backbone is None or lm_head is None or input_ids.shape[1] <= chunk_size:
+        out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        return _sequence_logps(out.logits, labels, average_log_prob=average_log_prob)
+
+    backbone_out = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    hidden = backbone_out[0] if isinstance(backbone_out, tuple) else backbone_out.last_hidden_state
+    shift_hidden = hidden[:, :-1, :]
+    shift_labels = labels[:, 1:]
+    seq_len = shift_hidden.shape[1]
+    head_dtype = lm_head.weight.dtype
+    use_ckpt = model.training and torch.is_grad_enabled()
+
+    def _chunk_logp(h_chunk: torch.Tensor, l_chunk: torch.Tensor) -> torch.Tensor:
+        logits_c = lm_head(h_chunk.to(head_dtype)).float()
+        mask_c = l_chunk != -100
+        safe_lbl = l_chunk.masked_fill(~mask_c, 0)
+        lp = F.log_softmax(logits_c, dim=-1)
+        tok_lp = torch.gather(lp, dim=2, index=safe_lbl.unsqueeze(2)).squeeze(2)
+        return (tok_lp * mask_c).sum(dim=-1)
+
+    total_lp = torch.zeros(input_ids.shape[0], device=input_ids.device, dtype=torch.float32)
+    for start in range(0, seq_len, chunk_size):
+        end = min(seq_len, start + chunk_size)
+        l_chunk = shift_labels[:, start:end]
+        if not (l_chunk != -100).any().item():
+            continue
+        h_chunk = shift_hidden[:, start:end, :]
+        if use_ckpt:
+            part = grad_checkpoint(_chunk_logp, h_chunk, l_chunk, use_reentrant=False)
+        else:
+            part = _chunk_logp(h_chunk, l_chunk)
+        total_lp = total_lp + part
+
+    if average_log_prob:
+        counts = (shift_labels != -100).sum(dim=-1).clamp(min=1).to(total_lp.dtype)
+        return total_lp / counts
+    return total_lp
 
 
 class DpoLoraTrainer(Trainer):
-    """Lightweight native DPO Trainer reusing frozen base weights via disable_adapter()."""
+    """
+    Lightweight native DPO Trainer reusing frozen base weights via disable_adapter().
+    Fixes transformers 4.46+/5.x gradient-accumulation scaling by disabling model_accepts_loss_kwargs,
+    uses chunked length-normalized logps (safe for long Chinese novel paragraphs), and adds a light
+    RPO/NLL anchor on chosen responses to prevent fluency collapse.
+    """
 
-    def __init__(self, *args, dpo_beta: float = 0.1, **kwargs):
+    def __init__(self, *args, dpo_beta: float = 0.1, rpo_alpha: float = 0.1, **kwargs):
         super().__init__(*args, **kwargs)
         self.dpo_beta = float(dpo_beta)
+        self.rpo_alpha = float(rpo_alpha)
+        # Critical: Trainer must divide loss by gradient_accumulation_steps instead of assuming
+        # compute_loss normalized over num_items_in_batch across the full accumulation window.
+        self.model_accepts_loss_kwargs = False
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        chosen_out = model(
-            input_ids=inputs["chosen_input_ids"],
-            attention_mask=inputs["chosen_attention_mask"],
+        pi_chosen = _chunked_sequence_logps(
+            model,
+            inputs["chosen_input_ids"],
+            inputs["chosen_attention_mask"],
+            inputs["chosen_labels"],
+            average_log_prob=True,
         )
-        rejected_out = model(
-            input_ids=inputs["rejected_input_ids"],
-            attention_mask=inputs["rejected_attention_mask"],
+        pi_rejected = _chunked_sequence_logps(
+            model,
+            inputs["rejected_input_ids"],
+            inputs["rejected_attention_mask"],
+            inputs["rejected_labels"],
+            average_log_prob=True,
         )
-        pi_chosen = _sequence_logps(chosen_out.logits, inputs["chosen_labels"])
-        pi_rejected = _sequence_logps(rejected_out.logits, inputs["rejected_labels"])
 
         unwrapped = model.module if hasattr(model, "module") else model
         with torch.no_grad(), unwrapped.disable_adapter():
-            ref_chosen_out = unwrapped(
-                input_ids=inputs["chosen_input_ids"],
-                attention_mask=inputs["chosen_attention_mask"],
+            ref_chosen = _chunked_sequence_logps(
+                unwrapped,
+                inputs["chosen_input_ids"],
+                inputs["chosen_attention_mask"],
+                inputs["chosen_labels"],
+                average_log_prob=True,
             )
-            ref_rejected_out = unwrapped(
-                input_ids=inputs["rejected_input_ids"],
-                attention_mask=inputs["rejected_attention_mask"],
+            ref_rejected = _chunked_sequence_logps(
+                unwrapped,
+                inputs["rejected_input_ids"],
+                inputs["rejected_attention_mask"],
+                inputs["rejected_labels"],
+                average_log_prob=True,
             )
-            ref_chosen = _sequence_logps(ref_chosen_out.logits, inputs["chosen_labels"])
-            ref_rejected = _sequence_logps(ref_rejected_out.logits, inputs["rejected_labels"])
 
         logits_diff = (pi_chosen - pi_rejected) - (ref_chosen - ref_rejected)
-        loss = -F.logsigmoid(self.dpo_beta * logits_diff).mean()
-        return (loss, chosen_out) if return_outputs else loss
+        dpo_loss = -F.logsigmoid(self.dpo_beta * logits_diff).mean()
+        # Light NLL anchor on chosen keeps literary fluency intact while pushing down rejected loops
+        nll_loss = -pi_chosen.mean()
+        loss = dpo_loss + self.rpo_alpha * nll_loss
+        return (loss, {"loss": loss}) if return_outputs else loss
 
 
 def _percentile(sorted_vals: List[int], q: float) -> int:
@@ -555,6 +629,18 @@ def _fit_sequence_with_eos(
     return body_ids + closing_suffix, True, bool(closing_suffix)
 
 
+def _align_prompt_prefix_len(prompt_ids: List[int], full_ids: List[int]) -> Tuple[int, bool]:
+    """
+    Ensures prompt_len matches the exact longest common token prefix of full_ids so BPE boundary
+    merges or template differences never misalign loss masks by even 1 token.
+    """
+    max_cmp = min(len(prompt_ids), len(full_ids))
+    lcp = 0
+    while lcp < max_cmp and prompt_ids[lcp] == full_ids[lcp]:
+        lcp += 1
+    return lcp, (lcp != len(prompt_ids))
+
+
 def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[str], None]) -> None:
     if stats.get("mode") == "cpt_packed":
         log(
@@ -569,6 +655,9 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
     trunc = int(stats.get("truncated_count", 0))
     eos_saved = int(stats.get("eos_preserved_on_trunc", 0))
     dropped = int(stats.get("dropped_prompt_too_long", 0))
+    dropped_trunc = int(stats.get("dropped_severe_truncation", 0))
+    prefix_realigned = int(stats.get("prefix_realigned_count", 0))
+    think_auto_aligned = int(stats.get("think_template_auto_aligned", 0))
     trunc_pct = (100.0 * trunc / total) if total > 0 else 0.0
 
     if raw_lengths:
@@ -580,7 +669,22 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
         log(
             f"[Dataset] Token 长度统计 (cutoff_len={cutoff_len}): "
             f"共 {total} 条样本 | min={min_l}, p50={p50}, p95={p95}, max={max_l} | "
-            f"超长截断: {trunc}/{total} ({trunc_pct:.1f}%)"
+            f"轻微截断: {trunc}/{total} ({trunc_pct:.1f}%)"
+        )
+
+    if dropped_trunc > 0:
+        log(
+            f"[Dataset] 已丢弃 {dropped_trunc} 条正文被截断超过 15% 的超长样本（防止完整提示词配半截正文导致提前停笔或细纲失配）；"
+            f"如需纳入请调高 cutoffLen 或缩短切片字数。"
+        )
+
+    if prefix_realigned > 0:
+        log(f"[Dataset] 已自动校正 {prefix_realigned} 条样本的 Prompt-Assistant BPE 边界对齐。")
+
+    if think_auto_aligned > 0:
+        log(
+            f"[Warning] 检测到 {think_auto_aligned} 条不含 <think> 思考链的正文样本开启了 qwen3Thinking=True；"
+            f"已自动按非思考前缀对齐 loss mask，避免把空 <think></think> 训进权重。"
         )
 
     if trunc > 0:
@@ -609,15 +713,21 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
 
 
 def _split_train_val(encoded: List[Dict[str, Any]], val_size: float, seed: int):
-    rng = random.Random(seed)
-    rng.shuffle(encoded)
+    """
+    Uses contiguous tail split for validation BEFORE shuffling train_ds.
+    Prevents sequential chunk leakage (adjacent novel chunks sharing context/names/tails)
+    so eval_loss reliably reflects true generalization and overfitting.
+    """
     val_ds = None
-    if val_size > 0 and len(encoded) >= 5:
-        n_val = max(1, int(round(len(encoded) * min(0.3, val_size))))
-        if len(encoded) - n_val >= 2:
-            val_ds = TokenizedCausalDataset(encoded[:n_val])
-            encoded = encoded[n_val:]
-    return TokenizedCausalDataset(encoded), val_ds
+    train_items = list(encoded)
+    if val_size > 0 and len(train_items) >= 5:
+        n_val = max(1, int(round(len(train_items) * min(0.3, val_size))))
+        if len(train_items) - n_val >= 2:
+            val_ds = TokenizedCausalDataset(train_items[-n_val:])
+            train_items = train_items[:-n_val]
+    rng = random.Random(seed)
+    rng.shuffle(train_items)
+    return TokenizedCausalDataset(train_items), val_ds
 
 
 def _build_causal_datasets(
@@ -639,6 +749,9 @@ def _build_causal_datasets(
         "truncated_count": 0,
         "eos_preserved_on_trunc": 0,
         "dropped_prompt_too_long": 0,
+        "dropped_severe_truncation": 0,
+        "prefix_realigned_count": 0,
+        "think_template_auto_aligned": 0,
         "raw_lengths": [],
     }
 
@@ -701,21 +814,48 @@ def _build_causal_datasets(
             msgs = _extract_sft_messages(rec, dataset_format)
             if not msgs:
                 continue
-            full_text = _apply_chat(tokenizer, msgs, add_generation_prompt=False, enable_thinking=qwen3_thinking)
             last_asst_idx = max(i for i, m in enumerate(msgs) if m["role"] == "assistant")
-            prompt_msgs = msgs[:last_asst_idx]
-            prompt_len = 0
-            if prompt_msgs:
-                prompt_text = _apply_chat(
-                    tokenizer, prompt_msgs, add_generation_prompt=True, enable_thinking=qwen3_thinking
-                )
-                prompt_len = len(tokenizer.encode(prompt_text, add_special_tokens=False))
+            last_asst_content = msgs[last_asst_idx]["content"]
+            sample_has_think = "</think>" in last_asst_content
+            # Qwen3 chat_template always emits `<think>\n\n</think>\n\n` on the final assistant turn
+            # when reasoning_content is empty. For non-CoT samples, always align prompt_text with
+            # enable_thinking=False so empty `<think></think>` tags are masked (-100) rather than trained.
+            effective_sample_thinking = bool(qwen3_thinking and sample_has_think)
+            if qwen3_thinking and not sample_has_think:
+                stats["think_template_auto_aligned"] += 1
 
+            full_text = _apply_chat(
+                tokenizer, msgs, add_generation_prompt=False, enable_thinking=effective_sample_thinking
+            )
+            prompt_msgs = msgs[:last_asst_idx]
             raw_ids = tokenizer.encode(full_text, add_special_tokens=False, truncation=False)
             if len(raw_ids) < 8:
                 continue
+
+            prompt_len = 0
+            if prompt_msgs:
+                prompt_text = _apply_chat(
+                    tokenizer,
+                    prompt_msgs,
+                    add_generation_prompt=True,
+                    enable_thinking=effective_sample_thinking,
+                )
+                prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+                prompt_len, shifted = _align_prompt_prefix_len(prompt_ids, raw_ids)
+                if shifted:
+                    stats["prefix_realigned_count"] += 1
+
             stats["total_checked"] += 1
             stats["raw_lengths"].append(len(raw_ids))
+
+            orig_asst_tokens = max(1, len(raw_ids) - prompt_len)
+            if len(raw_ids) > cutoff_len and prompt_msgs:
+                kept_asst_budget = max(0, cutoff_len - prompt_len - 2)
+                # Drop samples where truncation would chop >15% of assistant prose so the model
+                # never trains on full prompt -> half-finished prose + premature EOS.
+                if kept_asst_budget < int(orig_asst_tokens * 0.85):
+                    stats["dropped_severe_truncation"] += 1
+                    continue
 
             min_body_len = (prompt_len + 4) if prompt_msgs else 8
             full_ids, was_trunc, eos_ok = _fit_sequence_with_eos(
@@ -957,9 +1097,9 @@ class EddaTrainerCallback(TrainerCallback):
             with torch.inference_mode():
                 out_ids = model.generate(
                     **inputs,
-                    max_new_tokens=200,
+                    max_new_tokens=480,
                     do_sample=True,
-                    temperature=0.8,
+                    temperature=0.78,
                     top_p=0.9,
                     pad_token_id=self.tokenizer.eos_token_id,
                 )
@@ -989,10 +1129,12 @@ def _build_training_args(
     use_bf16: bool,
     use_fp16: bool,
     has_val: bool,
-    default_lr: float = 1e-4,
-) -> TrainingArguments:
+    is_full_ft: bool = False,
+    is_sft: bool = True,
+    default_lr: float = 2e-5,
+) -> Tuple[TrainingArguments, bool]:
     ta_sig = inspect.signature(TrainingArguments.__init__).parameters
-    epochs = float(config.get("epochs", 3))
+    epochs = float(config.get("epochs", 2))
     max_steps = int(config.get("maxSteps", -1))
     batch_size = max(1, int(config.get("batchSize", 1)))
     grad_accum = max(1, int(config.get("gradAccum", 8)))
@@ -1005,6 +1147,8 @@ def _build_training_args(
     grad_ckpt = bool(config.get("gradientCheckpoint", True))
     eval_steps = max(1, int(config.get("evalSteps", 20)))
     logging_steps = max(1, int(config.get("loggingSteps", 1)))
+    neftune_alpha = float(config.get("neftuneNoiseAlpha", 5.0 if is_sft else 0.0) or 0.0)
+    want_best_ckpt = bool(config.get("loadBestModelAtEnd", not is_full_ft)) and has_val and not is_full_ft
 
     ta_kwargs: Dict[str, Any] = {
         "output_dir": str(work_dir),
@@ -1015,7 +1159,7 @@ def _build_training_args(
         "weight_decay": weight_decay,
         "optim": optim,
         "logging_steps": logging_steps,
-        "save_strategy": "no",
+        "save_strategy": "steps" if want_best_ckpt else "no",
         "seed": seed,
         "bf16": use_bf16,
         "fp16": use_fp16,
@@ -1042,11 +1186,21 @@ def _build_training_args(
         ta_kwargs["per_device_eval_batch_size"] = 1
         ta_kwargs["prediction_loss_only"] = True
 
+    if want_best_ckpt:
+        ta_kwargs["save_steps"] = eval_steps
+        ta_kwargs["save_total_limit"] = 2
+        ta_kwargs["load_best_model_at_end"] = True
+        ta_kwargs["metric_for_best_model"] = "eval_loss"
+        ta_kwargs["greater_is_better"] = False
+
+    if neftune_alpha > 0 and "neftune_noise_alpha" in ta_sig:
+        ta_kwargs["neftune_noise_alpha"] = neftune_alpha
+
     if "gradient_checkpointing_kwargs" in ta_sig and grad_ckpt:
         ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
 
     ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_sig}
-    return TrainingArguments(**ta_kwargs)
+    return TrainingArguments(**ta_kwargs), want_best_ckpt
 
 
 def _load_records(dataset_path: Path) -> List[Dict[str, Any]]:
@@ -1250,13 +1404,15 @@ def _execute_strategy_core(
             total_params = sum(p.numel() for p in model.parameters())
             log(f"[Full-FT] Training all {total_params:,} parameters.")
 
-        default_lr = 2e-5 if is_full_ft else (5e-5 if is_dpo else 1e-4)
-        training_args = _build_training_args(
+        default_lr = 1e-5 if is_dpo else (2e-5 if is_full_ft else 2e-5)
+        training_args, using_best_ckpt = _build_training_args(
             work_dir=work_dir,
             config=config,
             use_bf16=use_bf16,
             use_fp16=use_fp16,
             has_val=val_ds is not None,
+            is_full_ft=is_full_ft,
+            is_sft=(train_method == "sft_lora"),
             default_lr=default_lr,
         )
 
@@ -1269,6 +1425,15 @@ def _execute_strategy_core(
             sample_steps=sample_steps,
             method_label=train_method,
         )
+        callbacks_list: List[TrainerCallback] = [callback]
+        early_stop_patience = int(config.get("earlyStoppingPatience", 3 if using_best_ckpt else 0) or 0)
+        if using_best_ckpt and early_stop_patience > 0 and int(config.get("maxSteps", -1)) <= 0:
+            callbacks_list.append(EarlyStoppingCallback(early_stopping_patience=early_stop_patience))
+            log(f"[Regularization] 已启用最优验证权重回滚 (eval_loss) 与早停 (patience={early_stop_patience})。")
+        elif using_best_ckpt:
+            log("[Regularization] 已启用按 eval_loss 自动保存并回滚最优 LoRA 权重。")
+        if getattr(training_args, "neftune_noise_alpha", None):
+            log(f"[Regularization] 已启用 NEFTune 嵌入噪声 (alpha={training_args.neftune_noise_alpha}) 防复读过拟合。")
 
         trainer_cls = DpoLoraTrainer if is_dpo else ChunkedCausalLMTrainer
         trainer_sig = inspect.signature(Trainer.__init__).parameters
@@ -1280,7 +1445,7 @@ def _execute_strategy_core(
             "train_dataset": train_ds,
             "eval_dataset": val_ds,
             "data_collator": collator,
-            "callbacks": [callback],
+            "callbacks": callbacks_list,
         }
         if "processing_class" in trainer_sig:
             trainer_kwargs["processing_class"] = tokenizer
@@ -1291,6 +1456,12 @@ def _execute_strategy_core(
 
         trainer = trainer_cls(**trainer_kwargs)
         trainer.train()
+
+        if using_best_ckpt and getattr(trainer.state, "best_model_checkpoint", None):
+            log(
+                f"[Save] 已自动回滚至验证集最优权重 {Path(trainer.state.best_model_checkpoint).name} "
+                f"(best eval_loss={trainer.state.best_metric:.4f})。"
+            )
 
         final_step = int(trainer.state.global_step or 0)
         if (

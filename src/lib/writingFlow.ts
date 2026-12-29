@@ -33,44 +33,27 @@ export function recommendBeatCount(targetWords: number): number {
 
 /**
  * Formats already-written prose for the `assistant` turn during multi-turn continuation.
- * Preserves full text up to `maxChars`; beyond that, anchors the opening tone and the
- * latest ~2550 characters on clean paragraph/sentence boundaries.
+ * Keeps a clean contiguous trailing window on paragraph/sentence boundaries and NEVER injects
+ * meta ellipsis placeholders inside `assistant` (which caused LoRA models to echo ellipsis text
+ * or repeat omitted middle scenes).
  */
-export function buildContinueAssistantContext(fullText: string, maxChars = 3200): string {
+export function buildContinueAssistantContext(fullText: string, maxChars = 2800): string {
   const cleaned = String(fullText || '').trim();
   if (!cleaned || cleaned.length <= maxChars) return cleaned;
 
-  const headTarget = 520;
-  const tailTarget = Math.max(1200, maxChars - headTarget - 80);
-
-  // Snap opening anchor to paragraph or sentence end
-  let head = cleaned.slice(0, headTarget + 160);
-  const headParaCut = head.lastIndexOf('\n\n', headTarget + 120);
-  if (headParaCut >= 220) {
-    head = head.slice(0, headParaCut).trim();
-  } else {
-    const headNl = head.lastIndexOf('\n', headTarget + 120);
-    if (headNl >= 220) {
-      head = head.slice(0, headNl).trim();
-    } else {
-      head = cleaned.slice(0, headTarget).trim();
-    }
-  }
-
-  // Snap trailing window to a clean paragraph or sentence start
-  const rawTailStart = Math.max(head.length, cleaned.length - tailTarget);
+  const rawTailStart = Math.max(0, cleaned.length - maxChars);
   let tail = cleaned.slice(rawTailStart);
-  if (rawTailStart > head.length && cleaned[rawTailStart - 1] !== '\n') {
+  if (rawTailStart > 0 && cleaned[rawTailStart - 1] !== '\n') {
     const paraIdx = tail.indexOf('\n\n');
-    if (paraIdx !== -1 && tail.length - paraIdx >= 900) {
+    if (paraIdx !== -1 && tail.length - paraIdx >= Math.round(maxChars * 0.45)) {
       tail = tail.slice(paraIdx + 2).trim();
     } else {
       const nlIdx = tail.indexOf('\n');
-      if (nlIdx !== -1 && tail.length - nlIdx >= 900) {
+      if (nlIdx !== -1 && tail.length - nlIdx >= Math.round(maxChars * 0.45)) {
         tail = tail.slice(nlIdx + 1).trim();
       } else {
         const m = tail.match(/[。！？!?…][”’」』）)]*/);
-        if (m && m.index !== undefined && tail.length - (m.index + m[0].length) >= 900) {
+        if (m && m.index !== undefined && tail.length - (m.index + m[0].length) >= Math.round(maxChars * 0.45)) {
           tail = tail.slice(m.index + m[0].length).trim();
         }
       }
@@ -78,10 +61,7 @@ export function buildContinueAssistantContext(fullText: string, maxChars = 3200)
   } else {
     tail = tail.trim();
   }
-
-  const omitted = Math.max(0, cleaned.length - head.length - tail.length);
-  if (omitted < 120) return cleaned;
-  return `${head}\n\n……（前文中段已写约 ${omitted} 字，以下紧接最新正文）……\n\n${tail}`;
+  return tail || cleaned.slice(-maxChars).trim();
 }
 
 /**
@@ -403,11 +383,20 @@ export function buildSceneBeatMessages(opts: {
   }
 
   const writtenChars = countProseCharsFlow(opts.accumulatedProse);
-  const assistantContext = buildContinueAssistantContext(opts.accumulatedProse);
+  const assistantContext = buildContinueAssistantContext(opts.accumulatedProse, 2400);
+  const doneBeatsRecap = opts.plan.beats
+    .slice(0, opts.beatIndex)
+    .map((b) => `- 第 ${b.index} 幕（已完成，严禁重复写）：${b.title} — ${b.summary.slice(0, 75)}`)
+    .join('\n');
 
   return [
     { role: 'system', content: beatSystemRules },
-    { role: 'user', content: overallUserTurn },
+    {
+      role: 'user',
+      content:
+        `${headingLabel}${prevChapterBlock}` +
+        `【前序已完成场次概要（仅供参考，严禁回头重写）】\n${doneBeatsRecap}`,
+    },
     { role: 'assistant', content: assistantContext },
     {
       role: 'user',
@@ -415,5 +404,131 @@ export function buildSceneBeatMessages(opts: {
         `前 ${opts.beatIndex} 幕正文已累计约 ${writtenChars} 字。请严格保持相同人称、人物性格与行文语气，` +
         `直接从上面最后一句之后无缝顺接往下写，严禁重复或概括前文已写过的情节与句子。\n\n${beatDirective}`,
     },
+  ];
+}
+
+// ───────── Scheme A: Two-Stage Decoupled Writing Flow (Editor Brain Logic Draft -> LoRA Style Rewrite) ─────────
+
+export const STYLE_REWRITE_SYSTEM_BASE =
+  '你是资深中文小说文风精修作家。请将给定的「剧情逻辑初稿」完整改写为目标文风的小说正文。\n' +
+  '改写铁律：\n' +
+  '1. 100% 忠实保留初稿中的全部事件顺序、因果逻辑、科学/设定推演步骤、人物性格与对话原意，绝不增删关键剧情，不篡改人设，不提前剧透。\n' +
+  '2. 重点重塑语言质感、句式节奏、画面意象、叙事视角与克制氛围，彻底消除套话与AI腔。\n' +
+  '3. 直接输出改写后的小说正文，不要写标题、开场白或解释，自然段落之间用空行分隔，严禁重复情节或复读句子。';
+
+export function inferNarrativePovFromText(text: string): string {
+  const s = String(text || '');
+  if (/第一人称/.test(s) && !/禁止.*第一人称|严禁.*第一人称/.test(s)) return '第一人称';
+  if (/第二人称/.test(s) && !/禁止.*第二人称|严禁.*第二人称/.test(s)) return '第二人称';
+  const stripped = s.replace(/“[^”\n]*”|"[^"\n]*"|「[^」\n]*」/g, '');
+  const compactLen = stripped.replace(/\s+/g, '').length;
+  if (compactLen >= 80) {
+    const firstHits = (stripped.match(/我/g) || []).length;
+    if (firstHits >= 4 && (firstHits * 100) / compactLen >= 0.5) return '第一人称';
+  }
+  return '第三人称';
+}
+
+export function buildLogicDraftMessages(opts: {
+  compiledMemoryText: string;
+  userPrompt: string;
+  targetWords: number;
+  isShort: boolean;
+  mode: 'write' | 'continue';
+  title?: string;
+  chapterTitle?: string;
+  prevEnding?: string;
+  existingContent?: string;
+}): ChatMsg[] {
+  const sysParts = [
+    '你是资深中文长篇小说编剧与科学逻辑架构师。请严格依据给定的记忆锚点、物理/世界观硬公理、角色性格底线、信息差矩阵与伏笔状态机，写出逻辑严密、因果扎实、绝不穿帮的「剧情逻辑初稿」。',
+    '重要原则：\n' +
+      '1. 优先保证事件因果链严谨、硬设定/物理推演自洽、人物不 OOC、严格遵守「不知情」信息差禁区与伏笔推进。\n' +
+      '2. 语言保持清晰平实流畅即可（后续会交由风格精修模型进行文风润色），切忌堆砌空洞辞藻、抒情套话或原地复读凑字数。\n' +
+      '3. 每个自然段都要推动实质性的动作、信息揭示或心理/推演变化，段落之间用空行分隔，不要写章节标题或幕标题。',
+    opts.compiledMemoryText ? `\n【本场精准编译记忆锚点】\n${opts.compiledMemoryText}` : '',
+  ].filter(Boolean);
+
+  const heading = opts.isShort
+    ? opts.title
+      ? `短篇标题：${opts.title}`
+      : '短篇小说'
+    : `章节：${opts.chapterTitle || '当前章节'}`;
+
+  const userParts = [heading];
+  if (opts.mode === 'continue' && opts.existingContent?.trim()) {
+    userParts.push(
+      `【已写正文末尾（请紧接最后一句继续往下推演，严禁重复已写情节）】\n${buildContinueAssistantContext(opts.existingContent, 1400)}`
+    );
+  } else if (!opts.isShort && opts.prevEnding?.trim()) {
+    userParts.push(`【上一章末尾衔接片段】\n${opts.prevEnding.trim().slice(-1000)}`);
+  }
+
+  userParts.push(
+    `【本场剧情细纲与推进指令（目标约 ${opts.targetWords} 字，请用扎实的细节与推演写满，不水字数）】\n${opts.userPrompt.trim() || '顺接前文自然推进下一场核心冲突。'}`
+  );
+
+  return [
+    { role: 'system', content: sysParts.join('\n\n') },
+    { role: 'user', content: userParts.join('\n\n') },
+  ];
+}
+
+export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 900): string[] {
+  const cleaned = String(draftText || '').replace(/\r\n?/g, '\n').trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= targetChunkChars * 1.35) return [cleaned];
+
+  const paras = cleaned.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let buf = '';
+
+  for (const p of paras) {
+    if (buf && buf.length + p.length + 2 > targetChunkChars) {
+      chunks.push(buf.trim());
+      buf = p;
+    } else {
+      buf = buf ? `${buf}\n\n${p}` : p;
+    }
+  }
+  if (buf.trim()) {
+    if (chunks.length > 0 && buf.trim().length < 240 && chunks[chunks.length - 1].length + buf.trim().length + 2 <= targetChunkChars * 1.45) {
+      chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}\n\n${buf.trim()}`;
+    } else {
+      chunks.push(buf.trim());
+    }
+  }
+  return chunks;
+}
+
+/**
+ * Matches server/memory.mjs Scheme A (`style_rewrite`) SFT training prompt 100% verbatim
+ * so the fine-tuned Qwen3-14B LoRA experiences zero train-inference distribution shift.
+ */
+export function buildStyleRewriteMessages(opts: {
+  plainDraft: string;
+  prevStyledTail?: string;
+  narrativePov?: string;
+  styleNote?: string;
+}): ChatMsg[] {
+  const pov = opts.narrativePov?.trim() || inferNarrativePovFromText(opts.plainDraft);
+  const sysContent = [
+    STYLE_REWRITE_SYSTEM_BASE,
+    `叙事人称锁定：${pov}`,
+    opts.styleNote?.trim() ? `目标文风：${opts.styleNote.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const userParts: string[] = [];
+  if (opts.prevStyledTail?.trim()) {
+    userParts.push(`【上一段已定稿末尾（仅用于衔接语气与节奏，严禁复述或照抄）】\n${opts.prevStyledTail.trim().slice(-240)}`);
+  }
+  userParts.push(`【叙事人称】${pov}`);
+  userParts.push(`【待文风改写的剧情逻辑初稿】\n${opts.plainDraft.trim()}`);
+
+  return [
+    { role: 'system', content: sysContent },
+    { role: 'user', content: userParts.join('\n\n') },
   ];
 }

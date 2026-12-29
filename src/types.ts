@@ -131,6 +131,108 @@ export interface RetrievedSnippet {
   text: string;
   matchedTerms: string[];
   score: number;
+  vecSim?: number | null;
+}
+
+export type CanonRuleCategory = 'theme' | 'physics' | 'world_law' | 'tech_spec' | 'taboo';
+
+export interface CanonRule {
+  id: string;
+  novelId?: string;
+  category: CanonRuleCategory;
+  title: string;
+  content: string;
+  keywords: string;
+  isLocked: boolean;
+  priority: number;
+  updatedAt?: number;
+}
+
+export interface NovelArc {
+  id: string;
+  novelId?: string;
+  arcNumber: number;
+  title: string;
+  startChapter: number;
+  endChapter: number;
+  goal: string;
+  summary: string;
+  status: 'planned' | 'drafting' | 'done';
+  updatedAt?: number;
+}
+
+export interface EpistemicFact {
+  id: string;
+  novelId?: string;
+  factKey: string;
+  factSummary: string;
+  introducedChapter: number;
+  knownBy: string[];
+  unknownBy: string[];
+  status: 'active' | 'public' | 'obsolete';
+  updatedAt?: number;
+}
+
+export interface TimelineEvent {
+  id: string;
+  novelId?: string;
+  chapterNumber: number;
+  storyTime: string;
+  location: string;
+  summary: string;
+  involvedChars: string[];
+  keyItems: string[];
+  createdAt?: number;
+}
+
+export interface MemoryChunkStats {
+  totalChunks: number;
+  embeddedChunks: number;
+}
+
+export interface NovelMemoryBundle {
+  canonRules: CanonRule[];
+  arcs: NovelArc[];
+  epistemicFacts: EpistemicFact[];
+  timelineEvents: TimelineEvent[];
+  chunkStats: MemoryChunkStats;
+}
+
+export interface CompiledContextManifest {
+  totalChars: number;
+  budgetChars: number;
+  retrievalMode: string;
+  layers: Array<{ id: string; label: string; chars: number; cap: number }>;
+}
+
+export interface CompiledContextResponse {
+  compiledMemoryText: string;
+  activeCharacters: string[];
+  prunedCharacters: string[];
+  retrievedSnippets: RetrievedSnippet[];
+  manifest: CompiledContextManifest;
+}
+
+export interface MemoryDiffProposal {
+  summary: string;
+  foreshadowing: string;
+  characterUpdates: Array<{ name: string; currentState: string; relationships: string }>;
+  foreshadowingUpdates: Array<{ title: string; status: string; resolutionNote: string }>;
+  newForeshadowing: Array<{ title: string; detail: string; targetChapter?: number | null }>;
+  epistemicUpdates: Array<{
+    factKey: string;
+    factSummary: string;
+    knownBy: string[];
+    unknownBy: string[];
+    status?: string;
+  }>;
+  timelineEvents: Array<{
+    storyTime: string;
+    location: string;
+    summary: string;
+    involvedChars: string[];
+    keyItems: string[];
+  }>;
 }
 
 export type NovelWorkMode = 'long' | 'short';
@@ -157,6 +259,11 @@ export interface NovelWorkspace {
   characterCards: CharacterCard[];
   roadmap: ChapterRoadmapItem[];
   foreshadowingItems: ForeshadowingItem[];
+  canonRules?: CanonRule[];
+  arcs?: NovelArc[];
+  epistemicFacts?: EpistemicFact[];
+  timelineEvents?: TimelineEvent[];
+  chunkStats?: MemoryChunkStats;
   autoArchive: boolean;
   autoCritic: boolean;
   recap: string;
@@ -210,9 +317,13 @@ export interface WritingParams {
   temperature: number;
   topP: number;
   topK: number;
+  minP: number;
   repetitionPenalty: number;
   presencePenalty: number;
+  dryMultiplier: number;
   loraScale: number;
+  twoStageStyleRewrite: boolean;
+  memoryBudgetChars: number;
   autoExpand: boolean;
   includePrevEnding: boolean;
   enableMemoryRetrieval: boolean;
@@ -289,6 +400,9 @@ export interface TrainingConfig {
   gradientCheckpoint: boolean;
   packing: boolean;
   qwen3Thinking: boolean;
+  neftuneNoiseAlpha?: number;
+  loadBestModelAtEnd?: boolean;
+  earlyStoppingPatience?: number;
   valSize: number;
   evalSteps: number;
   saveSteps: number;
@@ -409,6 +523,7 @@ export interface AdminOverview {
     sharedFsDir: string;
   };
   editorBrain: EditorBrainConfig;
+  embeddingApi?: EditorBrainConfig;
   invites: Array<{
     code: string;
     created_at: number;

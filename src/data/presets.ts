@@ -1,4 +1,4 @@
-import type { StylePreset, TrainMethod, TrainingConfig } from '../types';
+import type { TrainMethod, TrainingConfig } from '../types';
 
 export const DEFAULT_BASE_MODEL = 'Qwen/Qwen3-14B';
 
@@ -42,50 +42,6 @@ export const TRAIN_METHOD_OPTIONS: Array<{
   },
 ];
 
-export const STYLE_PRESETS: StylePreset[] = [
-  {
-    id: 'minimal-cold',
-    label: '白描冷峻',
-    shortDesc: '克制精准，靠动作与景物立意',
-    instruction:
-      '文风要求：白描冷峻、语言克制精准。少用空洞形容词与直白心理独白，多用具体的动作、器物、光影和潜台词推进情绪与张力。',
-  },
-  {
-    id: 'classic-literary',
-    label: '古风雅致',
-    shortDesc: '清雅留白，章句有金石气',
-    instruction:
-      '文风要求：古风清雅，句式疏密有致，保留古典白话的韵律与留白感，忌生硬堆砌辞藻与网络流行语。',
-  },
-  {
-    id: 'suspense-noir',
-    label: '悬疑幽微',
-    shortDesc: '细节埋伏，氛围层层收紧',
-    instruction:
-      '文风要求：悬疑幽微，注重环境压迫感与信息差控制，通过异常细节与对话停顿埋设伏笔，结尾留有钩子。',
-  },
-  {
-    id: 'poetic-lyrical',
-    label: '诗意沉郁',
-    shortDesc: '意象绵密，具冷冽寓言质感',
-    instruction:
-      '文风要求：诗意沉郁，善用冷色调意象与长短句交错，赋予日常场景命运感与余韵，同时保持叙事清晰推进。',
-  },
-  {
-    id: 'webnovel-brisk',
-    label: '节奏明快',
-    shortDesc: '强冲突高推进，画面感利落',
-    instruction:
-      '文风要求：节奏明快、冲突清晰，对话利落有锋芒，减少冗长铺垫，每一段都推动情节或人物关系发生实质变化。',
-  },
-  {
-    id: 'custom',
-    label: '自定义文风',
-    shortDesc: '由你指定独特腔调',
-    instruction: '',
-  },
-];
-
 // Scene-sized targets (1800-2500 recommended per scene) + full long-chapter targets (6000-8000)
 export const TARGET_WORD_OPTIONS = [1000, 1800, 2500, 4000, 6000, 8000];
 
@@ -94,19 +50,19 @@ export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
   trainMode: 'auto',
   precision: '4bit',
   loraR: 16,
-  loraAlpha: 32,
+  loraAlpha: 16,
   loraDropout: 0.05,
   targetModules: 'all-linear',
   useRslora: false,
   useDora: false,
   dpoBeta: 0.1,
   allowLocalFullModelCache: false,
-  epochs: 3,
+  epochs: 2,
   maxSteps: -1,
   batchSize: 1,
   gradAccum: 8,
-  cutoffLen: 6144,
-  learningRate: 8e-5,
+  cutoffLen: 4096,
+  learningRate: 2e-5,
   lrScheduler: 'cosine',
   warmupRatio: 0.05,
   weightDecay: 0.01,
@@ -115,6 +71,9 @@ export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
   gradientCheckpoint: true,
   packing: false,
   qwen3Thinking: false,
+  neftuneNoiseAlpha: 5,
+  loadBestModelAtEnd: true,
+  earlyStoppingPatience: 3,
   valSize: 0.1,
   evalSteps: 10,
   saveSteps: 50,
@@ -132,22 +91,47 @@ export interface GpuTrainingPreset {
 
 export const GPU_TRAINING_PRESETS: GpuTrainingPreset[] = [
   {
-    id: '5090-14b-qlora',
-    label: 'RTX 5090 32GB · 14B QLoRA',
-    meta: '4-bit NF4 · len 6144 · r=16 · lr 8e-5',
+    id: '5090-14b-style-rewrite',
+    label: 'RTX 5090 32GB · 14B 方案A文风改写（推荐）',
+    meta: '4-bit · r=16 α=16 · lr 2e-5 · 2ep · NEFTune 5 · 最优回滚',
     patch: {
       precision: '4bit',
       loraR: 16,
-      loraAlpha: 32,
+      loraAlpha: 16,
       targetModules: 'all-linear',
       batchSize: 1,
       gradAccum: 8,
-      cutoffLen: 6144,
-      learningRate: 8e-5,
+      cutoffLen: 4096,
+      learningRate: 2e-5,
       optim: 'paged_adamw_8bit',
       gradientCheckpoint: true,
+      neftuneNoiseAlpha: 5,
+      loadBestModelAtEnd: true,
+      earlyStoppingPatience: 3,
       maxSteps: -1,
-      epochs: 3,
+      epochs: 2,
+    },
+  },
+  {
+    id: '5090-14b-attn-preserve',
+    label: 'RTX 5090 32GB · 14B 轻改 Attention 保逻辑',
+    meta: '仅 q/k/v/o_proj · 不动 MLP · lr 3e-5 · 1.5ep',
+    patch: {
+      precision: '4bit',
+      loraR: 16,
+      loraAlpha: 16,
+      targetModules: 'q_proj,k_proj,v_proj,o_proj',
+      batchSize: 1,
+      gradAccum: 8,
+      cutoffLen: 4096,
+      learningRate: 3e-5,
+      optim: 'paged_adamw_8bit',
+      gradientCheckpoint: true,
+      neftuneNoiseAlpha: 5,
+      loadBestModelAtEnd: true,
+      earlyStoppingPatience: 3,
+      maxSteps: -1,
+      epochs: 1.5,
     },
   },
 ];

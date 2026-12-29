@@ -169,8 +169,8 @@ CREATE TABLE IF NOT EXISTS chapters (
   thinking TEXT NOT NULL DEFAULT '',
   model_id TEXT NOT NULL DEFAULT 'Qwen/Qwen3-14B',
   model_label TEXT NOT NULL DEFAULT 'Edda Base',
-  style_id TEXT NOT NULL DEFAULT 'minimal-cold',
-  style_label TEXT NOT NULL DEFAULT '白描冷峻',
+  style_id TEXT NOT NULL DEFAULT '',
+  style_label TEXT NOT NULL DEFAULT '',
   target_words INTEGER NOT NULL DEFAULT 2000,
   thinking_enabled INTEGER NOT NULL DEFAULT 1,
   tokens_per_sec REAL,
@@ -178,6 +178,85 @@ CREATE TABLE IF NOT EXISTS chapters (
   snapshots_json TEXT NOT NULL DEFAULT '[]',
   updated_at INTEGER NOT NULL,
   FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novel_canon_rules (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'physics',
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  keywords TEXT NOT NULL DEFAULT '',
+  is_locked INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 5,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novel_arcs (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  arc_number INTEGER NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  start_chapter INTEGER NOT NULL DEFAULT 1,
+  end_chapter INTEGER NOT NULL DEFAULT 5,
+  goal TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'planned',
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novel_epistemic_facts (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  fact_key TEXT NOT NULL,
+  fact_summary TEXT NOT NULL,
+  introduced_chapter INTEGER NOT NULL DEFAULT 1,
+  known_by_json TEXT NOT NULL DEFAULT '[]',
+  unknown_by_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novel_timeline_events (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  chapter_number INTEGER NOT NULL,
+  story_time TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL,
+  involved_chars_json TEXT NOT NULL DEFAULT '[]',
+  key_items_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS novel_memory_chunks (
+  id TEXT PRIMARY KEY,
+  novel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  chapter_id TEXT NOT NULL,
+  chapter_number INTEGER NOT NULL,
+  chapter_title TEXT NOT NULL DEFAULT '',
+  chunk_index INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  entities_json TEXT NOT NULL DEFAULT '[]',
+  embedding_json TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (novel_id) REFERENCES novels(id) ON DELETE CASCADE,
+  FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -190,6 +269,11 @@ CREATE INDEX IF NOT EXISTS idx_samples_run ON training_samples(run_id, step ASC)
 CREATE INDEX IF NOT EXISTS idx_logs_run ON training_logs(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_loras_vis ON lora_adapters(user_id, is_shared);
 CREATE INDEX IF NOT EXISTS idx_chapters_novel ON chapters(novel_id, number ASC);
+CREATE INDEX IF NOT EXISTS idx_canon_novel ON novel_canon_rules(novel_id, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_arcs_novel ON novel_arcs(novel_id, arc_number ASC);
+CREATE INDEX IF NOT EXISTS idx_epistemic_novel ON novel_epistemic_facts(novel_id, introduced_chapter ASC);
+CREATE INDEX IF NOT EXISTS idx_timeline_novel ON novel_timeline_events(novel_id, chapter_number ASC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_memchunks_novel ON novel_memory_chunks(novel_id, chapter_number ASC, chunk_index ASC);
 `);
 
 function ensureColumn(table, column, definition) {
@@ -273,6 +357,16 @@ if (!getSetting('editor_api_key') && process.env.EDDA_EDITOR_API_KEY) {
   setSetting('editor_api_key', process.env.EDDA_EDITOR_API_KEY);
   if (!getSetting('editor_api_enabled')) setSetting('editor_api_enabled', '1');
 }
+if (!getSetting('embedding_api_base_url')) {
+  setSetting('embedding_api_base_url', process.env.EDDA_EMBEDDING_API_BASE_URL || 'https://api.siliconflow.cn/v1');
+}
+if (!getSetting('embedding_api_model')) {
+  setSetting('embedding_api_model', process.env.EDDA_EMBEDDING_API_MODEL || 'BAAI/bge-m3');
+}
+if (!getSetting('embedding_api_key') && process.env.EDDA_EMBEDDING_API_KEY) {
+  setSetting('embedding_api_key', process.env.EDDA_EMBEDDING_API_KEY);
+  if (!getSetting('embedding_api_enabled')) setSetting('embedding_api_enabled', '1');
+}
 
 // Recover any stale 'running' jobs left over after a server restart
 db.prepare(
@@ -290,6 +384,36 @@ export function getEditorBrainConfigForServer() {
 
 export function getPublicEditorBrainConfig() {
   const cfg = getEditorBrainConfigForServer();
+  let keyPreview = '';
+  if (cfg.apiKey) {
+    keyPreview =
+      cfg.apiKey.length >= 10
+        ? `${cfg.apiKey.slice(0, 5)}…${cfg.apiKey.slice(-4)}`
+        : `${cfg.apiKey.slice(0, 2)}…`;
+  }
+  return {
+    enabled: cfg.enabled,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    hasApiKey: Boolean(cfg.apiKey),
+    keyPreview,
+    ready: cfg.ready,
+  };
+}
+
+export function getEmbeddingConfigForServer() {
+  const enabled = getSetting('embedding_api_enabled', '0') === '1';
+  const baseUrl = getSetting('embedding_api_base_url', 'https://api.siliconflow.cn/v1').trim();
+  const model = getSetting('embedding_api_model', 'BAAI/bge-m3').trim();
+  const apiKey = getSetting('embedding_api_key', '').trim();
+  // Local endpoints like Ollama may not require an API key
+  const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(baseUrl);
+  const ready = Boolean(enabled && baseUrl && model && (apiKey || isLocal));
+  return { enabled, baseUrl, model, apiKey, ready };
+}
+
+export function getPublicEmbeddingConfig() {
+  const cfg = getEmbeddingConfigForServer();
   let keyPreview = '';
   if (cfg.apiKey) {
     keyPreview =
@@ -350,8 +474,8 @@ export function createNovelForUser(
     worldSetting = '',
     modelId = DEFAULT_BASE_MODEL,
     modelLabel = 'Edda Base',
-    styleId = 'minimal-cold',
-    styleLabel = '白描冷峻',
+    styleId = '',
+    styleLabel = '',
     targetWords = 2000,
   } = {}
 ) {
@@ -398,8 +522,8 @@ export function createNovelForUser(
     mode === 'short' ? cleanTitle : '第1章',
     String(modelId || DEFAULT_BASE_MODEL),
     String(modelLabel || 'Edda Base'),
-    String(styleId || 'minimal-cold'),
-    String(styleLabel || '白描冷峻'),
+    String(styleId || ''),
+    String(styleLabel || ''),
     Number(targetWords || 2000),
     now
   );
@@ -480,7 +604,7 @@ export function ensureDefaultNovelForUser(userId, preferredNovelId = null) {
       `INSERT INTO chapters
        (id, novel_id, user_id, number, title, model_id, model_label, style_id, style_label, target_words, thinking_enabled, updated_at)
        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 2000, 1, ?)`
-    ).run(chapId, novel.id, userId, '第1章', DEFAULT_BASE_MODEL, 'Edda Base', 'minimal-cold', '白描冷峻', now);
+    ).run(chapId, novel.id, userId, '第1章', DEFAULT_BASE_MODEL, 'Edda Base', '', '', now);
     chapters = db
       .prepare('SELECT * FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
       .all(novel.id, userId);

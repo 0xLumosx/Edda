@@ -50,6 +50,15 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
   const [testingEditor, setTestingEditor] = useState(false);
   const [editorTestMsg, setEditorTestMsg] = useState<string | null>(null);
 
+  // Optional Embedding API for Hybrid Semantic RAG (50k-word L3 memory)
+  const [embEnabled, setEmbEnabled] = useState(false);
+  const [embBaseUrl, setEmbBaseUrl] = useState('https://api.siliconflow.cn/v1');
+  const [embModel, setEmbModel] = useState('BAAI/bge-m3');
+  const [embApiKey, setEmbApiKey] = useState('');
+  const [savingEmb, setSavingEmb] = useState(false);
+  const [testingEmb, setTestingEmb] = useState(false);
+  const [embTestMsg, setEmbTestMsg] = useState<string | null>(null);
+
   const loadOverview = async () => {
     try {
       const res = await api.adminOverview();
@@ -63,6 +72,11 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
         setEditorEnabled(res.editorBrain.hasApiKey ? res.editorBrain.enabled : true);
         setEditorBaseUrl(res.editorBrain.baseUrl || 'https://api.deepseek.com/v1');
         setEditorModel(res.editorBrain.model || 'deepseek-chat');
+      }
+      if (res.embeddingApi) {
+        setEmbEnabled(Boolean(res.embeddingApi.enabled));
+        setEmbBaseUrl(res.embeddingApi.baseUrl || 'https://api.siliconflow.cn/v1');
+        setEmbModel(res.embeddingApi.model || 'BAAI/bge-m3');
       }
       if (res.defaultBaseModel) {
         setJoinModel((prev) => prev || res.defaultBaseModel);
@@ -221,6 +235,49 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
       setEditorTestMsg(`测试失败：${err?.message || '请检查 Key 与 Base URL'}`);
     } finally {
       setTestingEditor(false);
+    }
+  };
+
+  const handleSaveEmbeddingApi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingEmb(true);
+    setEmbTestMsg(null);
+    try {
+      const res = await api.updateEmbeddingApi({
+        enabled: embEnabled,
+        baseUrl: embBaseUrl.trim() || 'https://api.siliconflow.cn/v1',
+        model: embModel.trim() || 'BAAI/bge-m3',
+        apiKey: embApiKey.trim() || undefined,
+      });
+      setOverview((prev) => (prev ? { ...prev, embeddingApi: res.embeddingApi } : prev));
+      setEmbApiKey('');
+      showToast(
+        res.embeddingApi.ready
+          ? `已启用语义向量检索：${res.embeddingApi.model}`
+          : '已保存向量检索配置'
+      );
+    } catch (err: any) {
+      showToast(err?.message || '保存向量检索配置失败');
+    } finally {
+      setSavingEmb(false);
+    }
+  };
+
+  const handleTestEmbeddingApi = async () => {
+    setTestingEmb(true);
+    setEmbTestMsg(null);
+    try {
+      const res = await api.testEmbeddingApi({
+        baseUrl: embBaseUrl.trim() || 'https://api.siliconflow.cn/v1',
+        model: embModel.trim() || 'BAAI/bge-m3',
+        apiKey: embApiKey.trim() || undefined,
+      });
+      setEmbTestMsg(`连通正常 · ${res.model} · ${res.dims} 维 · ${res.latencyMs} ms`);
+      showToast(`Embedding API 测试通过（${res.dims} 维）`);
+    } catch (err: any) {
+      setEmbTestMsg(`测试失败：${err?.message || '请检查地址与模型名'}`);
+    } finally {
+      setTestingEmb(false);
     }
   };
 
@@ -765,6 +822,107 @@ python3 -u worker/edda_worker.py \\
                 onClick={handleTestEditorApi}
               >
                 {testingEditor ? '测试中…' : '测试连通性'}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Optional Embedding API for 50K-Word L3 Hybrid Semantic RAG */}
+        <section className="panel" style={{ marginTop: 18 }}>
+          <div className="panel-head">
+            <h2 className="panel-title">5 万字记忆向量检索 Embedding API（可选）</h2>
+            <div className="worker-pill-static">
+              <span
+                className={`status-dot ${
+                  overview.embeddingApi?.ready ? 'status-dot--ok' : 'status-dot--warn'
+                }`}
+              />
+              <span>
+                {overview.embeddingApi?.ready
+                  ? `混合检索已生效 · ${overview.embeddingApi.model}`
+                  : '未配置（默认使用本地 BM25 + 实体加权检索）'}
+              </span>
+            </div>
+          </div>
+
+          <p className="field-hint" style={{ marginBottom: 12 }}>
+            兼容 OpenAI <code>/v1/embeddings</code> 协议（支持硅基流动 <code>BAAI/bge-m3</code>、本机 Ollama <code>http://127.0.0.1:11434/v1</code> 等）。配置后，L3 跨章召回自动升级为语义向量 + BM25 混合召回，能跨同义表述命中硬科幻设定与前文伏笔。
+          </p>
+
+          <form className="form-stack" onSubmit={handleSaveEmbeddingApi}>
+            <div className="form-row-3">
+              <div className="field-group">
+                <label className="field-label" htmlFor="emb-base-url">
+                  Embedding Base URL
+                </label>
+                <input
+                  id="emb-base-url"
+                  className="minimal-input mono"
+                  value={embBaseUrl}
+                  onChange={(e) => setEmbBaseUrl(e.target.value)}
+                  placeholder="https://api.siliconflow.cn/v1"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="emb-model">
+                  模型名
+                </label>
+                <input
+                  id="emb-model"
+                  className="minimal-input mono"
+                  value={embModel}
+                  onChange={(e) => setEmbModel(e.target.value)}
+                  placeholder="BAAI/bge-m3"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="emb-key">
+                  API Key {overview.embeddingApi?.hasApiKey ? `（已存 ${overview.embeddingApi.keyPreview}）` : '（本地 Ollama 可留空）'}
+                </label>
+                <input
+                  id="emb-key"
+                  type="password"
+                  className="minimal-input mono"
+                  value={embApiKey}
+                  onChange={(e) => setEmbApiKey(e.target.value)}
+                  placeholder={overview.embeddingApi?.hasApiKey ? '留空保持不变' : 'sk-...'}
+                />
+              </div>
+            </div>
+
+            <label className="check-pill" style={{ display: 'inline-flex', width: 'fit-content' }}>
+              <input
+                type="checkbox"
+                checked={embEnabled}
+                onChange={(e) => setEmbEnabled(e.target.checked)}
+              />
+              <span>启用语义向量混合召回（不勾选则仅用零依赖 BM25 + 实体召回）</span>
+            </label>
+
+            {embTestMsg && (
+              <div
+                className="field-hint mono"
+                style={{
+                  color: embTestMsg.startsWith('测试失败')
+                    ? 'var(--status-error)'
+                    : 'var(--status-online, #1b7352)',
+                }}
+              >
+                {embTestMsg}
+              </div>
+            )}
+
+            <div className="toolbar-group">
+              <button type="submit" className="btn btn--primary" disabled={savingEmb}>
+                {savingEmb ? '保存中…' : '保存向量配置'}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={testingEmb}
+                onClick={handleTestEmbeddingApi}
+              >
+                {testingEmb ? '测试中…' : '测试 Embedding'}
               </button>
             </div>
           </form>
