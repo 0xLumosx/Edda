@@ -412,6 +412,17 @@ function resolveTrainingRunSubmission(body, runId) {
   };
 }
 
+function isAdapterUploadAborted(adapterKey) {
+  const m = String(adapterKey || '').match(/^edda_([a-zA-Z0-9_-]+)$/);
+  if (!m) return false;
+  const candidateRunId = `run_${m[1]}`;
+  if (workerHub.isRunDiscardRequested(candidateRunId)) return true;
+  const runRow = db.prepare('SELECT id, status FROM training_runs WHERE id = ?').get(candidateRunId);
+  if (runRow) return runRow.status === 'failed';
+  const adapterRow = db.prepare('SELECT id FROM lora_adapters WHERE adapter_key = ?').get(adapterKey);
+  return !adapterRow;
+}
+
 function mapRunRow(row, currentUserId, queuePosMap = null) {
   const posMap = queuePosMap || (row.status === 'queued' ? buildQueuePositionMap() : null);
   return {
@@ -429,6 +440,7 @@ function mapRunRow(row, currentUserId, queuePosMap = null) {
     workerId: row.worker_id,
     workerGpu: row.worker_gpu,
     status: row.status,
+    stopping: row.status === 'running' && workerHub.isRunStopping(row.id),
     queueOrder: Number(row.queue_order || 0),
     queuePosition: row.status === 'queued' && posMap ? (posMap.get(row.id) ?? null) : null,
     config: safeParseJson(row.config_json || '{}', {}),
@@ -582,6 +594,10 @@ const server = http.createServer(async (req, res) => {
     if (workerLoraStatusMatch && method === 'GET') {
       if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
       const key = workerLoraStatusMatch[1];
+      if (isAdapterUploadAborted(key)) {
+        workerHub.cleanupOrphanLocalArtifact(key);
+        return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+      }
       const chunkDir = path.join(LORAS_DIR, `${key}.chunks`);
       const existing = {};
       if (fs.existsSync(chunkDir)) {
@@ -603,6 +619,12 @@ const server = http.createServer(async (req, res) => {
     if (workerLoraChunkMatch && method === 'POST') {
       if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
       const key = workerLoraChunkMatch[1];
+      if (isAdapterUploadAborted(key)) {
+        workerHub.cleanupOrphanLocalArtifact(key);
+        res.setHeader('Connection', 'close');
+        req.resume();
+        return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+      }
       const index = Number(urlObj.searchParams.get('index') || 0);
       const total = Math.max(1, Number(urlObj.searchParams.get('total') || 1));
       const finalizeOnly = urlObj.searchParams.get('finalize') === '1';
@@ -618,6 +640,11 @@ const server = http.createServer(async (req, res) => {
           req.on('end', resolve);
           req.on('error', reject);
         });
+        if (isAdapterUploadAborted(key)) {
+          workerHub.cleanupOrphanLocalArtifact(key);
+          res.setHeader('Connection', 'close');
+          return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+        }
         const buf = Buffer.concat(chunks);
         const tmpChunkPath = path.join(chunkDir, `${index}.bin.tmp_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`);
         const finalChunkPath = path.join(chunkDir, `${index}.bin`);
@@ -626,6 +653,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (finalizeOnly || index + 1 >= total) {
+        if (isAdapterUploadAborted(key)) {
+          workerHub.cleanupOrphanLocalArtifact(key);
+          res.setHeader('Connection', 'close');
+          return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+        }
         const tmpDest = `${destPath}.tmp_${Date.now()}`;
         const hash = expectedSha ? crypto.createHash('sha256') : null;
         const outHandle = await fs.promises.open(tmpDest, 'w');
@@ -655,6 +687,13 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
+        if (isAdapterUploadAborted(key)) {
+          await fs.promises.rm(tmpDest, { force: true }).catch(() => {});
+          workerHub.cleanupOrphanLocalArtifact(key);
+          res.setHeader('Connection', 'close');
+          return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+        }
+
         await fs.promises.rename(tmpDest, destPath);
         loraFileHashCache.delete(destPath);
         await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => {});
@@ -674,6 +713,12 @@ const server = http.createServer(async (req, res) => {
     if (workerLoraUploadMatch && method === 'POST') {
       if (!checkWorkerAuth(req, urlObj)) return sendJson(res, 401, { error: 'Unauthorized worker' });
       const key = workerLoraUploadMatch[1];
+      if (isAdapterUploadAborted(key)) {
+        workerHub.cleanupOrphanLocalArtifact(key);
+        res.setHeader('Connection', 'close');
+        req.resume();
+        return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+      }
       const destPath = path.join(LORAS_DIR, `${key}.tar.gz`);
       const ws = fs.createWriteStream(destPath);
       await new Promise((resolve, reject) => {
@@ -682,6 +727,11 @@ const server = http.createServer(async (req, res) => {
         ws.on('error', reject);
         req.on('error', reject);
       });
+      if (isAdapterUploadAborted(key)) {
+        workerHub.cleanupOrphanLocalArtifact(key);
+        res.setHeader('Connection', 'close');
+        return sendJson(res, 410, { error: 'Training run was deleted or aborted; discard artifact upload', aborted: true });
+      }
       loraFileHashCache.delete(destPath);
       const stat = fs.statSync(destPath);
       return sendJson(res, 200, {
@@ -2263,10 +2313,14 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: '请先停止正在运行的训练任务后再删除（或强制删除）' });
         }
         if (row.status === 'running') {
-          workerHub.stopTrainingRun(row.id);
+          // Instruct worker to immediately abort & discard weights (skips slow export/upload)
+          workerHub.stopTrainingRun(row.id, { discard: true });
           workerHub._clearDisconnectedRunByRunId(row.id);
         }
         db.prepare('DELETE FROM training_runs WHERE id = ?').run(row.id);
+        if (row.status === 'running') {
+          workerHub.cleanupOrphanLocalArtifact(row.id);
+        }
         if (row.dataset_file_path && fs.existsSync(row.dataset_file_path)) {
           try {
             fs.unlinkSync(row.dataset_file_path);
@@ -2291,26 +2345,41 @@ const server = http.createServer(async (req, res) => {
         if (row.user_id !== user.id && user.role !== 'admin') {
           return sendJson(res, 403, { error: '仅任务发起人或管理员可停止该训练任务' });
         }
+        if (row.status === 'stopped' || row.status === 'completed' || row.status === 'failed') {
+          return sendJson(res, 200, { ok: true, status: row.status });
+        }
         if (row.status === 'queued') {
+          const now = Date.now();
           db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ?, eta_sec = 0 WHERE id = ?").run(
-            Date.now(),
+            now,
             row.id
           );
-          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: Date.now() });
+          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', stopping: false, finishedAt: now });
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
-        const delivered = workerHub.stopTrainingRun(row.id);
+        const delivered = workerHub.stopTrainingRun(row.id, { discard: false });
         if (!delivered) {
+          // Keep pendingStops entry intact so if the worker reconnects seconds later,
+          // register immediately delivers train_stop instead of letting it finish and overwrite status.
           workerHub._clearDisconnectedRunByRunId(row.id);
           const now = Date.now();
           db.prepare("UPDATE training_runs SET status = 'stopped', finished_at = ?, eta_sec = 0 WHERE id = ?").run(
             now,
             row.id
           );
-          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', finishedAt: now });
+          workerHub._appendRunLog(
+            row.id,
+            '[Hub] 节点当前离线，已立即标记任务为已停止（节点重连后将自动补发停止指令）。'
+          );
+          workerHub.broadcastToAll('run_update', { runId: row.id, status: 'stopped', stopping: false, finishedAt: now });
           workerHub.dispatchQueue();
           return sendJson(res, 200, { ok: true, status: 'stopped' });
         }
+        workerHub._appendRunLog(
+          row.id,
+          '[Hub] 已向训练节点发送停止指令，正在完成当前步并保存上传权重（如需立即释放 GPU 可强制删除跳过上传）…'
+        );
+        workerHub.broadcastToAll('run_update', { runId: row.id, status: 'running', stopping: true });
         return sendJson(res, 200, { ok: true, stopping: true });
       }
 

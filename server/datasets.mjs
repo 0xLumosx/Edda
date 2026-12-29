@@ -9,8 +9,83 @@ const CHAPTER_HEADING_RE =
 const CHAPTER_SPLIT_RE =
   /(?:^|\n)(第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部集篇](?:[^\n，。！？“”"']{0,36})?|Chapter\s+\d+(?:[^\n。！？]{0,40})?|#{1,3}\s+[^\n]+|(?:序章|序幕|楔子|引子|尾声|终章)(?:[\s　:：\-—][^\n，。！？“”"']{0,30})?)(?=\n|$)/gi;
 
+// Standalone ebook/publication non-prose section headings (prefaces, translator notes, Nobel speeches, author chronologies, publisher notes).
+// Deliberately excludes real story headings such as 序章 / 序幕 / 楔子 / 引子 / 尾声 / 终章.
+const PUBLICATION_META_HEADING_CORE =
+  '(?:' +
+  '(?:总|自|代|再版|初版|新版|重版|文库版|中文版?|中译本|译者?|原版|修订版|增订版)?序言|' +
+  '(?:总|自|代|再版|初版|新版|重版|文库版|中文版?|中译本|译者?)序|' +
+  '序(?!章|幕)(?:[一二三四五六七八九十0-9]{1,2}|[\\s　:：\\-—·][^\\n，。！？“”"\']{1,24})?|' +
+  '跋(?:[\\s　:：\\-—·][^\\n，。！？“”"\']{1,24})?|' +
+  '(?:总|自|代|再版|初版|新版|重版|文库版|中文版?|中译本|译者?|原版|修订版|增订版|编|出版)?后\\s*记|' +
+  '(?:译者?|出版|编者?)?前\\s*言|导\\s*言|(?:名家|译者?|作品)?导\\s*读|(?:作品|文库版|新潮文库|名家|译者?)?解\\s*说|绪\\s*论|弁\\s*言|引\\s*言|' +
+  '译者的话|译者说明|译者简介|译者小传|关于译者|译后感|译\\s*跋|' +
+  '编者按|编者的话|编者序|附\\s*记|出版说明|再版说明|编辑说明|校订说明|版权说明|版权页|版权信息|图书在版编目|' +
+  '关于作者|(?:作者|作家|著者)(?:简介|小传|生平|年表|年谱|传略|生平年表|创作年表)|' +
+  '(?:生平|创作|作品|大事)(?:年表|年谱|简介)|' +
+  '(?:[\\u4e00-\\u9fa5·]{2,6}(?:生平|创作|作品)?)?(?:年表|年谱)|' +
+  '主要作品(?:目录|年表)|参考文献|延伸阅读|' +
+  '[^\\n，。！？]{0,20}(?:诺贝尔文学奖|诺贝尔奖|瑞典文?学院)(?:[^\\n，。！？]{0,30})?|' +
+  '(?:诺贝尔|文学奖|瑞典文?学院)?(?:授奖辞|授奖词|受奖演说|获奖演说|获奖感言|颁奖辞|颁奖词|答谢辞|答谢词)(?:[^\\n，。！？]{0,24})?|' +
+  '附\\s*录(?:[一二三四五六七八九十0-9\\s　:：\\-—·][^\\n，。！？“”"\']{0,28})?' +
+  ')';
+
+const PUBLICATION_META_LINE_RE = new RegExp(
+  `^[ \\t]*(?:#{1,3}[ \\t]+)?(?:【|\\[|（|\\()?[ \\t]*${PUBLICATION_META_HEADING_CORE}(?:[ \\t]*(?:[:：\\-—·][^\\n，。！？“”"']{0,24}|（[^（）\\n]{1,20}）|\\([^()\\n]{1,20}\\)))?[ \\t]*(?:】|\\]|）|\\))?[ \\t]*$`,
+  'i'
+);
+
+const CHRONOLOGY_PROSE_GUARD_RE = /[他她我你这那了一张本份翻看写拿摊开桌旧新]/;
+const EXPLICIT_CHRONOLOGY_HEADING_RE =
+  /(?:作者|作家|著者|生平|创作|作品|大事|主要作品)(?:年表|年谱)|^(?:【|\[|（|\()?\s*(?:年表|年谱)\s*(?:】|\]|）|\))?$/;
+
+const LITERARY_SECTION_HEADING_CORE =
+  '(?:' +
+  '正\\s*文(?:开始)?|' +
+  '第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部集篇](?:[^\\n，。！？“”"\']{0,36})?|' +
+  'Chapter\\s+\\d+(?:[^\\n。！？]{0,40})?|' +
+  '#{1,3}\\s+[^\\n]+|' +
+  '(?:序章|序幕|楔子|引子|尾声|终章)(?:[\\s　:：\\-—][^\\n，。！？“”"\']{0,30})?|' +
+  '(?:上篇|中篇|下篇|上部|中部|下部|上卷|中卷|下卷|卷[一二三四五六七八九十0-9]{1,3})(?:[\\s　:：\\-—][^\\n，。！？“”"\']{0,24})?|' +
+  '[一二三四五六七八九十百]{1,4}|' +
+  '（[一二三四五六七八九十]{1,3}）' +
+  ')';
+
+const CLEAN_SECTION_SPLIT_RE = new RegExp(
+  `(?:^|\\n)([ \\t]*(?:` +
+    `${LITERARY_SECTION_HEADING_CORE}|` +
+    `(?:【|\\[|（|\\()?[ \\t]*${PUBLICATION_META_HEADING_CORE}(?:[ \\t]*(?:[:：\\-—·][^\\n，。！？“”"']{0,24}|（[^（）\\n]{1,20}）|\\([^()\\n]{1,20}\\)))?[ \\t]*(?:】|\\]|）|\\))?` +
+    `)[ \\t]*)(?=\\n|$)`,
+  'gi'
+);
+
+const STRICT_PUBLICATION_META_TITLE_RE =
+  /(?:译后记|译者后记|译者序|译者的话|译者导读|作品解说|文库版解说|文库版后记|新版后记|重版后记|诺贝尔文学奖|授奖辞|授奖词|受奖演说|获奖演说|作者年表|作家年表|生平年表|创作年表|作品年表|出版说明|出版后记|版权信息|图书在版编目)/i;
+
+const FRONT_PREFACE_HEADING_RE =
+  /^(?:【|\[|（|\()?\s*(?:(?:#{1,3}\s+)?(?:(?:总|自|代|再版|初版|新版|重版|文库版|中文版?|中译本|译者?|原版|修订版|增订版)?序言|(?:总|自|代|再版|初版|新版|重版|文库版|中文版?|中译本|译者?)序|序(?!章|幕)(?:[一二三四五六七八九十0-9]{1,2})?|(?:译者?|出版|编者?)?前\s*言|导\s*言|(?:名家|译者?|作品)?导\s*读|绪\s*论|弁\s*言|引\s*言|译者的话|译者说明|出版说明))/i;
+
+const BARE_BODY_DIVIDER_RE = /^(?:正\s*文(?:开始)?)$/;
+
+function isPublicationMetaHeading(line) {
+  const clean = String(line || '').trim();
+  if (!clean || clean.length > 52) return false;
+  if (/[。！？!?]/.test(clean)) return false;
+  if (STRICT_PUBLICATION_META_TITLE_RE.test(clean)) return true;
+  if (!PUBLICATION_META_LINE_RE.test(clean)) return false;
+  // Prevent short prose lines like "桌面摊着一张旧年表" from masquerading as an author chronology heading
+  if (/(?:年表|年谱)/.test(clean) && !EXPLICIT_CHRONOLOGY_HEADING_RE.test(clean)) {
+    const stripped = clean.replace(/^#{1,3}\s+/, '').replace(/^[【\[（(]\s*|\s*[】\]）)]$/g, '').trim();
+    const prefix = stripped.replace(/(?:生平|创作|作品)?(?:年表|年谱).*$/, '');
+    if (!prefix || prefix.length > 6 || CHRONOLOGY_PROSE_GUARD_RE.test(prefix)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const META_CHAPTER_TITLE_RE =
-  /(?:上架感言|完本感言|完结感言|新书感言|感言单章|请假条|请假一天|请假两天|今天请假|今日请假|请假说明|作品相关|更新通知|更新说明|停更通知|断更说明|推书单章|推本书|求月票|求订阅|求首订|求全订|求推荐票|求追读|书友群|读者群|关于更新|关于本书|写在前面|写在最后|致读者|作者的话|作者有话说|防盗章|防盗版|防盗说明|替身章|占位章|抽奖活动|番外说明|修改通知|封面展示|角色楼|龙套楼|设定集汇总)/i;
+  /(?:上架感言|完本感言|完结感言|新书感言|感言单章|请假条|请假一天|请假两天|今天请假|今日请假|请假说明|作品相关|更新通知|更新说明|停更通知|断更说明|推书单章|推本书|求月票|求订阅|求首订|求全订|求推荐票|求追读|书友群|读者群|关于更新|关于本书|写在前面|写在最后|致读者|作者的话|作者有话说|防盗章|防盗版|防盗说明|替身章|占位章|抽奖活动|番外说明|修改通知|封面展示|角色楼|龙套楼|设定集汇总|序言|前言|导言|导读|译者序|译序|译者的话|译后记|译者后记|译跋|编后记|编者按|出版说明|出版后记|再版说明|版权说明|版权页|版权信息|诺贝尔文学奖|授奖辞|授奖词|受奖演说|获奖演说|颁奖辞|颁奖词|作者简介|译者简介|作者年表|作家年表|生平年表|创作年表|作品年表|参考文献)/i;
 
 const ANTI_THEFT_BODY_RE =
   /(?:本章为防盗|这是防盗|防盗章节|防盗内容|防盗版内容|订阅比例不足|购买比例不足|防盗比例|请于\s*\d+\s*(?:小时|分钟)后|将在\s*\d+\s*(?:小时|分钟)后替换|待会儿替换|稍后替换|先发后改|正文稍后|占坑待更|支持正版阅读|请支持正版订阅|盗版网站.*乱码|正版读者.*刷新)/i;
@@ -275,26 +350,54 @@ export function cleanRawNovelText(rawText, options = {}) {
     return { text: normalized.replace(/\n{3,}/g, '\n\n').trim(), stats };
   }
 
-  const matches = [...normalized.matchAll(CHAPTER_SPLIT_RE)];
+  const rawMatches = [...normalized.matchAll(CLEAN_SECTION_SPLIT_RE)];
+  // Filter out false-positive matches (such as unpunctuated prose lines ending in 年表)
+  const matches = rawMatches.filter((m) => {
+    const heading = String(m[1] || '').trim();
+    if (!heading) return false;
+    if (
+      CHAPTER_HEADING_RE.test(heading) ||
+      BARE_BODY_DIVIDER_RE.test(heading) ||
+      /^(?:[一二三四五六七八九十百]{1,4}|（[一二三四五六七八九十]{1,3}）|(?:上篇|中篇|下篇|上部|中部|下部|上卷|中卷|下卷|卷[一二三四五六七八九十0-9]{1,3})(?:[\s　:：\-—][^\n，。！？“”"']{0,24})?)$/.test(
+        heading
+      )
+    ) {
+      return true;
+    }
+    return isPublicationMetaHeading(heading);
+  });
   let cleanedText = '';
 
   if (matches.length >= 1) {
     const firstMatch = matches[0];
     const firstStart = firstMatch.index ?? 0;
+    const firstHeading = String(firstMatch[1] || '').trim();
+    const firstIsPubMeta = isPublicationMetaHeading(firstHeading);
     const preamble = normalized.slice(0, firstStart).trim();
 
     const keptChapters = [];
 
-    // Inspect front-matter before the first chapter heading
+    // Inspect front-matter before the first chapter/meta heading.
+    // Guard: never wipe a long chapterless/dialogue-heavy novella before a trailing 译后记/作者年表
+    // just because a word like "出版社" appears inside story dialogue or short dialogue lines raise shortLineRatio.
     if (preamble) {
       const preambleLines = preamble.split('\n').map((l) => l.trim()).filter(Boolean);
       const shortLineRatio =
         preambleLines.filter((l) => l.length <= 36).length / Math.max(1, preambleLines.length);
+      const preambleHead = preamble.slice(0, 1500);
+      const hasProsePunctuation = (preamble.match(/[。！？“”「」『』]/g) || []).length >= 20;
+      const looksLikeChapterlessBody =
+        firstIsPubMeta && preamble.length > 1800 && (hasProsePunctuation || shortLineRatio < 0.65);
       const looksLikeFrontMatter =
-        preamble.length <= 40000 &&
-        (FRONT_MATTER_SIGNAL_RE.test(preamble) ||
-          (WATERMARK_SITE_RE.test(preamble) && preamble.length <= 3000) ||
-          (preamble.length <= 800 && shortLineRatio >= 0.7));
+        !looksLikeChapterlessBody &&
+        ((preamble.length <= 6000 &&
+          (FRONT_MATTER_SIGNAL_RE.test(preambleHead) ||
+            (WATERMARK_SITE_RE.test(preamble) && preamble.length <= 3000) ||
+            (preamble.length <= 800 && shortLineRatio >= 0.7))) ||
+          (!firstIsPubMeta &&
+            preamble.length <= 40000 &&
+            shortLineRatio >= 0.72 &&
+            FRONT_MATTER_SIGNAL_RE.test(preambleHead)));
 
       if (looksLikeFrontMatter) {
         stats.removedFrontMatterChars += preamble.length;
@@ -305,6 +408,8 @@ export function cleanRawNovelText(rawText, options = {}) {
         }
       }
     }
+
+    const hasExplicitStoryHeading = matches.some((m) => !isPublicationMetaHeading(String(m[1] || '').trim()));
 
     for (let i = 0; i < matches.length; i++) {
       const start = matches[i].index ?? 0;
@@ -320,11 +425,20 @@ export function cleanRawNovelText(rawText, options = {}) {
         continue;
       }
 
-      // Drop explicit meta/notice chapters (上架感言 / 请假条 / 作品相关 / 防盗章 / 作者的话)
+      // Drop explicit publication meta sections (序言 / 前言 / 译者序 / 译后记 / 诺贝尔文学奖授奖辞 / 作者年表 / 出版说明)
+      // and web-novel meta/notice chapters (上架感言 / 请假条 / 作品相关 / 防盗章 / 作者的话)
+      const isPubMetaTitle = isPublicationMetaHeading(titleLine);
       const isMetaTitle = META_CHAPTER_TITLE_RE.test(titleLine);
+      const isFrontPreface = FRONT_PREFACE_HEADING_RE.test(titleLine);
+      // Safety valve: if a book has NO chapter/section headings at all and a front preface heading (序言/前言)
+      // stretches >20,000 chars, it has likely swallowed an unheaded novella body — do not wipe the entire book.
+      const swallowedUnheadedNovel =
+        isFrontPreface && !hasExplicitStoryHeading && bodyRaw.length > 20000;
       const isPureMetaWithoutNumber =
-        isMetaTitle &&
-        (!/^第[零一二三四五六七八九十百千万两0-9]+[章节回]/i.test(titleLine) || bodyRaw.length < 1800);
+        !swallowedUnheadedNovel &&
+        (isPubMetaTitle ||
+          (isMetaTitle &&
+            (!/^第[零一二三四五六七八九十百千万两0-9]+[章节回]/i.test(titleLine) || bodyRaw.length < 1800)));
       if (isPureMetaWithoutNumber) {
         stats.removedNoiseChapters += 1;
         continue;
@@ -347,7 +461,11 @@ export function cleanRawNovelText(rawText, options = {}) {
         continue;
       }
 
-      keptChapters.push(`${titleLine}\n${cleanedBody}`);
+      if (BARE_BODY_DIVIDER_RE.test(titleLine) || swallowedUnheadedNovel) {
+        keptChapters.push(cleanedBody);
+      } else {
+        keptChapters.push(`${titleLine}\n${cleanedBody}`);
+      }
     }
 
     cleanedText = keptChapters.join('\n\n');
@@ -358,8 +476,9 @@ export function cleanRawNovelText(rawText, options = {}) {
     const firstLine = (firstNl === -1 ? trimmedSingle : trimmedSingle.slice(0, firstNl)).trim();
     const bodyPart = firstNl === -1 ? '' : trimmedSingle.slice(firstNl + 1).trim();
     const isSingleMetaChapter =
-      META_CHAPTER_TITLE_RE.test(firstLine) &&
-      (!/^第[零一二三四五六七八九十百千万两0-9]+[章节回]/i.test(firstLine) || bodyPart.length < 1800);
+      isPublicationMetaHeading(firstLine) ||
+      (META_CHAPTER_TITLE_RE.test(firstLine) &&
+        (!/^第[零一二三四五六七八九十百千万两0-9]+[章节回]/i.test(firstLine) || bodyPart.length < 1800));
     const isSingleAntiTheft = ANTI_THEFT_BODY_RE.test(trimmedSingle) && trimmedSingle.length < 8000;
 
     if (isSingleMetaChapter || isSingleAntiTheft || isGarbledOrCorruptedBlock(trimmedSingle)) {
@@ -376,70 +495,318 @@ export function cleanRawNovelText(rawText, options = {}) {
   return { text: cleanedText, stats };
 }
 
-function recordCharLength(rec) {
-  if (typeof rec.chosen === 'string' && typeof rec.rejected === 'string') {
-    return (
-      String(rec.system || '').length +
-      String(rec.prompt || rec.instruction || '').length +
-      rec.chosen.length +
-      rec.rejected.length
-    );
-  }
-  if (typeof rec.text === 'string') return rec.text.length;
-  if (Array.isArray(rec.messages)) {
-    return rec.messages.reduce((sum, m) => sum + String(m.content || '').length, 0);
-  }
-  if (Array.isArray(rec.conversations)) {
-    return rec.conversations.reduce((sum, m) => sum + String(m.value || '').length, 0);
-  }
-  return (
-    String(rec.system || '').length +
-    String(rec.instruction || '').length +
-    String(rec.input || '').length +
-    String(rec.output || '').length
-  );
-}
-
-function detectFormat(records) {
-  const sample = records.find((r) => r && typeof r === 'object');
-  if (!sample) return 'text_cpt';
-  if (typeof sample.chosen === 'string' && typeof sample.rejected === 'string') {
-    return 'dpo_preference';
-  }
-  if (Array.isArray(sample.messages)) return 'messages';
-  if (Array.isArray(sample.conversations)) return 'sharegpt';
-  if (typeof sample.instruction === 'string' && typeof sample.output === 'string') return 'alpaca';
-  if (typeof sample.prompt === 'string' && typeof sample.completion === 'string') return 'alpaca';
-  if (typeof sample.text === 'string') return 'text_cpt';
-  return 'unknown';
-}
-
-function normalizeRecord(rec, format) {
-  if (!rec || typeof rec !== 'object') return null;
-  if (format === 'dpo_preference') {
-    const prompt =
-      typeof rec.prompt === 'string' && rec.prompt.trim()
-        ? rec.prompt.trim()
-        : [String(rec.instruction || '').trim(), String(rec.input || '').trim()]
-            .filter(Boolean)
-            .join('\n\n');
-    const chosen = String(rec.chosen || '').trim();
-    const rejected = String(rec.rejected || '').trim();
-    if (!prompt || !chosen || !rejected) return null;
-    const out = { prompt, chosen, rejected };
-    if (typeof rec.system === 'string' && rec.system.trim()) {
-      out.system = rec.system.trim();
+function buildLowerKeyMap(rec) {
+  const map = Object.create(null);
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return map;
+  for (const [k, v] of Object.entries(rec)) {
+    const lk = String(k).toLowerCase();
+    // Exact lowercase keys take precedence over uppercase variants if both exist
+    if (!(lk in map) || k === lk) {
+      map[lk] = v;
     }
-    return out;
   }
-  if (format === 'alpaca' && typeof rec.prompt === 'string' && typeof rec.completion === 'string') {
+  return map;
+}
+
+function getStringField(lk, ...names) {
+  for (const name of names) {
+    if (typeof lk[name] === 'string') {
+      return lk[name].trim();
+    }
+  }
+  return '';
+}
+
+function hasStringKey(lk, ...names) {
+  return names.some((name) => typeof lk[name] === 'string');
+}
+
+/**
+ * Strips ChatGLM / LuXun-GPT style `Instruction: ...\nInput: ...\nAnswer: ` wrappers
+ * from `context` fields so normalized records are clean Alpaca/SFT structures.
+ */
+export function parseContextWrapper(rawContext) {
+  let text = String(rawContext || '').replace(/\r\n?/g, '\n').trim();
+  if (!text) return { instruction: '', input: '' };
+
+  // Strip trailing prompt suffix like "Answer:", "Response:", "Output:"
+  text = text.replace(/(?:^|\n)[ \t]*(?:Answer|Response|Output)[ \t]*[:：][ \t]*$/i, '').trim();
+
+  const instMatch = text.match(/^Instruction[ \t]*[:：][ \t]*([\s\S]*?)(?:\n[ \t]*Input[ \t]*[:：][ \t]*([\s\S]*))?$/i);
+  if (instMatch) {
+    let instruction = (instMatch[1] || '').trim();
+    let input = (instMatch[2] || '').trim();
+    if (!instruction && input) {
+      instruction = input;
+      input = '';
+    }
+    return { instruction, input };
+  }
+
+  const inputOnlyMatch = text.match(/^Input[ \t]*[:：][ \t]*([\s\S]*)$/i);
+  if (inputOnlyMatch) {
+    return { instruction: (inputOnlyMatch[1] || '').trim(), input: '' };
+  }
+
+  return { instruction: text, input: '' };
+}
+
+function normalizeMessageTurns(rawMessages) {
+  const roleMap = {
+    system: 'system',
+    user: 'user',
+    human: 'user',
+    assistant: 'assistant',
+    gpt: 'assistant',
+    model: 'assistant',
+  };
+  const out = [];
+  for (const turn of rawMessages) {
+    if (!turn || typeof turn !== 'object') continue;
+    const lk = buildLowerKeyMap(turn);
+    const rawRole = getStringField(lk, 'role', 'from').toLowerCase();
+    const role = roleMap[rawRole];
+    const content = typeof lk.content === 'string' ? lk.content : typeof lk.value === 'string' ? lk.value : '';
+    if (role && content.trim()) {
+      out.push({ role, content });
+    }
+  }
+  return out;
+}
+
+function normalizeSharegptTurns(rawConversations) {
+  const out = [];
+  let hasAssistant = false;
+  for (const turn of rawConversations) {
+    if (!turn || typeof turn !== 'object') continue;
+    const lk = buildLowerKeyMap(turn);
+    const from = getStringField(lk, 'from', 'role');
+    const value = typeof lk.value === 'string' ? lk.value : typeof lk.content === 'string' ? lk.content : '';
+    const lowerFrom = from.toLowerCase();
+    if (!from || !value.trim()) continue;
+    if (lowerFrom === 'gpt' || lowerFrom === 'assistant' || lowerFrom === 'model') {
+      hasAssistant = true;
+    }
+    out.push({ from, value });
+  }
+  return hasAssistant ? out : [];
+}
+
+/**
+ * Classifies and normalizes a single JSONL/JSON record across all supported schemas,
+ * including case-insensitive Alpaca/Input-Output/Question-Answer/Prompt-Completion and context/target.
+ */
+export function classifyAndNormalizeRecord(rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    return { kind: 'unknown', record: null };
+  }
+  const lk = buildLowerKeyMap(rec);
+
+  // 1. DPO preference pair
+  if (hasStringKey(lk, 'chosen') && hasStringKey(lk, 'rejected')) {
+    const prompt =
+      getStringField(lk, 'prompt') ||
+      [getStringField(lk, 'instruction'), getStringField(lk, 'input')].filter(Boolean).join('\n\n') ||
+      parseContextWrapper(getStringField(lk, 'context')).instruction ||
+      getStringField(lk, 'question', 'query');
+    const chosen = getStringField(lk, 'chosen');
+    const rejected = getStringField(lk, 'rejected');
+    if (!prompt || !chosen || !rejected) return { kind: 'dpo_preference', record: null };
+    const out = { prompt, chosen, rejected };
+    const system = getStringField(lk, 'system');
+    if (system) out.system = system;
+    return { kind: 'dpo_preference', record: out };
+  }
+
+  // 2. OpenAI messages array
+  if (Array.isArray(lk.messages)) {
+    const msgs = normalizeMessageTurns(lk.messages);
+    const hasAsst = msgs.some((m) => m.role === 'assistant');
+    return { kind: 'messages', record: hasAsst ? { messages: msgs } : null };
+  }
+
+  // 3. ShareGPT conversations array
+  if (Array.isArray(lk.conversations)) {
+    const convs = normalizeSharegptTurns(lk.conversations);
+    return { kind: 'sharegpt', record: convs.length > 0 ? { conversations: convs } : null };
+  }
+
+  // 4. Alpaca & SFT pair variants (case-insensitive)
+  const system = getStringField(lk, 'system');
+  let instruction = '';
+  let input = '';
+  let output = '';
+  let matchedSftPair = false;
+
+  if (hasStringKey(lk, 'instruction') && hasStringKey(lk, 'output', 'response', 'completion', 'target', 'answer')) {
+    instruction = getStringField(lk, 'instruction');
+    input = getStringField(lk, 'input', 'context');
+    output = getStringField(lk, 'output', 'response', 'completion', 'target', 'answer');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'question') && hasStringKey(lk, 'answer', 'response', 'output', 'target')) {
+    instruction = getStringField(lk, 'question');
+    input = getStringField(lk, 'context', 'input');
+    output = getStringField(lk, 'answer', 'response', 'output', 'target');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'query') && hasStringKey(lk, 'response', 'answer', 'output', 'target')) {
+    instruction = getStringField(lk, 'query');
+    input = getStringField(lk, 'context', 'input');
+    output = getStringField(lk, 'response', 'answer', 'output', 'target');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'prompt') && hasStringKey(lk, 'completion', 'response', 'output', 'target', 'answer')) {
+    instruction = getStringField(lk, 'prompt');
+    input = getStringField(lk, 'input', 'context');
+    output = getStringField(lk, 'completion', 'response', 'output', 'target', 'answer');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'context') && hasStringKey(lk, 'target', 'output', 'response', 'answer', 'completion')) {
+    const parsed = parseContextWrapper(getStringField(lk, 'context'));
+    instruction = parsed.instruction;
+    input = parsed.input;
+    output = getStringField(lk, 'target', 'output', 'response', 'answer', 'completion');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'input') && hasStringKey(lk, 'output', 'response', 'target', 'answer', 'completion')) {
+    instruction = getStringField(lk, 'input');
+    input = '';
+    output = getStringField(lk, 'output', 'response', 'target', 'answer', 'completion');
+    matchedSftPair = true;
+  } else if (hasStringKey(lk, 'user', 'human') && hasStringKey(lk, 'assistant', 'gpt', 'model', 'output', 'response')) {
+    instruction = getStringField(lk, 'user', 'human');
+    input = '';
+    output = getStringField(lk, 'assistant', 'gpt', 'model', 'output', 'response');
+    matchedSftPair = true;
+  }
+
+  if (matchedSftPair) {
+    if (!instruction && input) {
+      instruction = input;
+      input = '';
+    }
+    if (!output) return { kind: 'alpaca', record: null };
+    const out = system ? { system, instruction, input, output } : { instruction, input, output };
+    return { kind: 'alpaca', record: out };
+  }
+
+  // 5. Raw CPT text
+  if (hasStringKey(lk, 'text') || hasStringKey(lk, 'content')) {
+    const text = getStringField(lk, 'text', 'content');
+    if (!text) return { kind: 'text_cpt', record: null };
+    const out = { text };
+    if (typeof rec.chapterTitle === 'string' && rec.chapterTitle) out.chapterTitle = rec.chapterTitle;
+    if (rec.chapterStart === true) out.chapterStart = true;
+    return { kind: 'text_cpt', record: out };
+  }
+
+  return { kind: 'unknown', record: null };
+}
+
+function toUnifiedMessagesRecord(kind, rec) {
+  if (!rec) return null;
+  if (kind === 'messages') return rec;
+  if (kind === 'sharegpt') {
+    const msgs = normalizeMessageTurns(rec.conversations || []);
+    return msgs.some((m) => m.role === 'assistant') ? { messages: msgs } : null;
+  }
+  if (kind === 'alpaca') {
+    const msgs = [];
+    if (rec.system) msgs.push({ role: 'system', content: rec.system });
+    const userTxt = [rec.instruction, rec.input].filter(Boolean).join('\n\n').trim() || '请续写小说正文。';
+    msgs.push({ role: 'user', content: userTxt });
+    msgs.push({ role: 'assistant', content: rec.output });
+    return { messages: msgs };
+  }
+  if (kind === 'text_cpt') {
     return {
-      instruction: rec.prompt,
-      input: '',
-      output: rec.completion,
+      messages: [
+        { role: 'user', content: '请撰写一段高质量中文小说正文。' },
+        { role: 'assistant', content: rec.text },
+      ],
     };
   }
-  return rec;
+  return null;
+}
+
+export function detectAndNormalizeRecords(rawRecords) {
+  const list = Array.isArray(rawRecords) ? rawRecords : [];
+  const classified = [];
+  const recognizedKinds = new Set();
+  const validKinds = new Set();
+  const sampleKeys = new Set();
+
+  for (const rec of list) {
+    if (rec && typeof rec === 'object' && !Array.isArray(rec) && sampleKeys.size < 12) {
+      for (const k of Object.keys(rec)) {
+        sampleKeys.add(k);
+        if (sampleKeys.size >= 12) break;
+      }
+    }
+    const item = classifyAndNormalizeRecord(rec);
+    if (item.kind !== 'unknown') {
+      recognizedKinds.add(item.kind);
+      if (item.record) {
+        validKinds.add(item.kind);
+        classified.push(item);
+      }
+    }
+  }
+
+  if (recognizedKinds.size === 0) {
+    return {
+      format: 'unknown',
+      records: [],
+      detectedKeys: [...sampleKeys],
+    };
+  }
+
+  const activeKinds = validKinds.size > 0 ? validKinds : recognizedKinds;
+
+  if (activeKinds.has('dpo_preference') && activeKinds.size > 1) {
+    throw new Error('检测到 DPO 偏好对与其他 SFT/纯文本格式混排，无法合并为同一份训练集，请分开入库。');
+  }
+
+  if (activeKinds.size === 1) {
+    return {
+      format: [...activeKinds][0],
+      records: classified.map((c) => c.record),
+      detectedKeys: [...sampleKeys],
+    };
+  }
+
+  // Heterogeneous SFT / JSONL merge (e.g. messages + alpaca/context-target/Input-Output/sharegpt):
+  // normalize every record into canonical `messages` so character stats and training are 100% consistent.
+  const unified = classified
+    .map((c) => toUnifiedMessagesRecord(c.kind, c.record))
+    .filter(Boolean);
+  return {
+    format: 'messages',
+    records: unified,
+    detectedKeys: [...sampleKeys],
+  };
+}
+
+function recordCharLength(rec) {
+  if (!rec || typeof rec !== 'object') return 0;
+  const lk = buildLowerKeyMap(rec);
+  if (typeof lk.chosen === 'string' && typeof lk.rejected === 'string') {
+    return (
+      String(lk.system || '').length +
+      String(lk.prompt || lk.instruction || lk.context || '').length +
+      lk.chosen.length +
+      lk.rejected.length
+    );
+  }
+  if (typeof lk.text === 'string') return lk.text.length;
+  if (Array.isArray(lk.messages)) {
+    return lk.messages.reduce((sum, m) => sum + String(m?.content || m?.value || '').length, 0);
+  }
+  if (Array.isArray(lk.conversations)) {
+    return lk.conversations.reduce((sum, m) => sum + String(m?.value || m?.content || '').length, 0);
+  }
+  return (
+    String(lk.system || '').length +
+    String(lk.instruction || lk.question || lk.query || lk.prompt || lk.context || lk.user || lk.human || '').length +
+    String(lk.input || '').length +
+    String(lk.output || lk.target || lk.completion || lk.response || lk.answer || lk.assistant || lk.gpt || '').length
+  );
 }
 
 export function normalizeParagraphBreaks(text) {
@@ -690,29 +1057,39 @@ export function ingestDataset({
   let records = [];
   let format = 'text_cpt';
   let cleaningStats = null;
+  let detectedKeys = [];
 
   if (ext === '.jsonl') {
-    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\uFEFF/, '').trim())
+      .filter(Boolean);
+    const parsedLines = [];
     for (let i = 0; i < lines.length; i++) {
       try {
-        records.push(JSON.parse(lines[i]));
+        parsedLines.push(JSON.parse(lines[i]));
       } catch (e) {
         throw new Error(`JSONL 第 ${i + 1} 行解析失败：${e.message}`);
       }
     }
-    format = detectFormat(records);
+    const normalized = detectAndNormalizeRecords(parsedLines);
+    format = normalized.format;
+    records = normalized.records;
+    detectedKeys = normalized.detectedKeys;
   } else if (ext === '.json') {
     let parsed;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     } catch (e) {
       throw new Error(`JSON 解析失败：${e.message}`);
     }
     if (!Array.isArray(parsed)) {
       throw new Error('JSON 数据集顶层必须是数组 ([{...}, ...])');
     }
-    records = parsed;
-    format = detectFormat(records);
+    const normalized = detectAndNormalizeRecords(parsed);
+    format = normalized.format;
+    records = normalized.records;
+    detectedKeys = normalized.detectedKeys;
   } else {
     // Raw novel .txt / .md -> auto-clean front-matter, watermarks, author notes & anti-theft chapters, then chunk
     const cleaned = cleanRawNovelText(raw, cleanOptions);
@@ -725,14 +1102,14 @@ export function ingestDataset({
   }
 
   if (format === 'unknown') {
+    const fieldHint = detectedKeys.length > 0 ? `（检测到字段：${detectedKeys.slice(0, 8).join(', ')}）` : '';
     throw new Error(
-      '未能识别样本结构。支持 Alpaca (instruction/output)、ShareGPT (conversations)、Messages (messages)、DPO 偏好对 (prompt/chosen/rejected) 或纯文本 ({text}) 格式。'
+      `未能识别样本结构${fieldHint}。支持 Alpaca (instruction/output、Input/Output、context/target、question/answer、prompt/completion)、ShareGPT (conversations)、Messages (messages)、DPO 偏好对 (prompt/chosen/rejected) 或纯文本 ({text}) 格式。`
     );
   }
 
-  records = records.map((r) => normalizeRecord(r, format)).filter(Boolean);
   if (records.length === 0) {
-    throw new Error('未解析出任何有效训练样本（单条文本需不少于 40 字，DPO 需包含 prompt/chosen/rejected）');
+    throw new Error('未解析出任何有效训练样本（单条文本需不少于 40 字，SFT 需包含有效输出，DPO 需包含 prompt/chosen/rejected）');
   }
 
   const saved = saveDatasetRecords({ userId, name, filename, format, records, tags });

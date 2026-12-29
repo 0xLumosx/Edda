@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { DEFAULT_BASE_MODEL, db, getSetting, getStorageConfigForWorker, setSetting } from './db.mjs';
+import { DEFAULT_BASE_MODEL, LORAS_DIR, db, getSetting, getStorageConfigForWorker, setSetting } from './db.mjs';
 
 const MAX_TELEMETRY_POINTS = 120;
 const DISCONNECT_GRACE_MS = Math.max(1_000, Number(process.env.EDDA_WORKER_GRACE_MS || 120_000));
@@ -29,6 +30,76 @@ class WorkerHub {
     this.activeInferences = new Map();
     /** @type {Map<string, number>} */
     this.lastEventSeqByBoot = new Map();
+    /** @type {Map<string, { discard: boolean, requestedAt: number }>} */
+    this.pendingStops = new Map();
+  }
+
+  _recordPendingStop(runId, discard = false) {
+    if (!runId) return;
+    const prev = this.pendingStops.get(runId);
+    this.pendingStops.set(runId, {
+      discard: Boolean(discard || prev?.discard),
+      requestedAt: prev?.requestedAt || Date.now(),
+    });
+    if (this.pendingStops.size > 500) {
+      const oldestKey = this.pendingStops.keys().next().value;
+      if (oldestKey) this.pendingStops.delete(oldestKey);
+    }
+  }
+
+  _clearPendingStop(runId) {
+    if (!runId) return;
+    this.pendingStops.delete(runId);
+  }
+
+  isRunStopping(runId) {
+    return Boolean(runId && this.pendingStops.has(runId));
+  }
+
+  isRunDiscardRequested(runId) {
+    return Boolean(runId && this.pendingStops.get(runId)?.discard);
+  }
+
+  cleanupOrphanLocalArtifact(adapterKeyOrRunId) {
+    const raw = String(adapterKeyOrRunId || '').trim();
+    if (!raw) return;
+    const adapterKey = raw.startsWith('run_') ? `edda_${raw.replace(/^run_/, '')}` : raw;
+    if (!/^[a-zA-Z0-9_-]+$/.test(adapterKey)) return;
+    try {
+      const owned = db
+        .prepare('SELECT id FROM lora_adapters WHERE adapter_key = ? LIMIT 1')
+        .get(adapterKey);
+      if (owned) return;
+      const tarPath = path.join(LORAS_DIR, `${adapterKey}.tar.gz`);
+      const chunkDir = path.join(LORAS_DIR, `${adapterKey}.chunks`);
+      if (fs.existsSync(tarPath)) fs.rmSync(tarPath, { force: true });
+      if (fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true });
+    } catch {
+      // ignore filesystem cleanup failure
+    }
+  }
+
+  _releaseWorkerForRun(worker, runId, loadedLoras = null) {
+    if (!worker) return;
+    if (Array.isArray(loadedLoras)) {
+      worker.loadedLoras = loadedLoras;
+    }
+    const matchesActive = Boolean(runId && worker.activeRunId === runId);
+    const matchesStopping = Boolean(runId && worker.stoppingRunId === runId);
+    if (matchesActive) {
+      worker.activeRunId = null;
+      worker.activeRunUserId = null;
+      worker.activeRunOwnerName = null;
+      worker.stoppingRunId = null;
+      worker.status = 'idle';
+    } else if (matchesStopping) {
+      worker.stoppingRunId = null;
+      if (!worker.activeRunId) {
+        worker.status = 'idle';
+      }
+    } else if (!worker.activeRunId && !worker.stoppingRunId && worker.status === 'training') {
+      worker.status = 'idle';
+    }
   }
 
   _clearDisconnectedRunByRunId(runId) {
@@ -132,6 +203,8 @@ class WorkerHub {
         let activeRunId = null;
         let activeRunUserId = null;
         let activeRunOwnerName = null;
+        let stoppingRunId = null;
+        let stopInstructionToSend = null;
 
         const carrier = pending || (prev?.activeRunId
           ? {
@@ -140,41 +213,92 @@ class WorkerHub {
               ownerName: prev.activeRunOwnerName,
               workerName: prev.name,
             }
-          : null);
+          : prev?.stoppingRunId
+            ? {
+                runId: prev.stoppingRunId,
+                userId: null,
+                ownerName: null,
+                workerName: prev.name,
+              }
+            : null);
 
-        if (carrier) {
-          const workerStillOnRun =
-            reportedRunId === carrier.runId ||
-            (!reportedRunId && (reportedStatus === 'training' || reportedStatus === 'loading_model'));
+        const candidateRunId = reportedRunId || carrier?.runId || null;
+        const workerStillOnCandidate = Boolean(
+          candidateRunId &&
+            (reportedRunId === candidateRunId ||
+              (!reportedRunId && Boolean(carrier) && (reportedStatus === 'training' || reportedStatus === 'loading_model')))
+        );
 
-          if (workerStillOnRun) {
-            activeRunId = carrier.runId;
-            activeRunUserId = carrier.userId;
-            activeRunOwnerName = carrier.ownerName;
-            if (pending) {
-              const sec = Math.max(1, Math.round((Date.now() - pending.disconnectedAt) / 1000));
+        if (candidateRunId) {
+          const runRow = db
+            .prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?')
+            .get(candidateRunId);
+          const pendingStop = this.pendingStops.get(candidateRunId);
+
+          if (workerStillOnCandidate) {
+            if (!runRow || runRow.status !== 'running' || pendingStop?.discard) {
+              // Run was deleted, already stopped/failed/completed, or force-discarded while offline.
+              // Do NOT rebind activeRunId; immediately instruct the worker to stop.
+              // For deleted, failed, completed, or discard-flagged runs, send discard=true so the GPU
+              // skips weight export/upload and releases immediately.
+              const shouldDiscard =
+                !runRow ||
+                runRow.status === 'failed' ||
+                runRow.status === 'completed' ||
+                Boolean(pendingStop?.discard);
+              this._recordPendingStop(candidateRunId, shouldDiscard);
+              stopInstructionToSend = { runId: candidateRunId, discard: shouldDiscard };
+              if (reportedStatus === 'training' || reportedStatus === 'loading_model') {
+                stoppingRunId = candidateRunId;
+              }
               console.log(
-                `[Edda Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed run ${carrier.runId}.`
+                `[Edda Hub] Worker '${msg.name || workerId}' reconnected on stale/stopped run ${candidateRunId} ` +
+                  `(db=${runRow?.status || 'deleted'}); sending train_stop (discard=${shouldDiscard}).`
               );
-              this._appendRunLog(
-                carrier.runId,
-                `[Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed tracking.`
-              );
+            } else {
+              activeRunId = runRow.id;
+              activeRunUserId = carrier?.userId || runRow.user_id;
+              if (carrier?.ownerName) {
+                activeRunOwnerName = carrier.ownerName;
+              } else {
+                const ownerRow = db.prepare('SELECT display_name FROM users WHERE id = ?').get(runRow.user_id);
+                activeRunOwnerName = ownerRow?.display_name || null;
+              }
+              if (pending) {
+                const sec = Math.max(1, Math.round((Date.now() - pending.disconnectedAt) / 1000));
+                console.log(
+                  `[Edda Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed run ${runRow.id}.`
+                );
+                this._appendRunLog(
+                  runRow.id,
+                  `[Hub] Worker '${msg.name || workerId}' reconnected after ${sec}s; resumed tracking.`
+                );
+              }
+              if (pendingStop) {
+                stopInstructionToSend = { runId: runRow.id, discard: Boolean(pendingStop.discard) };
+                this._appendRunLog(
+                  runRow.id,
+                  `[Hub] Worker '${msg.name || workerId}' reconnected; re-sent pending stop instruction.`
+                );
+              }
             }
           } else if (pending) {
             // Worker came back fresh/idle (process actually restarted), fail the orphaned run cleanly
-            const run = db.prepare('SELECT id, status FROM training_runs WHERE id = ?').get(pending.runId);
-            if (run && run.status === 'running') {
+            if (runRow && runRow.status === 'running') {
               const errMsg = 'GPU worker restarted mid-run';
               db.prepare(
                 "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
-              ).run(errMsg, Date.now(), run.id);
-              this._appendRunLog(run.id, `[Hub] ${errMsg}.`);
+              ).run(errMsg, Date.now(), runRow.id);
+              this._clearPendingStop(runRow.id);
+              this._appendRunLog(runRow.id, `[Hub] ${errMsg}.`);
               this.broadcastToAll('run_update', {
-                runId: run.id,
+                runId: runRow.id,
                 status: 'failed',
+                stopping: false,
                 errorMsg: errMsg,
               });
+            } else {
+              this._clearPendingStop(candidateRunId);
             }
           }
         }
@@ -192,10 +316,12 @@ class WorkerHub {
           baseModel: String(msg.baseModel || DEFAULT_BASE_MODEL),
           activeModelKey: msg.activeModelKey ? String(msg.activeModelKey) : null,
           precision: String(msg.precision || ''),
-          status: activeRunId && reportedStatus === 'idle' ? 'training' : reportedStatus,
+          status: (activeRunId || stoppingRunId) && reportedStatus === 'idle' ? 'training' : reportedStatus,
           activeRunId,
           activeRunUserId,
           activeRunOwnerName,
+          stoppingRunId,
+          stoppingSentAt: stopInstructionToSend ? Date.now() : 0,
           loadedLoras: Array.isArray(msg.loadedLoras) ? msg.loadedLoras : [],
           connectedAt: Date.now(),
           lastSeenAt: Date.now(),
@@ -206,6 +332,19 @@ class WorkerHub {
         if (prev && prev.ws && prev.ws !== ws) {
           try {
             prev.ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        if (stopInstructionToSend && ws.readyState === 1) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'train_stop',
+                runId: stopInstructionToSend.runId,
+                discard: stopInstructionToSend.discard,
+              })
+            );
           } catch {
             // ignore
           }
@@ -263,12 +402,32 @@ class WorkerHub {
 
       if (type === 'telemetry') {
         const incomingStatus = String(msg.status || worker.status);
+        const telemetryRunId = msg.activeRunId ? String(msg.activeRunId) : null;
+        const nowTs = Date.now();
         const inDispatchHandoff = Boolean(
           worker.activeRunId &&
             incomingStatus === 'idle' &&
-            Date.now() - Number(worker.dispatchedAt || 0) < 5000
+            nowTs - Number(worker.dispatchedAt || 0) < 5000
         );
-        worker.status = inDispatchHandoff ? 'training' : incomingStatus;
+        const inStopHandoff = Boolean(
+          worker.stoppingRunId &&
+            nowTs - Math.max(Number(worker.dispatchedAt || 0), Number(worker.stoppingSentAt || 0)) < 8000
+        );
+        if (
+          worker.stoppingRunId &&
+          !inDispatchHandoff &&
+          !inStopHandoff &&
+          incomingStatus === 'idle' &&
+          (!telemetryRunId || telemetryRunId !== worker.stoppingRunId)
+        ) {
+          const finishedStopId = worker.stoppingRunId;
+          this._clearPendingStop(finishedStopId);
+          this._releaseWorkerForRun(worker, finishedStopId, msg.loadedLoras);
+        }
+        worker.status =
+          inDispatchHandoff || (inStopHandoff && incomingStatus === 'idle')
+            ? 'training'
+            : incomingStatus;
         if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
         if (msg.precision) worker.precision = String(msg.precision);
         if (msg.baseModel) worker.baseModel = String(msg.baseModel);
@@ -297,7 +456,7 @@ class WorkerHub {
           loadedLoras: worker.loadedLoras,
           point,
         });
-        if (worker.status === 'idle' && !worker.activeRunId) {
+        if (worker.status === 'idle' && !worker.activeRunId && !worker.stoppingRunId) {
           this.dispatchQueue();
         }
         return;
@@ -387,8 +546,33 @@ class WorkerHub {
       }
 
       if (type === 'train_started') {
-        const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
+        const runId = String(msg.runId || '');
+        const run = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(runId);
         if (!run) {
+          if (ws.readyState === 1 && runId) {
+            try {
+              ws.send(JSON.stringify({ type: 'train_stop', runId, discard: true }));
+            } catch {
+              // ignore
+            }
+          }
+          ackEvent();
+          return;
+        }
+        if (run.status !== 'running' && run.status !== 'queued') {
+          if (ws.readyState === 1) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'train_stop',
+                  runId: run.id,
+                  discard: this.isRunDiscardRequested(run.id),
+                })
+              );
+            } catch {
+              // ignore
+            }
+          }
           ackEvent();
           return;
         }
@@ -399,6 +583,7 @@ class WorkerHub {
         this.broadcastToAll('run_update', {
           runId: run.id,
           status: 'running',
+          stopping: this.isRunStopping(run.id),
           totalSteps: Number(msg.totalSteps || 0),
           workerGpu: worker.gpuName,
         });
@@ -517,20 +702,50 @@ class WorkerHub {
       }
 
       if (type === 'train_complete' || type === 'train_stopped') {
-        const run = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(msg.runId);
+        const runId = String(msg.runId || '');
+        const pendingStop = this.pendingStops.get(runId);
+        const run = db.prepare('SELECT * FROM training_runs WHERE id = ?').get(runId);
+        this._clearDisconnectedRunByRunId(runId);
+        this._clearPendingStop(runId);
+
         if (!run) {
+          // Run was force-deleted while worker was still finishing/uploading:
+          // always release the worker (only if it still holds this runId), purge any orphan archive, and dispatch next queued job!
+          this.cleanupOrphanLocalArtifact(msg.adapterKey || runId);
+          this._releaseWorkerForRun(worker, runId, msg.loadedLoras);
+          this.broadcastWorkersToAll();
           ackEvent();
+          this.dispatchQueue();
           return;
         }
-        this._clearDisconnectedRunByRunId(run.id);
-        const finalStatus = type === 'train_stopped' ? 'stopped' : 'completed';
+
+        // Preserve already-terminal failed/completed runs (e.g., zombie worker reconnecting after timeout/restart)
+        if (run.status === 'failed' || run.status === 'completed') {
+          if (msg.discarded || pendingStop?.discard || run.status === 'failed') {
+            this.cleanupOrphanLocalArtifact(msg.adapterKey || run.id);
+          }
+          this._releaseWorkerForRun(worker, run.id, msg.loadedLoras);
+          this.broadcastWorkersToAll();
+          ackEvent();
+          this.dispatchQueue();
+          return;
+        }
+
+        // Never overwrite an already-stopped run back to 'completed'
+        const finalStatus =
+          type === 'train_stopped' || run.status === 'stopped' || Boolean(pendingStop)
+            ? 'stopped'
+            : 'completed';
+        const shouldDiscardArtifact = Boolean(msg.discarded || pendingStop?.discard);
         const now = Date.now();
         db.prepare(
           'UPDATE training_runs SET status = ?, error_msg = NULL, finished_at = ?, eta_sec = 0 WHERE id = ?'
         ).run(finalStatus, now, run.id);
 
         let createdAdapter = null;
-        if (msg.adapterKey && msg.storageUri) {
+        if (shouldDiscardArtifact) {
+          this.cleanupOrphanLocalArtifact(msg.adapterKey || run.id);
+        } else if (msg.adapterKey && msg.storageUri) {
           const adapterKeyStr = String(msg.adapterKey);
           const finalLoss = msg.finalLoss != null ? Number(msg.finalLoss) : run.latest_loss;
           const sizeMb = msg.sizeMb != null ? Number(msg.sizeMb) : null;
@@ -581,15 +796,12 @@ class WorkerHub {
           }
         }
 
-        worker.activeRunId = null;
-        worker.activeRunUserId = null;
-        worker.activeRunOwnerName = null;
-        worker.status = 'idle';
-        if (Array.isArray(msg.loadedLoras)) worker.loadedLoras = msg.loadedLoras;
+        this._releaseWorkerForRun(worker, run.id, msg.loadedLoras);
 
         this.broadcastToAll('run_update', {
           runId: run.id,
           status: finalStatus,
+          stopping: false,
           finishedAt: now,
           adapter: createdAdapter,
         });
@@ -616,26 +828,39 @@ class WorkerHub {
       }
 
       if (type === 'train_failed') {
-        const run = db.prepare('SELECT id, user_id FROM training_runs WHERE id = ?').get(msg.runId);
+        const runId = String(msg.runId || '');
+        const run = db.prepare('SELECT id, user_id, status FROM training_runs WHERE id = ?').get(runId);
+        this._clearDisconnectedRunByRunId(runId);
+        this._clearPendingStop(runId);
+
         if (!run) {
+          this.cleanupOrphanLocalArtifact(msg.adapterKey || runId);
+          this._releaseWorkerForRun(worker, runId);
+          this.broadcastWorkersToAll();
           ackEvent();
+          this.dispatchQueue();
           return;
         }
-        this._clearDisconnectedRunByRunId(run.id);
+
         const now = Date.now();
         const errText = String(msg.error || 'Training failed');
+        if (run.status === 'stopped') {
+          this._releaseWorkerForRun(worker, run.id);
+          this.broadcastWorkersToAll();
+          ackEvent();
+          this.dispatchQueue();
+          return;
+        }
         db.prepare(
           "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
         ).run(errText, now, run.id);
 
-        worker.activeRunId = null;
-        worker.activeRunUserId = null;
-        worker.activeRunOwnerName = null;
-        worker.status = 'idle';
+        this._releaseWorkerForRun(worker, run.id);
 
         this.broadcastToAll('run_update', {
           runId: run.id,
           status: 'failed',
+          stopping: false,
           errorMsg: errText,
           finishedAt: now,
         });
@@ -680,10 +905,12 @@ class WorkerHub {
                 db.prepare(
                   "UPDATE training_runs SET status = 'failed', error_msg = ?, finished_at = ?, eta_sec = 0 WHERE id = ?"
                 ).run(errMsg, Date.now(), runId);
+                this._clearPendingStop(runId);
                 this._appendRunLog(runId, `[Hub] ${errMsg}.`);
                 this.broadcastToAll('run_update', {
                   runId,
                   status: 'failed',
+                  stopping: false,
                   errorMsg: errMsg,
                 });
                 this.dispatchQueue();
@@ -823,6 +1050,7 @@ class WorkerHub {
       (w) =>
         (w.role === 'train' || w.role === 'both') &&
         !w.activeRunId &&
+        !w.stoppingRunId &&
         w.status !== 'training' &&
         w.status !== 'loading_model' &&
         w.status !== 'switching_model' &&
@@ -975,10 +1203,15 @@ class WorkerHub {
     }
   }
 
-  stopTrainingRun(runId) {
+  stopTrainingRun(runId, { discard = false } = {}) {
+    this._recordPendingStop(runId, Boolean(discard));
     for (const w of this.workers.values()) {
-      if (w.activeRunId === runId && w.ws.readyState === 1) {
-        w.ws.send(JSON.stringify({ type: 'train_stop', runId }));
+      if ((w.activeRunId === runId || w.stoppingRunId === runId) && w.ws.readyState === 1) {
+        if (discard && w.activeRunId === runId) {
+          w.stoppingRunId = runId;
+          w.stoppingSentAt = Date.now();
+        }
+        w.ws.send(JSON.stringify({ type: 'train_stop', runId, discard: Boolean(discard) }));
         return true;
       }
     }

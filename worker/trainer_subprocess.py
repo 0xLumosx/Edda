@@ -32,14 +32,25 @@ def main() -> None:
     job = json.loads(job_file.read_text(encoding="utf-8"))
 
     stop_flag = Path(job["stopFlagPath"])
+    discard_flag = Path(job.get("discardFlagPath") or (stop_flag.parent / "discard.flag"))
     stop_event = threading.Event()
+    discard_event = threading.Event()
 
     def watch_stop():
-        while not stop_event.is_set():
-            if stop_flag.exists():
+        while not discard_event.is_set():
+            if discard_flag.exists():
+                discard_event.set()
                 stop_event.set()
                 return
-            time.sleep(0.5)
+            if stop_flag.exists():
+                stop_event.set()
+                try:
+                    if stop_flag.read_text(encoding="utf-8").strip().lower() == "discard":
+                        discard_event.set()
+                        return
+                except Exception:
+                    pass
+            time.sleep(0.2)
 
     threading.Thread(target=watch_stop, daemon=True).start()
 
@@ -55,6 +66,7 @@ def main() -> None:
             output_dir=Path(job["outputDir"]),
             emit=emit_event,
             stop_event=stop_event,
+            discard_event=discard_event,
             resume_adapter_dir=Path(resume_dir_raw) if resume_dir_raw else None,
             resume_artifact_type=str(job.get("resumeArtifactType") or "") or None,
             resume_adapter_name=str(job.get("resumeAdapterName") or "") or None,

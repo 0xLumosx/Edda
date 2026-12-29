@@ -207,6 +207,19 @@ export default function App() {
     es.addEventListener('run_update', (e) => {
       try {
         const msg = JSON.parse((e as MessageEvent).data);
+        if (msg.runId && (msg.stopping !== undefined || msg.status)) {
+          setRuns((prev) =>
+            prev.map((r) =>
+              r.id === msg.runId
+                ? {
+                    ...r,
+                    status: msg.status || r.status,
+                    stopping: msg.stopping !== undefined ? Boolean(msg.stopping) : r.stopping,
+                  }
+                : r
+            )
+          );
+        }
         refreshRuns();
         refreshModels();
         setRunUpdateTick((t) => t + 1);

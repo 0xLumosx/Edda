@@ -342,6 +342,21 @@ const INLINE_EXPLANATORY_NOTE_RE =
 const INLINE_CIRCLED_FOOTNOTE_RE =
   /(?<=[\u4e00-\u9fa5。！？；：，”’」』）》〉\)a-zA-Z0-9])[ \t]*[\u2460-\u2473]+[ \t]*/g;
 
+// Matches inline half-width/full-width parenthesized numeric footnote markers like (1), (2), (1,2), (1-3), （1）
+// attached to Chinese prose or closing punctuation, while preserving years (2016), (0), f(1), and 第(1)条 / 图(1).
+const SINGLE_PAREN_NUMERIC_FOOTNOTE =
+  '(?:\\(\\s*[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*\\)|（\\s*[1-9]\\d{0,2}(?:\\s*[,，、\\-–—~]\\s*[1-9]\\d{0,2}){0,5}\\s*）)';
+
+const INLINE_PAREN_NUMERIC_FOOTNOTE_RE = new RegExp(
+  `(?<=[\\u4e00-\\u9fa5。！？；：，”’」』）》〉…—\\]"'])(?<![第式图表节条项款])[ \\t]*${SINGLE_PAREN_NUMERIC_FOOTNOTE}(?:[ \\t]*${SINGLE_PAREN_NUMERIC_FOOTNOTE})*[ \\t]*`,
+  'g'
+);
+
+const PAREN_NUMERIC_DEF_START_RE = /^(?:\(\s*[1-9]\d{0,2}\s*\)|（\s*[1-9]\d{0,2}\s*）)\s*/;
+
+const PAREN_FOOTNOTE_GLOSS_RE =
+  /^(?:\(\s*[1-9]\d{0,2}\s*\)|（\s*[1-9]\d{0,2}\s*）)\s*(?:(?:原|译者?|编者?|校者?|作者?)?注|[^。！？\n]{1,22}[:：]|(?:指|意为|即|系|日语|日文|英语|英文|法语|德语|古称|又称|参见|见第|出自)|.*(?:——|--|—)\s*(?:原|译者?|编者?|校者?|作者?)?注\s*$)/;
+
 function replaceMarkerCleanly(text, regex) {
   return text.replace(regex, (match, offset, full) => {
     const prev = offset > 0 ? full[offset - 1] : '';
@@ -364,6 +379,7 @@ function stripInlineFootnoteMarkers(text, { stripCircled = true } = {}) {
   out = replaceMarkerCleanly(out, INLINE_EXPLANATORY_NOTE_RE);
   out = replaceMarkerCleanly(out, INLINE_LABELED_FOOTNOTE_RE);
   out = replaceMarkerCleanly(out, INLINE_NUMERIC_FOOTNOTE_RE);
+  out = replaceMarkerCleanly(out, INLINE_PAREN_NUMERIC_FOOTNOTE_RE);
   if (stripCircled) {
     out = replaceMarkerCleanly(out, INLINE_CIRCLED_FOOTNOTE_RE);
   }
@@ -371,7 +387,7 @@ function stripInlineFootnoteMarkers(text, { stripCircled = true } = {}) {
 }
 
 /**
- * Strips footnote/endnote markers ([1], [2], [^1], ［1］, 〔1〕, 【1】, [注1], ①, （注：...）)
+ * Strips footnote/endnote markers ([1], [2], (1), (2), [^1], ［1］, 〔1〕, 【1】, [注1], ①, （注：...）)
  * and standalone footnote definition lines / endnote blocks from novel prose during SFT synthesis.
  */
 export function stripFootnoteAnnotations(text) {
@@ -381,6 +397,12 @@ export function stripFootnoteAnnotations(text) {
     if (!t || /^[\u2460-\u2473]/.test(t)) return false;
     INLINE_CIRCLED_FOOTNOTE_RE.lastIndex = 0;
     return INLINE_CIRCLED_FOOTNOTE_RE.test(t);
+  });
+  const hasInlineParenNumeric = rawLines.some((l) => {
+    const t = l.trim();
+    if (!t || PAREN_NUMERIC_DEF_START_RE.test(t)) return false;
+    INLINE_PAREN_NUMERIC_FOOTNOTE_RE.lastIndex = 0;
+    return INLINE_PAREN_NUMERIC_FOOTNOTE_RE.test(t);
   });
 
   const kept = [];
@@ -400,6 +422,22 @@ export function stripFootnoteAnnotations(text) {
     const defMatch = trimmed.match(FOOTNOTE_DEF_LINE_RE);
     if (defMatch) {
       const rest = trimmed.slice(defMatch[0].length).trim();
+      if (!CHAPTER_HEADING_PREFIX_RE.test(rest)) {
+        continue;
+      }
+      const cleanedHeading = stripInlineFootnoteMarkers(rest).trim();
+      if (cleanedHeading) {
+        inFootnoteSection = false;
+        kept.push(cleanedHeading);
+      }
+      continue;
+    }
+
+    if (
+      PAREN_NUMERIC_DEF_START_RE.test(trimmed) &&
+      (inFootnoteSection || hasInlineParenNumeric || PAREN_FOOTNOTE_GLOSS_RE.test(trimmed))
+    ) {
+      const rest = trimmed.replace(PAREN_NUMERIC_DEF_START_RE, '').trim();
       if (!CHAPTER_HEADING_PREFIX_RE.test(rest)) {
         continue;
       }

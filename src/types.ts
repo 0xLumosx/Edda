@@ -431,6 +431,7 @@ export interface TrainingRun {
   workerId: string | null;
   workerGpu: string | null;
   status: 'queued' | 'running' | 'completed' | 'stopped' | 'failed';
+  stopping?: boolean;
   queueOrder?: number;
   queuePosition?: number | null;
   config: Partial<TrainingConfig>;

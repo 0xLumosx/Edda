@@ -23,7 +23,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import websockets
 
@@ -132,7 +132,11 @@ class EddaWorkerAgent:
         self.status = "loading_model" if role in ("both", "infer") else "idle"
         self.active_infer_stops: Dict[str, threading.Event] = {}
         self.active_train_stop_flag: Optional[Path] = None
+        self.active_train_discard_flag: Optional[Path] = None
         self.active_run_id: Optional[str] = None
+        self._train_lock = threading.Lock()
+        self._flags_lock = threading.Lock()
+        self._run_flags: Dict[str, Tuple[Path, Path]] = {}
 
         self.boot_id = f"boot_{uuid.uuid4().hex[:8]}"
         self._outbox_lock = threading.Lock()
@@ -215,6 +219,7 @@ class EddaWorkerAgent:
         return {
             "type": "telemetry",
             "status": self.status,
+            "activeRunId": self.active_run_id,
             "engine": self.engine,
             "baseModel": self.infer_engine.base_model_id,
             "activeModelKey": self.infer_engine.active_model_key,
@@ -385,6 +390,35 @@ class EddaWorkerAgent:
 
         threading.Thread(target=worker_fn, daemon=True).start()
 
+    def _handle_train_stop(self, msg: Dict[str, Any]) -> None:
+        req_run_id = str(msg.get("runId") or "").strip()
+        discard = bool(msg.get("discard"))
+        stop_flag: Optional[Path] = None
+        discard_flag: Optional[Path] = None
+        with self._flags_lock:
+            if req_run_id and req_run_id in self._run_flags:
+                stop_flag, discard_flag = self._run_flags[req_run_id]
+            elif not req_run_id or (self.active_run_id and req_run_id == self.active_run_id):
+                stop_flag = self.active_train_stop_flag
+                discard_flag = self.active_train_discard_flag
+            else:
+                return
+        if discard and discard_flag:
+            discard_flag.write_text("discard", encoding="utf-8")
+        if stop_flag:
+            if discard:
+                stop_flag.write_text("discard", encoding="utf-8")
+            elif not stop_flag.exists():
+                stop_flag.write_text("stop", encoding="utf-8")
+
+    def _clear_active_run_state(self, run_id: str) -> None:
+        with self._flags_lock:
+            self._run_flags.pop(run_id, None)
+            if self.active_run_id == run_id:
+                self.active_run_id = None
+                self.active_train_stop_flag = None
+                self.active_train_discard_flag = None
+
     def _handle_train_start(self, msg: Dict[str, Any]) -> None:
         run_id = str(msg["runId"])
         dataset_id = str(msg["datasetId"])
@@ -399,11 +433,21 @@ class EddaWorkerAgent:
         run_dir = self.cache_root / "runs" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         stop_flag = run_dir / "stop.flag"
+        discard_flag = run_dir / "discard.flag"
         if stop_flag.exists():
             stop_flag.unlink()
-        self.active_train_stop_flag = stop_flag
-        self.active_run_id = run_id
-        self.status = "training"
+        if discard_flag.exists():
+            discard_flag.unlink()
+        with self._flags_lock:
+            self._run_flags[run_id] = (stop_flag, discard_flag)
+            if not self._train_lock.locked():
+                self.active_train_stop_flag = stop_flag
+                self.active_train_discard_flag = discard_flag
+                self.active_run_id = run_id
+                self.status = "training"
+
+        def _is_stop_requested() -> bool:
+            return stop_flag.exists() or discard_flag.exists()
 
         def log(line: str):
             print(f"[Edda Worker] {line}", flush=True)
@@ -413,199 +457,292 @@ class EddaWorkerAgent:
             is_full = train_method == "full_ft"
             out_parent = self.cache_root / ("models" if is_full else "loras")
             adapter_out_dir = out_parent / adapter_key
-            try:
-                for ev in list(self.active_infer_stops.values()):
-                    ev.set()
-                if self.role == "both" and self.infer_engine.is_loaded():
-                    log("[Worker] Unloading inference model to reclaim 100% VRAM for training...")
-                    self.infer_engine.unload()
+            with self._train_lock:
+                with self._flags_lock:
+                    self.active_train_stop_flag = stop_flag
+                    self.active_train_discard_flag = discard_flag
+                    self.active_run_id = run_id
+                self.status = "training"
+                try:
+                    for ev in list(self.active_infer_stops.values()):
+                        ev.set()
+                    if self.role == "both" and self.infer_engine.is_loaded():
+                        log("[Worker] Unloading inference model to reclaim 100% VRAM for training...")
+                        self.infer_engine.unload()
 
-                ds_path = run_dir / f"{dataset_id}.jsonl"
-                log(f"[Worker] Downloading dataset {dataset_id} from Edda Control Plane...")
-                download_dataset(
-                    dataset_id,
-                    self.server_http_url,
-                    self.worker_token,
-                    ds_path,
-                    log_fn=log,
-                    cache_root=self.cache_root,
-                    stop_check=stop_flag.exists,
-                )
-                if stop_flag.exists():
-                    raise TransferAbortedError("Training stopped before subprocess launch")
+                    ds_path = run_dir / f"{dataset_id}.jsonl"
+                    log(f"[Worker] Downloading dataset {dataset_id} from Edda Control Plane...")
+                    download_dataset(
+                        dataset_id,
+                        self.server_http_url,
+                        self.worker_token,
+                        ds_path,
+                        log_fn=log,
+                        cache_root=self.cache_root,
+                        stop_check=_is_stop_requested,
+                    )
+                    if _is_stop_requested():
+                        raise TransferAbortedError("Training stopped before subprocess launch")
 
-                resume_adapter_dir: Optional[Path] = None
-                resume_artifact_type: Optional[str] = None
-                resume_adapter_name: Optional[str] = None
-                if resume_adapter and resume_adapter.get("adapterKey"):
-                    parent_key = str(resume_adapter["adapterKey"])
-                    resume_artifact_type = str(resume_adapter.get("artifactType") or "lora")
-                    resume_adapter_name = str(resume_adapter.get("name") or parent_key)
-                    log(f"[Worker] Preparing parent checkpoint '{resume_adapter_name}' ({parent_key}) for continued training...")
-                    resume_adapter_dir = download_adapter(
-                        adapter_key=parent_key,
-                        storage_type=str(resume_adapter.get("storageType") or "local"),
-                        storage_uri=str(resume_adapter.get("storageUri") or ""),
+                    resume_adapter_dir: Optional[Path] = None
+                    resume_artifact_type: Optional[str] = None
+                    resume_adapter_name: Optional[str] = None
+                    if resume_adapter and resume_adapter.get("adapterKey"):
+                        parent_key = str(resume_adapter["adapterKey"])
+                        resume_artifact_type = str(resume_adapter.get("artifactType") or "lora")
+                        resume_adapter_name = str(resume_adapter.get("name") or parent_key)
+                        log(f"[Worker] Preparing parent checkpoint '{resume_adapter_name}' ({parent_key}) for continued training...")
+                        resume_adapter_dir = download_adapter(
+                            adapter_key=parent_key,
+                            storage_type=str(resume_adapter.get("storageType") or "local"),
+                            storage_uri=str(resume_adapter.get("storageUri") or ""),
+                            storage_config=storage_config,
+                            server_http_url=self.server_http_url,
+                            worker_token=self.worker_token,
+                            cache_root=self.cache_root,
+                            artifact_type=resume_artifact_type,
+                            stop_check=_is_stop_requested,
+                        )
+                        log(f"[Worker] Parent checkpoint ready at {resume_adapter_dir}")
+                        if _is_stop_requested():
+                            raise TransferAbortedError("Training stopped before subprocess launch")
+
+                    if adapter_out_dir.exists():
+                        shutil.rmtree(adapter_out_dir, ignore_errors=True)
+
+                    job_spec_path = run_dir / "job.json"
+                    job_spec_path.write_text(
+                        json.dumps(
+                            {
+                                "runId": run_id,
+                                "datasetPath": str(ds_path),
+                                "datasetFormat": dataset_format,
+                                "baseModel": base_model,
+                                "trainMethod": train_method,
+                                "config": config,
+                                "outputDir": str(adapter_out_dir),
+                                "stopFlagPath": str(stop_flag),
+                                "discardFlagPath": str(discard_flag),
+                                "resumeAdapterDir": str(resume_adapter_dir) if resume_adapter_dir else None,
+                                "resumeArtifactType": resume_artifact_type,
+                                "resumeAdapterName": resume_adapter_name,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+
+                    runner_path = Path(__file__).resolve().parent / "trainer_subprocess.py"
+                    proc = subprocess.Popen(
+                        [sys.executable, "-u", str(runner_path), str(job_spec_path)],
+                        cwd=str(Path(__file__).resolve().parent),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+
+                    proc_done_ev = threading.Event()
+                    force_killed = False
+
+                    def _discard_watchdog() -> None:
+                        nonlocal force_killed
+                        grace = max(0.3, float(os.environ.get("EDDA_DISCARD_GRACE_SEC", "4.0")))
+                        while not proc_done_ev.wait(0.2):
+                            if discard_flag.exists():
+                                if proc_done_ev.wait(grace):
+                                    return
+                                if proc.poll() is None:
+                                    force_killed = True
+                                    log(
+                                        "[Worker] Force-discard grace elapsed; terminating training subprocess to reclaim GPU immediately..."
+                                    )
+                                    try:
+                                        proc.terminate()
+                                    except Exception:
+                                        pass
+                                    if proc_done_ev.wait(3.0):
+                                        return
+                                    if proc.poll() is None:
+                                        try:
+                                            proc.kill()
+                                        except Exception:
+                                            pass
+                                return
+
+                    watchdog_t = threading.Thread(target=_discard_watchdog, daemon=True)
+                    watchdog_t.start()
+
+                    subproc_result: Optional[Dict[str, Any]] = None
+                    subproc_error: Optional[str] = None
+                    try:
+                        assert proc.stdout is not None
+                        for raw_line in proc.stdout:
+                            line = raw_line.rstrip("\r\n")
+                            marker_idx = line.find(SUBPROC_EVENT_PREFIX)
+                            if marker_idx != -1:
+                                try:
+                                    ev_obj = json.loads(line[marker_idx + len(SUBPROC_EVENT_PREFIX) :])
+                                    if ev_obj.get("type") == "_subproc_result":
+                                        if ev_obj.get("ok"):
+                                            subproc_result = ev_obj.get("result") or {}
+                                        else:
+                                            subproc_error = str(ev_obj.get("error") or "Training failed")
+                                    else:
+                                        self.emit_threadsafe(ev_obj)
+                                except Exception:
+                                    pass
+                            elif line.strip():
+                                print(f"[Train Subproc] {line}", flush=True)
+                        rc = proc.wait()
+                    finally:
+                        proc_done_ev.set()
+                        watchdog_t.join(timeout=1.0)
+
+                    if discard_flag.exists() and (force_killed or rc != 0 or subproc_result is None):
+                        result = {
+                            "stopped": True,
+                            "discarded": True,
+                            "finalLoss": None,
+                            "totalSteps": 0,
+                            "artifactType": "full" if is_full else "lora",
+                            "trainMethod": train_method,
+                        }
+                    elif subproc_error or rc != 0 or subproc_result is None:
+                        raise RuntimeError(subproc_error or f"Training subprocess exited with code {rc}")
+                    else:
+                        result = subproc_result
+                    artifact_type = str(result.get("artifactType") or ("full" if is_full else "lora"))
+
+                    if result.get("discarded") or discard_flag.exists():
+                        log("[Worker] Run discarded as requested; skipping weight upload and releasing GPU.")
+                        if adapter_out_dir.exists():
+                            shutil.rmtree(adapter_out_dir, ignore_errors=True)
+                        loaded_loras = []
+                        if self.role == "both" and not self.infer_engine.is_loaded():
+                            try:
+                                self.status = "loading_model"
+                                self._emit_telemetry_now()
+                                self.infer_engine.load()
+                                loaded_loras = list(self.infer_engine.loaded_loras.keys())
+                            except Exception:
+                                pass
+                        self.status = "idle"
+                        self._clear_active_run_state(run_id)
+                        self.emit_threadsafe(
+                            {
+                                "type": "train_stopped",
+                                "runId": run_id,
+                                "adapterKey": adapter_key,
+                                "discarded": True,
+                                "loadedLoras": loaded_loras,
+                            }
+                        )
+                        self._emit_telemetry_now()
+                        return
+
+                    def on_bg_synced(st_type: str, st_uri: str, sz_mb: float):
+                        self.emit_threadsafe(
+                            {
+                                "type": "adapter_synced",
+                                "adapterKey": adapter_key,
+                                "storageType": st_type,
+                                "storageUri": st_uri,
+                                "sizeMb": sz_mb,
+                            }
+                        )
+
+                    storage_type, storage_uri, size_mb = upload_adapter(
+                        adapter_dir=adapter_out_dir,
+                        adapter_key=adapter_key,
                         storage_config=storage_config,
                         server_http_url=self.server_http_url,
                         worker_token=self.worker_token,
-                        cache_root=self.cache_root,
-                        artifact_type=resume_artifact_type,
+                        artifact_type=artifact_type,
+                        log_fn=log,
+                        on_bg_synced=on_bg_synced,
+                        stop_check=discard_flag.exists,
                     )
-                    log(f"[Worker] Parent checkpoint ready at {resume_adapter_dir}")
-                    if stop_flag.exists():
-                        raise TransferAbortedError("Training stopped before subprocess launch")
+                    log(f"[Storage] Artifact '{adapter_key}' ({artifact_type}, {size_mb} MB) ready -> {storage_uri}")
 
-                if adapter_out_dir.exists():
-                    shutil.rmtree(adapter_out_dir, ignore_errors=True)
+                    loaded_loras = []
+                    if self.role == "both":
+                        log("[Worker] Reloading inference model...")
+                        self.status = "loading_model"
+                        self._emit_telemetry_now()
+                        if artifact_type == "full":
+                            self.infer_engine.switch_model(
+                                target_base_model=base_model,
+                                local_full_dir=adapter_out_dir,
+                                full_key=adapter_key,
+                            )
+                        else:
+                            self.infer_engine.load()
+                            if base_model == self.infer_engine.base_model_id and not self.infer_engine.active_model_key:
+                                loaded_loras = self.infer_engine.mount_adapter(adapter_key, adapter_out_dir)
+                        log(f"[Worker] Inference restored. Mounted LoRAs: {loaded_loras}")
 
-                job_spec_path = run_dir / "job.json"
-                job_spec_path.write_text(
-                    json.dumps(
-                        {
-                            "runId": run_id,
-                            "datasetPath": str(ds_path),
-                            "datasetFormat": dataset_format,
-                            "baseModel": base_model,
-                            "trainMethod": train_method,
-                            "config": config,
-                            "outputDir": str(adapter_out_dir),
-                            "stopFlagPath": str(stop_flag),
-                            "resumeAdapterDir": str(resume_adapter_dir) if resume_adapter_dir else None,
-                            "resumeArtifactType": resume_artifact_type,
-                            "resumeAdapterName": resume_adapter_name,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
-
-                runner_path = Path(__file__).resolve().parent / "trainer_subprocess.py"
-                proc = subprocess.Popen(
-                    [sys.executable, "-u", str(runner_path), str(job_spec_path)],
-                    cwd=str(Path(__file__).resolve().parent),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-
-                subproc_result: Optional[Dict[str, Any]] = None
-                subproc_error: Optional[str] = None
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip("\r\n")
-                    marker_idx = line.find(SUBPROC_EVENT_PREFIX)
-                    if marker_idx != -1:
-                        try:
-                            ev_obj = json.loads(line[marker_idx + len(SUBPROC_EVENT_PREFIX) :])
-                            if ev_obj.get("type") == "_subproc_result":
-                                if ev_obj.get("ok"):
-                                    subproc_result = ev_obj.get("result") or {}
-                                else:
-                                    subproc_error = str(ev_obj.get("error") or "Training failed")
-                            else:
-                                self.emit_threadsafe(ev_obj)
-                        except Exception:
-                            pass
-                    elif line.strip():
-                        print(f"[Train Subproc] {line}", flush=True)
-
-                rc = proc.wait()
-                if subproc_error or rc != 0 or subproc_result is None:
-                    raise RuntimeError(subproc_error or f"Training subprocess exited with code {rc}")
-                result = subproc_result
-                artifact_type = str(result.get("artifactType") or ("full" if is_full else "lora"))
-
-                def on_bg_synced(st_type: str, st_uri: str, sz_mb: float):
+                    self.status = "idle"
+                    self._clear_active_run_state(run_id)
                     self.emit_threadsafe(
                         {
-                            "type": "adapter_synced",
+                            "type": "train_stopped" if result.get("stopped") else "train_complete",
+                            "runId": run_id,
                             "adapterKey": adapter_key,
-                            "storageType": st_type,
-                            "storageUri": st_uri,
-                            "sizeMb": sz_mb,
+                            "artifactType": artifact_type,
+                            "trainMethod": train_method,
+                            "storageType": storage_type,
+                            "storageUri": storage_uri,
+                            "finalLoss": result.get("finalLoss"),
+                            "sizeMb": size_mb,
+                            "loadedLoras": loaded_loras,
                         }
                     )
-
-                storage_type, storage_uri, size_mb = upload_adapter(
-                    adapter_dir=adapter_out_dir,
-                    adapter_key=adapter_key,
-                    storage_config=storage_config,
-                    server_http_url=self.server_http_url,
-                    worker_token=self.worker_token,
-                    artifact_type=artifact_type,
-                    log_fn=log,
-                    on_bg_synced=on_bg_synced,
-                )
-                log(f"[Storage] Artifact '{adapter_key}' ({artifact_type}, {size_mb} MB) ready -> {storage_uri}")
-
-                loaded_loras = []
-                if self.role == "both":
-                    log("[Worker] Reloading inference model...")
-                    self.status = "loading_model"
                     self._emit_telemetry_now()
-                    if artifact_type == "full":
-                        self.infer_engine.switch_model(
-                            target_base_model=base_model,
-                            local_full_dir=adapter_out_dir,
-                            full_key=adapter_key,
-                        )
-                    else:
-                        self.infer_engine.load()
-                        if base_model == self.infer_engine.base_model_id and not self.infer_engine.active_model_key:
-                            loaded_loras = self.infer_engine.mount_adapter(adapter_key, adapter_out_dir)
-                    log(f"[Worker] Inference restored. Mounted LoRAs: {loaded_loras}")
+                except TransferAbortedError as exc:
+                    log(f"[Worker] Stopped cleanly: {exc}")
+                    was_discarded = bool(discard_flag.exists() or getattr(exc, "http_410", False))
+                    if adapter_out_dir.exists() and was_discarded:
+                        shutil.rmtree(adapter_out_dir, ignore_errors=True)
+                    loaded_loras = []
+                    if self.role == "both" and not self.infer_engine.is_loaded():
+                        try:
+                            self.status = "loading_model"
+                            self.infer_engine.load()
+                            loaded_loras = list(self.infer_engine.loaded_loras.keys())
+                        except Exception:
+                            pass
+                    self.status = "idle"
+                    self._clear_active_run_state(run_id)
+                    self.emit_threadsafe(
+                        {
+                            "type": "train_stopped",
+                            "runId": run_id,
+                            "adapterKey": adapter_key,
+                            "discarded": was_discarded,
+                            "loadedLoras": loaded_loras,
+                        }
+                    )
+                    self._emit_telemetry_now()
+                except Exception as exc:
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    print(f"[Edda Worker] Training failed: {err_text}", flush=True)
+                    traceback.print_exc()
+                    log(f"[Error] {err_text}")
 
-                self.status = "idle"
-                self.active_run_id = None
-                self.active_train_stop_flag = None
-                self.emit_threadsafe(
-                    {
-                        "type": "train_stopped" if result.get("stopped") else "train_complete",
-                        "runId": run_id,
-                        "adapterKey": adapter_key,
-                        "artifactType": artifact_type,
-                        "trainMethod": train_method,
-                        "storageType": storage_type,
-                        "storageUri": storage_uri,
-                        "finalLoss": result.get("finalLoss"),
-                        "sizeMb": size_mb,
-                        "loadedLoras": loaded_loras,
-                    }
-                )
-                self._emit_telemetry_now()
-            except TransferAbortedError as exc:
-                log(f"[Worker] Stopped cleanly: {exc}")
-                if self.role == "both" and not self.infer_engine.is_loaded():
-                    try:
-                        self.status = "loading_model"
-                        self.infer_engine.load()
-                    except Exception:
-                        pass
-                self.status = "idle"
-                self.active_run_id = None
-                self.active_train_stop_flag = None
-                self.emit_threadsafe({"type": "train_stopped", "runId": run_id})
-                self._emit_telemetry_now()
-            except Exception as exc:
-                err_text = f"{type(exc).__name__}: {exc}"
-                print(f"[Edda Worker] Training failed: {err_text}", flush=True)
-                traceback.print_exc()
-                log(f"[Error] {err_text}")
+                    if self.role == "both" and not self.infer_engine.is_loaded():
+                        try:
+                            self.status = "loading_model"
+                            self.infer_engine.load()
+                        except Exception:
+                            pass
 
-                if self.role == "both" and not self.infer_engine.is_loaded():
-                    try:
-                        self.status = "loading_model"
-                        self.infer_engine.load()
-                    except Exception:
-                        pass
-
-                self.status = "idle"
-                self.active_run_id = None
-                self.active_train_stop_flag = None
-                self.emit_threadsafe({"type": "train_failed", "runId": run_id, "error": err_text})
-                self._emit_telemetry_now()
+                    self.status = "idle"
+                    self._clear_active_run_state(run_id)
+                    self.emit_threadsafe(
+                        {"type": "train_failed", "runId": run_id, "adapterKey": adapter_key, "error": err_text}
+                    )
+                    self._emit_telemetry_now()
 
         threading.Thread(target=worker_fn, daemon=True).start()
 
@@ -729,8 +866,7 @@ class EddaWorkerAgent:
                             elif mtype == "train_start":
                                 self._handle_train_start(msg)
                             elif mtype == "train_stop":
-                                if self.active_train_stop_flag:
-                                    self.active_train_stop_flag.write_text("stop", encoding="utf-8")
+                                self._handle_train_stop(msg)
 
                     tasks = [
                         asyncio.create_task(reliable_sender_loop()),

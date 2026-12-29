@@ -255,14 +255,22 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   }, [detail?.logs.length]);
 
   const handleStopRun = async () => {
-    if (!detail) return;
+    const targetRunId = detail?.run.id || activeRunId;
+    if (!targetRunId) return;
     setStopping(true);
     try {
-      const res = await api.stopRun(detail.run.id);
+      const res = await api.stopRun(targetRunId);
+      if (res.stopping) {
+        setDetail((prev) =>
+          prev && prev.run.id === targetRunId
+            ? { ...prev, run: { ...prev.run, stopping: true } }
+            : prev
+        );
+      }
       showToast(
         res.status === 'stopped'
           ? '已立即停止该训练任务'
-          : '已发送停止信号（传输阶段将立即中止；训练阶段将在当前步保存后停止）'
+          : '已发送停止信号：当前步完成后将保存上传权重；如需立刻释放 GPU 可点「强制删除」'
       );
       onRefreshRuns();
     } catch (err: any) {
@@ -663,7 +671,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                       进行中与待执行队列（{activeRuns.length + queuedRuns.length}）
                     </div>
                     {[...activeRuns, ...queuedRuns].map((r) => {
-                      const st = STATUS_META[r.status] || { label: r.status, dot: '' };
+                      const isStoppingRun = r.status === 'running' && Boolean(r.stopping);
+                      const st = isStoppingRun
+                        ? { label: '停止中·保存权重', dot: 'status-dot--warn' }
+                        : STATUS_META[r.status] || { label: r.status, dot: '' };
                       const isAct = r.id === activeRunId;
                       const canDel = r.isOwner || currentUser.role === 'admin';
                       const qIdx = r.status === 'queued' ? queuedRuns.findIndex((q) => q.id === r.id) : -1;
@@ -947,10 +958,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         )}
                         <span className="model-tag">
                           <span
-                            className={`status-dot ${(STATUS_META[runObj.status] || { dot: '' }).dot}`}
+                            className={`status-dot ${
+                              runObj.status === 'running' && runObj.stopping
+                                ? 'status-dot--warn'
+                                : (STATUS_META[runObj.status] || { dot: '' }).dot
+                            }`}
                             style={{ marginRight: 5 }}
                           />
-                          {(STATUS_META[runObj.status] || { label: runObj.status }).label}
+                          {runObj.status === 'running' && runObj.stopping
+                            ? '停止中（保存权重中）'
+                            : (STATUS_META[runObj.status] || { label: runObj.status }).label}
                         </span>
                         <span className="model-tag">
                           {METHOD_LABELS[runObj.trainMethod] || runObj.trainMethod}
@@ -1007,12 +1024,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           type="button"
                           className="btn"
                           onClick={handleStopRun}
-                          disabled={stopping}
+                          disabled={stopping || Boolean(runObj.stopping)}
                         >
                           <Stop size={13} weight="fill" />
                           <span>
-                            {stopping
-                              ? '停止中…'
+                            {stopping || runObj.stopping
+                              ? '停止保存中…'
                               : runObj.status === 'queued'
                                 ? '停止排队'
                                 : '停止任务'}
@@ -1027,7 +1044,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           onClick={() => handleDeleteRun(runObj)}
                           title={
                             runObj.status === 'running'
-                              ? '强制停止并删除该任务'
+                              ? '强制中断当前训练/权重上传并释放 GPU，立即调度下一排队任务'
                               : runObj.status === 'queued'
                                 ? '从训练队列中移除'
                                 : '删除该训练记录（不影响已保存的模型权重）'
@@ -1079,6 +1096,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {runObj.status === 'running' && runObj.stopping && (
+                    <div className="warn-callout" role="status" style={{ marginTop: 0, marginBottom: 12 }}>
+                      <WarningCircle size={16} weight="fill" className="warn-callout-icon" />
+                      <div className="warn-callout-body">
+                        <span className="warn-callout-title">正在停止并保存当前权重</span>
+                        <span>
+                          节点会在当前步完成后导出并上传权重，随后自动释放 GPU 拉起下一排队任务；若不需要保留当前权重，可点击右上角「强制删除」立即中止上传并释放算力。
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Step Progress */}
                   <div className="progress-block">

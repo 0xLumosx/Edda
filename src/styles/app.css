@@ -3448,6 +3448,38 @@ button.ds-tag:hover {
   min-width: 0;
 }
 
+.warn-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 32%, var(--border-default));
+  background: var(--status-warn-bg);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.warn-callout-icon {
+  color: var(--status-warn);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.warn-callout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.warn-callout-title {
+  font-weight: 600;
+  color: var(--status-warn);
+}
+
 .preset-summary-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));

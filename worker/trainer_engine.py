@@ -101,34 +101,140 @@ def resolve_safe_target_modules(model, target_modules_raw: Any) -> Any:
     return "all-linear"
 
 
+def _build_lower_key_map(rec: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if not isinstance(rec, dict):
+        return out
+    for k, v in rec.items():
+        lk = str(k).lower()
+        if lk not in out or k == lk:
+            out[lk] = v
+    return out
+
+
+def _get_str_field(lk: Dict[str, Any], *names: str) -> str:
+    for name in names:
+        val = lk.get(name)
+        if isinstance(val, str):
+            return val.strip()
+    return ""
+
+
+def _has_str_key(lk: Dict[str, Any], *names: str) -> bool:
+    return any(isinstance(lk.get(name), str) for name in names)
+
+
+def _parse_context_wrapper(raw_context: str) -> Tuple[str, str]:
+    """Strips ChatGLM / LuXun-GPT `Instruction: ...\\nInput: ...\\nAnswer:` wrappers cleanly."""
+    text = str(raw_context or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return "", ""
+    text = re.sub(r"(?:^|\n)[ \t]*(?:Answer|Response|Output)[ \t]*[:：][ \t]*$", "", text, flags=re.IGNORECASE).strip()
+    m = re.match(
+        r"^Instruction[ \t]*[:：][ \t]*([\s\S]*?)(?:\n[ \t]*Input[ \t]*[:：][ \t]*([\s\S]*))?$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        inst = (m.group(1) or "").strip()
+        inp = (m.group(2) or "").strip()
+        if not inst and inp:
+            return inp, ""
+        return inst, inp
+    m_inp = re.match(r"^Input[ \t]*[:：][ \t]*([\s\S]*)$", text, flags=re.IGNORECASE)
+    if m_inp:
+        return (m_inp.group(1) or "").strip(), ""
+    return text, ""
+
+
 def _extract_sft_messages(rec: Dict[str, Any], dataset_format: str) -> Optional[List[Dict[str, str]]]:
-    if dataset_format == "messages" or isinstance(rec.get("messages"), list):
-        msgs = []
-        for m in rec.get("messages", []):
-            role = str(m.get("role", "")).strip().lower()
-            content = str(m.get("content", ""))
-            if role in ("system", "user", "assistant") and content:
-                msgs.append({"role": role, "content": content})
-        return msgs if any(m["role"] == "assistant" for m in msgs) else None
+    """
+    Extracts chat messages from a single SFT record regardless of heterogeneous file mixing.
+    Never short-circuits on `dataset_format` when an individual record uses another valid schema.
+    """
+    del dataset_format  # Always inspect each record's own schema to avoid dropping mixed-format rows
+    if not isinstance(rec, dict):
+        return None
+    lk = _build_lower_key_map(rec)
+    role_map = {
+        "system": "system",
+        "human": "user",
+        "user": "user",
+        "gpt": "assistant",
+        "assistant": "assistant",
+        "model": "assistant",
+    }
 
-    if dataset_format == "sharegpt" or isinstance(rec.get("conversations"), list):
-        role_map = {"system": "system", "human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant"}
+    if isinstance(lk.get("messages"), list):
         msgs = []
-        for turn in rec.get("conversations", []):
-            raw_role = str(turn.get("from", turn.get("role", ""))).strip().lower()
-            role = role_map.get(raw_role)
-            content = str(turn.get("value", turn.get("content", "")))
-            if role and content:
+        for m in lk["messages"]:
+            if not isinstance(m, dict):
+                continue
+            mlk = _build_lower_key_map(m)
+            role = role_map.get(_get_str_field(mlk, "role", "from").lower())
+            content = str(mlk.get("content") if mlk.get("content") is not None else (mlk.get("value") or ""))
+            if role and content.strip():
                 msgs.append({"role": role, "content": content})
-        return msgs if any(m["role"] == "assistant" for m in msgs) else None
+        if any(m["role"] == "assistant" for m in msgs):
+            return msgs
 
-    if "instruction" in rec and "output" in rec:
-        inst = str(rec.get("instruction") or "").strip()
-        inp = str(rec.get("input") or "").strip()
-        out = str(rec.get("output") or "").strip()
-        sys_txt = str(rec.get("system") or "").strip()
-        if not out:
-            return None
+    if isinstance(lk.get("conversations"), list):
+        msgs = []
+        for turn in lk["conversations"]:
+            if not isinstance(turn, dict):
+                continue
+            tlk = _build_lower_key_map(turn)
+            role = role_map.get(_get_str_field(tlk, "from", "role").lower())
+            content = str(tlk.get("value") if tlk.get("value") is not None else (tlk.get("content") or ""))
+            if role and content.strip():
+                msgs.append({"role": role, "content": content})
+        if any(m["role"] == "assistant" for m in msgs):
+            return msgs
+
+    sys_txt = _get_str_field(lk, "system")
+    inst = ""
+    inp = ""
+    out = ""
+    matched_pair = False
+
+    if _has_str_key(lk, "instruction") and _has_str_key(lk, "output", "response", "completion", "target", "answer"):
+        inst = _get_str_field(lk, "instruction")
+        inp = _get_str_field(lk, "input", "context")
+        out = _get_str_field(lk, "output", "response", "completion", "target", "answer")
+        matched_pair = True
+    elif _has_str_key(lk, "question") and _has_str_key(lk, "answer", "response", "output", "target"):
+        inst = _get_str_field(lk, "question")
+        inp = _get_str_field(lk, "context", "input")
+        out = _get_str_field(lk, "answer", "response", "output", "target")
+        matched_pair = True
+    elif _has_str_key(lk, "query") and _has_str_key(lk, "response", "answer", "output", "target"):
+        inst = _get_str_field(lk, "query")
+        inp = _get_str_field(lk, "context", "input")
+        out = _get_str_field(lk, "response", "answer", "output", "target")
+        matched_pair = True
+    elif _has_str_key(lk, "prompt") and _has_str_key(lk, "completion", "response", "output", "target", "answer"):
+        inst = _get_str_field(lk, "prompt")
+        inp = _get_str_field(lk, "input", "context")
+        out = _get_str_field(lk, "completion", "response", "output", "target", "answer")
+        matched_pair = True
+    elif _has_str_key(lk, "context") and _has_str_key(lk, "target", "output", "response", "answer", "completion"):
+        inst, inp = _parse_context_wrapper(_get_str_field(lk, "context"))
+        out = _get_str_field(lk, "target", "output", "response", "answer", "completion")
+        matched_pair = True
+    elif _has_str_key(lk, "input") and _has_str_key(lk, "output", "response", "target", "answer", "completion"):
+        inst = _get_str_field(lk, "input")
+        inp = ""
+        out = _get_str_field(lk, "output", "response", "target", "answer", "completion")
+        matched_pair = True
+    elif _has_str_key(lk, "user", "human") and _has_str_key(lk, "assistant", "gpt", "model", "output", "response"):
+        inst = _get_str_field(lk, "user", "human")
+        inp = ""
+        out = _get_str_field(lk, "assistant", "gpt", "model", "output", "response")
+        matched_pair = True
+
+    if matched_pair and out:
+        if not inst and inp:
+            inst, inp = inp, ""
         user_txt = f"{inst}\n\n{inp}".strip() if inp else inst
         msgs = []
         if sys_txt:
@@ -137,35 +243,47 @@ def _extract_sft_messages(rec: Dict[str, Any], dataset_format: str) -> Optional[
         msgs.append({"role": "assistant", "content": out})
         return msgs
 
-    if "text" in rec and str(rec["text"]).strip():
+    raw_text = _get_str_field(lk, "text", "content")
+    if raw_text:
         return [
             {"role": "user", "content": "请撰写一段高质量中文小说正文。"},
-            {"role": "assistant", "content": str(rec["text"]).strip()},
+            {"role": "assistant", "content": raw_text},
         ]
     return None
 
 
 def _extract_cpt_text(rec: Dict[str, Any]) -> str:
-    if isinstance(rec.get("text"), str) and rec["text"].strip():
-        return rec["text"].strip()
-    if isinstance(rec.get("output"), str) and rec["output"].strip():
-        return rec["output"].strip()
-    if isinstance(rec.get("messages"), list):
-        return "\n\n".join(str(m.get("content", "")) for m in rec["messages"] if m.get("content")).strip()
-    if isinstance(rec.get("conversations"), list):
-        return "\n\n".join(str(m.get("value", "")) for m in rec["conversations"] if m.get("value")).strip()
+    if not isinstance(rec, dict):
+        return ""
+    lk = _build_lower_key_map(rec)
+    direct = _get_str_field(lk, "text", "output", "target", "answer", "completion", "response", "content")
+    if direct:
+        return direct
+    if isinstance(lk.get("messages"), list):
+        return "\n\n".join(
+            str(m.get("content", "")) for m in lk["messages"] if isinstance(m, dict) and m.get("content")
+        ).strip()
+    if isinstance(lk.get("conversations"), list):
+        return "\n\n".join(
+            str(m.get("value", "")) for m in lk["conversations"] if isinstance(m, dict) and m.get("value")
+        ).strip()
     return ""
 
 
 def _extract_dpo_sample(rec: Dict[str, Any]) -> Optional[Tuple[Optional[str], str, str, str]]:
-    chosen = str(rec.get("chosen") or "").strip()
-    rejected = str(rec.get("rejected") or "").strip()
-    prompt = str(rec.get("prompt") or "").strip()
+    if not isinstance(rec, dict):
+        return None
+    lk = _build_lower_key_map(rec)
+    chosen = _get_str_field(lk, "chosen")
+    rejected = _get_str_field(lk, "rejected")
+    prompt = _get_str_field(lk, "prompt")
     if not prompt:
-        inst = str(rec.get("instruction") or "").strip()
-        inp = str(rec.get("input") or "").strip()
+        inst = _get_str_field(lk, "instruction", "question", "query")
+        inp = _get_str_field(lk, "input")
+        if not inst and _has_str_key(lk, "context"):
+            inst, inp = _parse_context_wrapper(_get_str_field(lk, "context"))
         prompt = f"{inst}\n\n{inp}".strip() if inp else inst
-    sys_txt = str(rec.get("system") or "").strip() or None
+    sys_txt = _get_str_field(lk, "system") or None
     if not prompt or not chosen or not rejected:
         return None
     return sys_txt, prompt, chosen, rejected
@@ -1039,6 +1157,87 @@ def _build_dpo_datasets(
     return train_ds, val_ds, stats
 
 
+DEFAULT_CREATIVE_PROBE_SYSTEM = (
+    "你是一位中文小说作家，请根据要求直接创作连贯的小说正文片段，不要写标题、开场白或说明，严禁复述提示词。"
+)
+
+_SCHEME_A_SYSTEM_MARKERS = (
+    "压缩剧情逻辑草稿",
+    "待文风改写的剧情逻辑初稿",
+    "改写铁律",
+    "100% 忠实保留草稿",
+    "忠实保留草稿",
+    "绝不增删关键剧情",
+    "禁止增删",
+    "文风精修作家",
+)
+
+_SCHEME_A_PROMPT_MARKERS = (
+    "【待文风改写的剧情逻辑初稿】",
+    "【剧情逻辑初稿】",
+    "【待改写初稿】",
+    "【待改写草稿】",
+    "压缩剧情逻辑草稿",
+)
+
+_SCHEME_B_SYSTEM_MARKERS = (
+    "【本章路线目标与禁区】",
+    "【前序事件账本】",
+    "【角色状态卡】",
+    "【伏笔状态机】",
+)
+
+_SCHEME_B_PROMPT_MARKERS = (
+    "【本场剧情细纲与指令】",
+    "【剧情细纲】",
+)
+
+
+def _extract_style_tag_from_system(system_text: str) -> str:
+    m = re.search(r"^\s*目标文风\s*[:：]\s*(.+?)\s*$", str(system_text or ""), flags=re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def _resolve_probe_system_prompt(
+    sample_prompt: str, dataset_system_prompt: Optional[str]
+) -> Tuple[str, str]:
+    """
+    Prevents probe-protocol mismatch: Scheme A rewrite system prompts ("100% 忠实保留草稿、绝不增删剧情")
+    must ONLY be attached when `sample_prompt` itself is a Scheme A rewrite prompt containing a plot draft.
+    Free-form creative probes receive a clean general novel-writing system prompt (preserving `目标文风` if present).
+    """
+    ds_sys = (dataset_system_prompt or "").strip()
+    prompt_txt = (sample_prompt or "").strip()
+    if not ds_sys:
+        return DEFAULT_CREATIVE_PROBE_SYSTEM, "default_creative"
+
+    is_scheme_a_sys = any(marker in ds_sys for marker in _SCHEME_A_SYSTEM_MARKERS)
+    is_scheme_a_prompt = any(marker in prompt_txt for marker in _SCHEME_A_PROMPT_MARKERS)
+    if is_scheme_a_sys:
+        if is_scheme_a_prompt:
+            return ds_sys, "scheme_a_rewrite"
+        style_tag = _extract_style_tag_from_system(ds_sys)
+        free_sys = (
+            f"{DEFAULT_CREATIVE_PROBE_SYSTEM}\n\n目标文风：{style_tag}"
+            if style_tag
+            else DEFAULT_CREATIVE_PROBE_SYSTEM
+        )
+        return free_sys, "free_creative_override"
+
+    is_scheme_b_sys = any(marker in ds_sys for marker in _SCHEME_B_SYSTEM_MARKERS)
+    is_scheme_b_prompt = any(marker in prompt_txt for marker in _SCHEME_B_PROMPT_MARKERS)
+    if is_scheme_b_sys and not is_scheme_b_prompt:
+        style_tag = _extract_style_tag_from_system(ds_sys)
+        free_sys = (
+            f"{DEFAULT_CREATIVE_PROBE_SYSTEM}\n\n目标文风：{style_tag}"
+            if style_tag
+            else DEFAULT_CREATIVE_PROBE_SYSTEM
+        )
+        return free_sys, "free_creative_override"
+
+    return ds_sys, "dataset_system"
+
+
 class EddaTrainerCallback(TrainerCallback):
     def __init__(
         self,
@@ -1050,28 +1249,45 @@ class EddaTrainerCallback(TrainerCallback):
         sample_steps: int,
         method_label: str,
         sample_system_prompt: Optional[str] = None,
+        discard_event: Optional[threading.Event] = None,
     ):
         self.run_id = run_id
         self.emit = emit
         self.stop_event = stop_event
+        self.discard_event = discard_event
         self.tokenizer = tokenizer
         self.sample_prompt = sample_prompt.strip()
         self.sample_steps = int(sample_steps or 0)
         self.method_label = method_label
-        self.sample_system_prompt = (sample_system_prompt or "").strip() or (
-            "你是一位中文小说作家，请直接输出连贯的小说正文片段，不要写标题或说明。"
+        self.sample_system_prompt, self.sample_protocol_mode = _resolve_probe_system_prompt(
+            self.sample_prompt, sample_system_prompt
         )
         self.started_at = time.time()
         self.last_loss: Optional[float] = None
         self.stopped_by_user = False
+
+    def _is_discarding(self) -> bool:
+        return bool(self.discard_event is not None and self.discard_event.is_set())
 
     def _log(self, line: str) -> None:
         self.emit({"type": "train_log", "runId": self.run_id, "line": line})
 
     def on_train_begin(self, args, state, control, **kwargs):
         self.started_at = time.time()
-        self.emit({"type": "train_started", "runId": self.run_id, "totalSteps": int(state.max_steps or 0)})
-        self._log(f"[Train] Started {self.method_label} training ({state.max_steps} total optimizer steps).")
+        total_steps = int(state.max_steps or 0)
+        self.emit({"type": "train_started", "runId": self.run_id, "totalSteps": total_steps})
+        warmup_note = ""
+        if total_steps > 0 and hasattr(args, "get_warmup_steps"):
+            try:
+                actual_warmup = int(args.get_warmup_steps(total_steps))
+                warmup_note = f", warmup_steps={actual_warmup}"
+            except Exception:
+                pass
+        self._log(
+            f"[Train] Started {self.method_label} training ({total_steps} total optimizer steps{warmup_note})."
+        )
+        if self.sample_prompt and self.sample_steps > 0:
+            self._log(f"[Sample] Probe protocol active: {self.sample_protocol_mode} (every {self.sample_steps} steps).")
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if not logs:
@@ -1120,11 +1336,33 @@ class EddaTrainerCallback(TrainerCallback):
                 parts.append(f"eta={eta_sec}s")
             self._log("[Metric] " + " | ".join(parts))
 
-    def on_step_end(self, args, state, control, model=None, **kwargs):
-        if self.stop_event.is_set():
+    def on_substep_end(self, args, state, control, **kwargs):
+        if self._is_discarding():
             self.stopped_by_user = True
             control.should_training_stop = True
-            self._log(f"[Train] Stop requested at step {state.global_step}; saving weights...")
+            control.should_evaluate = False
+            control.should_save = False
+        return control
+
+    def on_evaluate(self, args, state, control, **kwargs):
+        if self.stop_event.is_set() or self._is_discarding():
+            self.stopped_by_user = True
+            control.should_training_stop = True
+            control.should_save = False
+        return control
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self.stop_event.is_set() or self._is_discarding():
+            self.stopped_by_user = True
+            control.should_training_stop = True
+            control.should_evaluate = False
+            control.should_save = False
+            if self._is_discarding():
+                self._log(
+                    f"[Train] Force-discard stop requested at step {state.global_step}; aborting without saving weights..."
+                )
+            else:
+                self._log(f"[Train] Stop requested at step {state.global_step}; saving weights...")
             return control
 
         step = int(state.global_step or 0)
@@ -1139,6 +1377,9 @@ class EddaTrainerCallback(TrainerCallback):
         return control
 
     def _generate_sample(self, model, step: int) -> None:
+        if self.stop_event.is_set() or self._is_discarding():
+            self._log(f"[Sample] Skipped probe generation at step {step} because stop was requested.")
+            return
         self._log(f"[Sample] Generating probe novel excerpt at step {step}...")
         was_training = model.training
         prev_cache = getattr(model.config, "use_cache", False)
@@ -1155,15 +1396,31 @@ class EddaTrainerCallback(TrainerCallback):
             prompt_text = _apply_chat(self.tokenizer, msgs, add_generation_prompt=True, enable_thinking=False)
             inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=True, max_length=2048)
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": 640,
+                "do_sample": True,
+                "temperature": 0.78,
+                "top_p": 0.9,
+                "pad_token_id": self.tokenizer.eos_token_id,
+            }
+            try:
+                from transformers import StoppingCriteria, StoppingCriteriaList
+
+                stop_ev = self.stop_event
+                disc_ev = self.discard_event
+
+                class _ProbeStopCriteria(StoppingCriteria):
+                    def __call__(self, input_ids, scores, **kwargs) -> bool:
+                        return bool(stop_ev.is_set() or (disc_ev is not None and disc_ev.is_set()))
+
+                gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_ProbeStopCriteria()])
+            except Exception:
+                pass
             with torch.inference_mode():
-                out_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=640,
-                    do_sample=True,
-                    temperature=0.78,
-                    top_p=0.9,
-                    pad_token_id=self.tokenizer.eos_token_id,
-                )
+                out_ids = model.generate(**inputs, **gen_kwargs)
+            if self.stop_event.is_set() or self._is_discarding():
+                self._log(f"[Sample] Aborted probe generation at step {step} due to stop request.")
+                return
             gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
             text = self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
             self.emit(
@@ -1184,6 +1441,27 @@ class EddaTrainerCallback(TrainerCallback):
                 model.train()
 
 
+def _estimate_total_optimizer_steps(
+    max_steps: int,
+    epochs: float,
+    train_dataset_size: Optional[int],
+    batch_size: int,
+    grad_accum: int,
+) -> Optional[int]:
+    if max_steps > 0:
+        return int(max_steps)
+    if train_dataset_size is not None and train_dataset_size > 0:
+        steps_per_epoch = max(1, math.ceil(train_dataset_size / max(1, batch_size * grad_accum)))
+        return max(1, int(math.ceil(steps_per_epoch * max(0.1, epochs))))
+    return None
+
+
+def _compute_int_warmup_steps(est_total_steps: Optional[int], warmup_ratio: float) -> int:
+    if warmup_ratio <= 0 or not est_total_steps or est_total_steps <= 1:
+        return 0
+    return max(1, min(est_total_steps - 1, int(math.ceil(est_total_steps * warmup_ratio))))
+
+
 def _build_training_args(
     work_dir: Path,
     config: Dict[str, Any],
@@ -1193,6 +1471,8 @@ def _build_training_args(
     is_full_ft: bool = False,
     is_sft: bool = True,
     default_lr: float = 2e-5,
+    train_dataset_size: Optional[int] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
 ) -> Tuple[TrainingArguments, bool]:
     ta_sig = inspect.signature(TrainingArguments.__init__).parameters
     epochs = float(config.get("epochs", 2))
@@ -1201,7 +1481,11 @@ def _build_training_args(
     grad_accum = max(1, int(config.get("gradAccum", 8)))
     lr = float(config.get("learningRate", default_lr))
     scheduler = str(config.get("lrScheduler", "cosine"))
-    warmup_ratio = float(config.get("warmupRatio", 0.05))
+    raw_warmup = config.get("warmupRatio")
+    if raw_warmup is None or (isinstance(raw_warmup, str) and not raw_warmup.strip()):
+        warmup_ratio = 0.05
+    else:
+        warmup_ratio = max(0.0, min(0.5, float(raw_warmup)))
     weight_decay = float(config.get("weightDecay", 0.01))
     optim = str(config.get("optim", "paged_adamw_8bit"))
     seed = int(config.get("seed", 42))
@@ -1210,6 +1494,13 @@ def _build_training_args(
     logging_steps = max(1, int(config.get("loggingSteps", 1)))
     neftune_alpha = float(config.get("neftuneNoiseAlpha", 5.0 if is_sft else 0.0) or 0.0)
     want_best_ckpt = bool(config.get("loadBestModelAtEnd", not is_full_ft)) and has_val and not is_full_ft
+    est_total_steps = _estimate_total_optimizer_steps(
+        max_steps=max_steps,
+        epochs=epochs,
+        train_dataset_size=train_dataset_size,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+    )
 
     ta_kwargs: Dict[str, Any] = {
         "output_dir": str(work_dir),
@@ -1235,11 +1526,6 @@ def _build_training_args(
     else:
         ta_kwargs["num_train_epochs"] = max(0.1, epochs)
 
-    if "warmup_ratio" in ta_sig:
-        ta_kwargs["warmup_ratio"] = warmup_ratio
-    elif "warmup_steps" in ta_sig and max_steps > 0:
-        ta_kwargs["warmup_steps"] = max(0, int(round(max_steps * warmup_ratio)))
-
     if has_val:
         eval_key = "eval_strategy" if "eval_strategy" in ta_sig else "evaluation_strategy"
         ta_kwargs[eval_key] = "steps"
@@ -1260,8 +1546,90 @@ def _build_training_args(
     if "gradient_checkpointing_kwargs" in ta_sig and grad_ckpt:
         ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
 
-    ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_sig}
-    return TrainingArguments(**ta_kwargs), want_best_ckpt
+    # Warmup compatibility across transformers 4.x (`warmup_ratio`), transitional 5.0/5.1
+    # (deprecated/no-op `warmup_ratio`), and transformers 5.x (`warmup_steps` float ratio < 1.0 or int steps).
+    warmup_mode = "disabled"
+    ta: Optional[TrainingArguments] = None
+    probe_total = est_total_steps if (est_total_steps and est_total_steps > 1) else 100
+
+    if warmup_ratio <= 0:
+        if "warmup_ratio" in ta_sig:
+            ta_kwargs["warmup_ratio"] = 0.0
+        if "warmup_steps" in ta_sig:
+            ta_kwargs["warmup_steps"] = 0
+        warmup_mode = "disabled"
+        filtered = {k: v for k, v in ta_kwargs.items() if k in ta_sig}
+        ta = TrainingArguments(**filtered)
+    else:
+        if "warmup_ratio" in ta_sig:
+            try:
+                ratio_kwargs = dict(ta_kwargs)
+                ratio_kwargs["warmup_ratio"] = warmup_ratio
+                filtered = {k: v for k, v in ratio_kwargs.items() if k in ta_sig}
+                candidate_ta = TrainingArguments(**filtered)
+                if hasattr(candidate_ta, "get_warmup_steps"):
+                    probe_steps = int(candidate_ta.get_warmup_steps(probe_total))
+                else:
+                    probe_steps = _compute_int_warmup_steps(probe_total, warmup_ratio)
+                if probe_steps > 0:
+                    ta = candidate_ta
+                    warmup_mode = "warmup_ratio"
+            except (TypeError, ValueError):
+                ta = None
+
+        if ta is None and "warmup_steps" in ta_sig:
+            # Prefer transformers 5.x native float ratio in [0, 1); verify it produces >0 warmup steps,
+            # otherwise fall back to explicit integer warmup steps computed from estimated total steps.
+            try:
+                float_kwargs = dict(ta_kwargs)
+                float_kwargs["warmup_steps"] = float(warmup_ratio)
+                filtered = {k: v for k, v in float_kwargs.items() if k in ta_sig}
+                candidate_ta = TrainingArguments(**filtered)
+                if hasattr(candidate_ta, "get_warmup_steps"):
+                    probe_steps = int(candidate_ta.get_warmup_steps(probe_total))
+                else:
+                    ws_val = getattr(candidate_ta, "warmup_steps", 0)
+                    probe_steps = (
+                        int(math.ceil(probe_total * ws_val))
+                        if (isinstance(ws_val, float) and 0 < ws_val < 1)
+                        else int(ws_val or 0)
+                    )
+                if probe_steps > 0:
+                    ta = candidate_ta
+                    warmup_mode = "warmup_steps_ratio"
+            except (TypeError, ValueError):
+                ta = None
+
+            if ta is None:
+                int_steps = _compute_int_warmup_steps(est_total_steps, warmup_ratio)
+                ta_kwargs["warmup_steps"] = int_steps
+                warmup_mode = "warmup_steps_int"
+                filtered = {k: v for k, v in ta_kwargs.items() if k in ta_sig}
+                ta = TrainingArguments(**filtered)
+
+        if ta is None:
+            filtered = {k: v for k, v in ta_kwargs.items() if k in ta_sig}
+            ta = TrainingArguments(**filtered)
+
+    if log_fn is not None:
+        eff_steps = 0
+        if est_total_steps and est_total_steps > 0:
+            if hasattr(ta, "get_warmup_steps"):
+                try:
+                    eff_steps = int(ta.get_warmup_steps(est_total_steps))
+                except Exception:
+                    eff_steps = _compute_int_warmup_steps(est_total_steps, warmup_ratio)
+            else:
+                eff_steps = _compute_int_warmup_steps(est_total_steps, warmup_ratio)
+        eff_batch = batch_size * grad_accum
+        log_fn(
+            f"[Warmup] mode={warmup_mode} | ratio={warmup_ratio:.3f} | "
+            f"effective_warmup_steps={eff_steps}"
+            + (f" / ~{est_total_steps} est_steps" if est_total_steps else "")
+            + f" | lr={lr:.2e} | effective_batch={eff_batch} ({batch_size}x{grad_accum})"
+        )
+
+    return ta, want_best_ckpt
 
 
 def _load_records(dataset_path: Path) -> List[Dict[str, Any]]:
@@ -1285,6 +1653,7 @@ def _execute_strategy_core(
     output_dir: Path,
     emit: Callable[[Dict[str, Any]], None],
     stop_event: threading.Event,
+    discard_event: Optional[threading.Event] = None,
     resume_adapter_dir: Optional[Path] = None,
     resume_artifact_type: Optional[str] = None,
     resume_adapter_name: Optional[str] = None,
@@ -1293,12 +1662,16 @@ def _execute_strategy_core(
         print(f"[Edda Train {run_id}] {line}", flush=True)
         emit({"type": "train_log", "runId": run_id, "line": line})
 
+    def _should_discard() -> bool:
+        return bool(discard_event is not None and discard_event.is_set())
+
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir = output_dir.parent / f"_{output_dir.name}_ckpt"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     is_full_ft = train_method == "full_ft"
     is_dpo = train_method == "dpo_lora"
+    default_artifact_type = "full" if is_full_ft else "lora"
 
     precision = str(config.get("precision", "bf16" if is_full_ft else "4bit"))
     if is_full_ft and precision == "4bit":
@@ -1376,6 +1749,17 @@ def _execute_strategy_core(
         + (f" and {len(val_ds)} validation samples." if val_ds else ".")
     )
 
+    if stop_event.is_set() or _should_discard():
+        log("[Train] Stop requested before base model loading; exiting immediately.")
+        return {
+            "stopped": True,
+            "discarded": True,
+            "finalLoss": None,
+            "totalSteps": 0,
+            "artifactType": default_artifact_type,
+            "trainMethod": train_method,
+        }
+
     model = None
     trainer = None
     try:
@@ -1398,6 +1782,17 @@ def _execute_strategy_core(
         log(f"[Model] Loading base weights {base_model} ({resolved_base_model})...")
         model = load_pretrained_text_model(resolved_base_model, load_kwargs)
         model.config.use_cache = False
+
+        if stop_event.is_set() or _should_discard():
+            log("[Train] Stop requested right after base model load; releasing GPU without training.")
+            return {
+                "stopped": True,
+                "discarded": True,
+                "finalLoss": None,
+                "totalSteps": 0,
+                "artifactType": default_artifact_type,
+                "trainMethod": train_method,
+            }
 
         if not is_full_ft:
             if use_4bit:
@@ -1475,12 +1870,15 @@ def _execute_strategy_core(
             is_full_ft=is_full_ft,
             is_sft=(train_method == "sft_lora"),
             default_lr=default_lr,
+            train_dataset_size=len(train_ds),
+            log_fn=log,
         )
 
         callback = EddaTrainerCallback(
             run_id=run_id,
             emit=emit,
             stop_event=stop_event,
+            discard_event=discard_event,
             tokenizer=tokenizer,
             sample_prompt=sample_prompt,
             sample_steps=sample_steps,
@@ -1519,20 +1917,46 @@ def _execute_strategy_core(
         trainer = trainer_cls(**trainer_kwargs)
         trainer.train()
 
+        final_step = int(trainer.state.global_step or 0)
+        stopped_now = bool(callback.stopped_by_user or stop_event.is_set() or _should_discard())
+        if _should_discard() or (stopped_now and final_step == 0):
+            log(
+                "[Save] Discarding weights as requested (force delete / 0 steps completed); "
+                "skipping export and releasing GPU immediately."
+            )
+            return {
+                "stopped": True,
+                "discarded": True,
+                "finalLoss": callback.last_loss,
+                "totalSteps": final_step,
+                "artifactType": default_artifact_type,
+                "trainMethod": train_method,
+            }
+
         if using_best_ckpt and getattr(trainer.state, "best_model_checkpoint", None):
             log(
                 f"[Save] 已自动回滚至验证集最优权重 {Path(trainer.state.best_model_checkpoint).name} "
                 f"(best eval_loss={trainer.state.best_metric:.4f})。"
             )
 
-        final_step = int(trainer.state.global_step or 0)
         if (
             sample_prompt.strip()
             and final_step > 0
             and (sample_steps <= 0 or final_step % sample_steps != 0)
-            and not callback.stopped_by_user
+            and not stopped_now
         ):
             callback._generate_sample(model, final_step)
+
+        if _should_discard():
+            log("[Save] Force-discard received before export; releasing GPU immediately.")
+            return {
+                "stopped": True,
+                "discarded": True,
+                "finalLoss": callback.last_loss,
+                "totalSteps": final_step,
+                "artifactType": default_artifact_type,
+                "trainMethod": train_method,
+            }
 
         if is_full_ft:
             log(f"[Save] Exporting full HuggingFace checkpoint + tokenizer to {output_dir}...")
@@ -1574,7 +1998,8 @@ def _execute_strategy_core(
                     log(f"[Save] Kept original adapter dtype ({cast_exc}).")
 
         return {
-            "stopped": callback.stopped_by_user,
+            "stopped": stopped_now,
+            "discarded": _should_discard(),
             "finalLoss": callback.last_loss,
             "totalSteps": final_step,
             "artifactType": artifact_type,
@@ -1624,6 +2049,7 @@ def run_training(
     output_dir: Path,
     emit: Callable[[Dict[str, Any]], None],
     stop_event: threading.Event,
+    discard_event: Optional[threading.Event] = None,
     train_method: Optional[str] = None,
     resume_adapter_dir: Optional[Path] = None,
     resume_artifact_type: Optional[str] = None,
@@ -1641,6 +2067,7 @@ def run_training(
         output_dir=output_dir,
         emit=emit,
         stop_event=stop_event,
+        discard_event=discard_event,
         resume_adapter_dir=resume_adapter_dir,
         resume_artifact_type=resume_artifact_type,
         resume_adapter_name=resume_adapter_name,

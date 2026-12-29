@@ -656,8 +656,10 @@ export const TrainView: React.FC<TrainViewProps> = ({
                   >
                     <div className="train-queue-row-main">
                       <span className="queue-pos-badge queue-pos-badge--live">
-                        <span className="status-dot status-dot--streaming" />
-                        <span>运行中</span>
+                        <span
+                          className={`status-dot ${run.stopping ? 'status-dot--warn' : 'status-dot--streaming'}`}
+                        />
+                        <span>{run.stopping ? '停止保存中' : '运行中'}</span>
                       </span>
                       <span className="train-queue-name">{run.name}</span>
                       <span className="model-tag">{METHOD_SHORT_LABELS[run.trainMethod] || run.trainMethod}</span>
@@ -1352,6 +1354,36 @@ export const TrainView: React.FC<TrainViewProps> = ({
               </div>
             </div>
 
+            {(() => {
+              const effBatch = Math.max(1, Number(cfg.batchSize) || 1) * Math.max(1, Number(cfg.gradAccum) || 1);
+              const highLr = Number(cfg.learningRate) > 3e-5;
+              const smallBatch = effBatch < 8;
+              if (!highLr && !smallBatch) return null;
+              return (
+                <div className="warn-callout" role="status">
+                  <WarningCircle size={16} weight="fill" className="warn-callout-icon" />
+                  <div className="warn-callout-body">
+                    <span className="warn-callout-title">超参数复读风险提示</span>
+                    {highLr && (
+                      <span>
+                        当前学习率 <code className="mono">{cfg.learningRate}</code> 偏高（建议 SFT LoRA 控制在{' '}
+                        <code className="mono">1e-5 ~ 3e-5</code>），过高学习率容易在前期破坏底座注意力分布并诱发复读提示词。
+                      </span>
+                    )}
+                    {smallBatch && (
+                      <span>
+                        当前有效 Batch Size 为 <code className="mono">{effBatch}</code>（
+                        <code className="mono">
+                          {cfg.batchSize} × {cfg.gradAccum}
+                        </code>
+                        ，建议不少于 <code className="mono">8</code>），过小的梯度累积会放大单步噪声并降低文风稳定性。
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="form-row-2" style={{ marginTop: 14 }}>
               <div className="field-group">
                 <label className="field-label">量化与精度模式</label>
@@ -1699,11 +1731,18 @@ export const TrainView: React.FC<TrainViewProps> = ({
                 <textarea
                   id="p-sample-prompt"
                   className="minimal-textarea"
-                  rows={2}
+                  rows={3}
                   value={cfg.samplePrompt}
                   onChange={(e) => patchCfg('samplePrompt', e.target.value)}
-                  placeholder="例如：写深夜大雾中人物推开旧修船棚木门时的动作与对白…"
+                  placeholder={
+                    '自由创作试写直接写题干即可，例如：写深夜大雾中人物推开旧修船棚木门时的动作与对白。\n' +
+                    '若要按方案 A 改写协议试写，请带【待文风改写的剧情逻辑初稿】标签再贴剧情草稿。'
+                  }
                 />
+                <p className="field-hint" style={{ marginTop: 6 }}>
+                  自由创作题干会自动切换通用小说写作提示词（保留目标文风标签，不套用“禁止增删剧情”改写铁律）；带{' '}
+                  <code>【待文风改写的剧情逻辑初稿】</code> 时才启用方案 A 改写系统提示词。
+                </p>
               </div>
               <div className="field-group" style={{ width: 150 }}>
                 <label className="field-label" htmlFor="p-sample-steps">
