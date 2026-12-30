@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="#fff" role="img" aria-label="Edda">
+  <style>@media (prefers-color-scheme: dark) { rect { fill: #eceef2 } path { fill: #141518 } }</style>
+  <rect width="64" height="64" rx="15" fill="#181a1f"/>
+  <path d="M14 22c0-3.6 1.7-6 5-6.9L50 8v5.3c0 4.2-2.6 6.3-6.1 7.1L14 27Zm0 10 29-6.4v5c0 3.7-2.4 6.3-6 7.1l-23 5zm0 15.4 36-7.8V45c0 3.7-2.5 6.4-6 7.1l-23 4.8c-3.8.8-7-1.4-7-5.8Z"/>
+</svg>

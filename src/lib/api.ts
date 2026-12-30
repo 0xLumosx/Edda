@@ -1,3 +1,4 @@
+import type { BookJob, BookOptions, BookRendering } from './bookReview';
 import type {
   AdminOverview,
   AuthUser,
@@ -124,6 +125,7 @@ export const api = {
       currentChapterNumber: number;
       scenePrompt: string;
       currentChapterContent?: string;
+      fromChapterStart?: boolean;
       budgetChars?: number;
       enableRetrieval?: boolean;
       maxSnippets?: number;
@@ -138,7 +140,7 @@ export const api = {
       `/api/novels/${novelId}/index-memory`,
       { method: 'POST', body: '{}' }
     ),
-  extractMemoryDiff: (novelId: string, payload: { chapterId: string; content?: string }) =>
+  extractMemoryDiff: (novelId: string, payload: { chapterId: string; content?: string; automatic?: boolean }) =>
     request<{
       ok: boolean;
       chapterId: string;
@@ -153,16 +155,18 @@ export const api = {
     }),
   applyMemoryDiff: (
     novelId: string,
-    payload: { chapterId: string; diff: MemoryDiffProposal; expectedContentVersion?: number }
+    payload: { chapterId: string; diff: MemoryDiffProposal; expectedContentVersion?: number; automatic?: boolean; provider?: string; model?: string }
   ) =>
     request<{
       ok: boolean;
+      held?: false;
+      corrections?: Array<{label:string; field:string; before:string; after:string}>;
       chapter: Chapter;
       characterCards: CharacterCard[];
       foreshadowingItems: ForeshadowingItem[];
       roadmap: ChapterRoadmapItem[];
       memoryBundle: NovelMemoryBundle;
-    }>(`/api/novels/${novelId}/apply-memory-diff`, {
+    } | {ok:true; held:true; diff:MemoryDiffProposal; issues:string[]; corrections:Array<{label:string; field:string; before:string; after:string}>}>(`/api/novels/${novelId}/apply-memory-diff`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -172,7 +176,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateChapter: (chapterId: string, payload: Partial<Chapter>) =>
-    request<{ ok: boolean; contentVersion?: number }>(`/api/chapters/${chapterId}`, {
+    request<{ ok: boolean; contentVersion?: number; archivedVersion?: number }>(`/api/chapters/${chapterId}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -196,6 +200,27 @@ export const api = {
       signal,
     }),
 
+  buildWorkCorpus: (ids: string[]) => request<{
+    works: {name:string;split:string}[]; stages:string[]; skipped:number; counts:Record<string,number>
+  }>('/api/datasets/work-corpus', {method:'POST', body:JSON.stringify({ids})}),
+  proofPreview:(sourceId:string,sftId?:string)=>request<import('../types').ProofInput>(
+    '/api/datasets/'+sourceId+'/proof',{method:'POST',body:JSON.stringify({preview:true,sftId})}),
+  proofSave:(input:import('../types').ProofInput)=>request<import('../types').ProofReport>(
+    '/api/datasets/'+input.sourceId+'/proof',{method:'POST',body:JSON.stringify(input)}),
+  proofReport:(id:string)=>request<import('../types').ProofReport>('/api/datasets/'+id+'/proof'),
+  scanPlots: (id:string)=>request<{summary:import('../types').PlotSummary}>(
+    '/api/datasets/'+id+'/plot-scan',{method:'POST',body:'{}'}),
+  bookJobs: () => request<{jobs:BookJob[]}>('/api/book-jobs'),
+  startBook: (payload:{filename:string;name:string;tags:string[];base64:string;encoding:string},signal:AbortSignal) =>
+    request<BookJob>('/api/book-jobs',{method:'POST',body:JSON.stringify(payload),signal}),
+  bookParagraphs:(id:string)=>request<{lines:string[]}>('/api/book-jobs/'+id+'/paragraphs'),
+  setBookBoundaries:(id:string,body:{boundaryHash?:string;starts:{name:string;line:number;heading:boolean}[]})=>
+    request<BookJob>('/api/book-jobs/'+id+'/boundaries',{method:'POST',body:JSON.stringify(body)}),
+  confirmBook: (id:string,options:BookOptions & {boundaryHash?:string;consent:boolean;sceneConsent:boolean;channelVersion?:string;reviewOnly:boolean}) =>
+    request<BookJob>(`/api/book-jobs/${id}/confirm`,{method:'POST',body:JSON.stringify(options)}),
+  renderBook: (id:string,body:Pick<BookOptions,'targetModel'|'cutoffLen'>) =>
+    request<{job:BookJob;version:BookRendering;reused:boolean}>(`/api/book-jobs/${id}/render`,{method:'POST',body:JSON.stringify(body)}),
+  stopBook: (id:string) => request<BookJob>(`/api/book-jobs/${id}/stop`,{method:'POST',body:'{}'}),
   // Shared Team Datasets
   datasets: () => request<{ datasets: DatasetItem[] }>('/api/datasets'),
   uploadDataset: (
@@ -204,6 +229,7 @@ export const api = {
       filename: string;
       content: string;
       tags?: string[];
+      originals?:{name:string;base64:string}[];
       chunkOptions?: { splitMode?: 'chapter' | 'length'; chunkChars?: number; overlapChars?: number };
       cleanOptions?: { enabled?: boolean };
     },
@@ -248,6 +274,10 @@ export const api = {
       bookTheme?: string;
       styleHint?: string;
       synthMode?: 'style_rewrite' | 'outline_prose';
+      migrate?: boolean;
+      repair?: boolean;
+      cutoffLen?: number;
+      targetModel?: string;
       minQualityScore?: number;
       mixGeneralReplay?: boolean;
       replayRatio?: number;
@@ -264,6 +294,7 @@ export const api = {
       total?: number;
       completed?: number;
       keptCount?: number;
+      reused?:number; extracted?:number; apiCalls?:number;
       skippedLowQuality?: number;
       skippedFailed?: number;
       mixedReplayCount?: number;
@@ -273,6 +304,13 @@ export const api = {
       synthStats?: {
         synthMode: string;
         totalProcessed: number;
+        maxTokens?: number;
+        reused?:number; extracted?:number; apiCalls?:number; unmatched?:number; invalid?:number; needsRepair?:number;
+        failures?:Array<{index:number;reason:string}>;
+        splitCount?: number;
+        overBudget?: number;
+        skippedReplay?: number;
+        budgetErrors?: Array<{index:number;reason:string}>;
         keptNovelSamples: number;
         skippedLowQuality: number;
         skippedFailed: number;

@@ -1,3 +1,4 @@
+import { BookPanel } from './BookPanel';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
@@ -20,6 +21,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { SAMPLE_DPO_JSONL, SAMPLE_NOVEL_JSONL } from '../data/presets';
+import { ProofDrawer } from './ProofDrawer';
 import { api } from '../lib/api';
 import type {
   DatasetCleaningStats,
@@ -51,6 +53,19 @@ type BatchSynthItemStatus = {
   error?: string;
   outputName?: string;
 };
+
+function datasetClass(ds: DatasetItem) {
+  if (ds.format==='text_cpt') return 'CPT';
+  if (ds.format==='dpo_preference') return 'DPO';
+  return ['messages','alpaca','sharegpt'].includes(ds.format)?'SFT':'其他';
+}
+
+function originalAttachment(f:QueuedUploadFile) {
+  const bytes=f.rawBytes || new TextEncoder().encode(f.text);
+  let binary='';
+  for(let i=0;i<bytes.length;i+=24576) binary+=String.fromCharCode(...bytes.subarray(i,i+24576));
+  return {name:f.fileName,base64:btoa(binary)};
+}
 
 function mergeDatasetsById(incoming: DatasetItem[], existing: DatasetItem[]): DatasetItem[] {
   const map = new Map<string, DatasetItem>();
@@ -208,6 +223,7 @@ async function inspectFileEncoding(file: File): Promise<QueuedUploadFile> {
       sizeBytes: file.size,
       ext,
       encodingStatus: 'utf8',
+      rawBytes: hasUtf8Bom ? bytes : undefined,
       encodingLabel: hasUtf8Bom ? 'UTF-8 (BOM)' : 'UTF-8',
       fallbackCharset: 'gb18030',
       text: decoded,
@@ -267,6 +283,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [datasetKind,setDatasetKind]=useState('全部');
+  const [datasetQuery,setDatasetQuery]=useState('');
+  const [makePair,setMakePair]=useState(true);
+  const [openedBook,setOpenedBook]=useState<{id:string}>();
+  const [proofDs,setProofDs]=useState<DatasetItem|null>(null);
   const [activeTagFilter, setActiveTagFilter] = useState<string>('ALL');
 
   const [name, setName] = useState('');
@@ -299,6 +320,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
   // Batch selection & batch actions on uploaded datasets
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [grouping, setGrouping] = useState(false);
+  const [groupSummary, setGroupSummary] = useState('');
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTagInput, setBatchTagInput] = useState('');
@@ -310,6 +333,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [checkpoints, setCheckpoints] = useState<Record<string, SynthCheckpointInfo>>({});
   const [editorBrain, setEditorBrain] = useState<EditorBrainConfig | null>(null);
   const [synthTargets, setSynthTargets] = useState<DatasetItem[]>([]);
+  const migrating = synthTargets[0]?.format==='messages';
+  const [repairPlots,setRepairPlots] = useState(false);
+  const [scanningId,setScanningId] = useState('');
+  const migration = migrating ? synthTargets[0]?.plotSummary : null;
   const [synthDrawerOpen, setSynthDrawerOpen] = useState(false);
   const [synthOutputName, setSynthOutputName] = useState('');
   const [synthNameSuffix, setSynthNameSuffix] = useState('-SFT');
@@ -317,6 +344,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [synthTheme, setSynthTheme] = useState('');
   const [synthStyleHint, setSynthStyleHint] = useState('');
   const [synthMode, setSynthMode] = useState<'style_rewrite' | 'outline_prose'>('style_rewrite');
+  const [synthCutoff, setSynthCutoff] = useState('1800');
+  const [synthModel, setSynthModel] = useState('Qwen/Qwen3-14B');
+  const [synthReport, setSynthReport] = useState<string[]>([]);
   const [synthMinQuality, setSynthMinQuality] = useState(3);
   const [synthMixReplay, setSynthMixReplay] = useState(true);
   const [synthMaxSamples, setSynthMaxSamples] = useState(120);
@@ -333,6 +363,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     current: number;
     total: number;
     keptCount?: number;
+    reused?:number; extracted?:number;
     skippedLowQuality?: number;
     skippedFailed?: number;
     resumedFrom?: number;
@@ -342,27 +373,43 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const synthStopRef = useRef(false);
   const synthAbortRef = useRef<AbortController | null>(null);
   const activeSynthIdRef = useRef<string | null>(null);
+  const listRequest = useRef(0);
+  const wasActive = useRef(isActive);
 
   const loadDatasets = async (silent = false) => {
+    const request = ++listRequest.current;
     try {
       const [res, ckptRes] = await Promise.all([
         api.datasets(),
         api.synthCheckpoints().catch(() => ({ checkpoints: {} })),
       ]);
+      if (request !== listRequest.current) return;
       setDatasets(res.datasets);
       setCheckpoints(ckptRes.checkpoints || {});
       const validIds = new Set(res.datasets.map((d) => d.id));
       setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err: any) {
-      if (!silent) setError(err?.message || '读取数据集列表失败');
+      if (!silent && request === listRequest.current) setError(err?.message || '读取数据集列表失败');
     } finally {
-      if (!silent) setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadDatasets(datasetsVersion > 0);
   }, [datasetsVersion]);
+
+  // The pane stays mounted. Offline imports and missed events leave its list stale.
+  useEffect(() => {
+    if (isActive && !wasActive.current) void loadDatasets(true);
+    wasActive.current = isActive;
+    if (!isActive) return;
+    const onReturn = () => {
+      if (document.visibilityState === 'visible') void loadDatasets(true);
+    };
+    document.addEventListener('visibilitychange', onReturn);
+    return () => document.removeEventListener('visibilitychange', onReturn);
+  }, [isActive]);
 
   useEffect(() => {
     if (!onSynthActivityChange) return;
@@ -439,10 +486,18 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
   }, [datasets]);
 
-  const filteredDatasets = useMemo(() => {
-    if (activeTagFilter === 'ALL') return datasets;
-    return datasets.filter((ds) => (ds.tags || []).includes(activeTagFilter));
-  }, [datasets, activeTagFilter]);
+  const searchResults=useMemo(()=>{
+    const words=datasetQuery.normalize('NFKC').trim().toLowerCase().split(/\s+/);
+    return datasets.filter(ds=>{
+      if (activeTagFilter!=='ALL' && !ds.tags?.includes(activeTagFilter)) return false;
+      const haystack=[ds.name,ds.filename,ds.id,ds.ownerName,ds.format,datasetClass(ds),...(ds.tags||[])]
+        .join(' ').normalize('NFKC').toLowerCase();
+      return words.every(w=>haystack.includes(w));
+    });
+  },[datasets,datasetQuery,activeTagFilter]);
+  const filteredDatasets=datasetKind==='全部'?searchResults:searchResults.filter(ds=>datasetClass(ds)===datasetKind);
+  const hiddenSelections=selectedIds.filter(id=>!filteredDatasets.some(ds=>ds.id===id)).length;
+  function clearFilters() {setActiveTagFilter('ALL');setDatasetKind('全部');setDatasetQuery('');}
 
   useEffect(() => {
     if (activeTagFilter !== 'ALL' && !allTeamTags.some(([tag]) => tag === activeTagFilter)) {
@@ -456,6 +511,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     [queuedFiles]
   );
 
+  const txtOnly = hasQueuedFiles && queuedFiles.every(f=>f.ext==='.txt');
+  const paired = txtOnly && makePair;
   const allQueuedRawText =
     hasQueuedFiles && queuedFiles.every((f) => f.ext === '.txt' || f.ext === '.md');
   const allQueuedJsonl = hasQueuedFiles && queuedFiles.every((f) => f.ext === '.jsonl');
@@ -496,7 +553,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     [selectedDatasets, isAdmin]
   );
   const selectedTextCptDatasets = useMemo(
-    () => selectedDatasets.filter((d) => d.format === 'text_cpt'),
+    () => selectedDatasets.filter((d) => d.format === 'text_cpt' && !d.preview?.[0]?.edda),
     [selectedDatasets]
   );
   const allFilteredSelected =
@@ -538,7 +595,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       return;
     }
     const list = Array.isArray(targets) ? targets : [targets];
-    const eligible = list.filter((d) => d.format === 'text_cpt');
+    const eligible = list.filter(d=>!d.preview?.[0]?.edda && (d.format==='text_cpt'||(d.format==='messages' && d.plotSummary)));
+    setRepairPlots(false);
     if (eligible.length === 0) {
       showToast('仅纯文本（text_cpt）数据集支持 AI 反向提炼 SFT');
       return;
@@ -547,7 +605,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     setSynthDrawerOpen(true);
     if (eligible.length === 1) {
       const ck = checkpoints[eligible[0].id];
-      const defSuffix = synthMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
+      const defSuffix = eligible[0].format==='messages' ? '-重建' : synthMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
       setSynthOutputName(ck?.outputName || `${eligible[0].name}${defSuffix}`);
       if (ck?.maxSamples) {
         setSynthMaxSamples(Math.max(1, Math.min(2000, ck.maxSamples)));
@@ -569,6 +627,17 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     }
     setSynthItemStatuses(initStatuses);
     synthStopRef.current = false;
+  };
+
+  const openMigration = async (ds:DatasetItem) => {
+    if (synthRunning) { setSynthDrawerOpen(true); return; }
+    setScanningId(ds.id);
+    try {
+      const {summary}=await api.scanPlots(ds.id);
+      setDatasets(old=>old.map(d=>d.id===ds.id?{...d,plotSummary:summary}:d));
+      openSynthesizer({...ds,plotSummary:summary});
+    } catch (err:any) { showToast(err.message || '剧情检查失败'); }
+    finally { setScanningId(''); }
   };
 
   const handleStopRemoteSynthesize = async (datasetId: string, datasetName: string) => {
@@ -610,6 +679,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const handleRunSynthesize = async (e: React.FormEvent) => {
     e.preventDefault();
     if (synthTargets.length === 0 || synthRunning) return;
+    const limit = Number(synthCutoff);
+    if (!synthModel.trim() || !Number.isInteger(limit) || limit<256 || limit>16384) {
+      setSynthError('请填写目标模型和 256 到 16384 之间的整数上限');
+      return;
+    }
+    setSynthReport([]);
     setSynthRunning(true);
     setSynthError(null);
     synthStopRef.current = false;
@@ -649,10 +724,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           ds.id,
           {
             outputName: outName,
-            bookTheme: synthTheme.trim(),
-            styleHint: synthStyleHint.trim(),
-            synthMode,
-            minQualityScore: synthMinQuality,
+            bookTheme: migrating ? '' : synthTheme.trim(),
+            styleHint: migrating ? '' : synthStyleHint.trim(),
+            synthMode, migrate:migrating, repair:migrating && repairPlots,
+            targetModel:synthModel.trim(), cutoffLen:limit,
+            minQualityScore: migrating ? 1 : synthMinQuality,
             mixGeneralReplay: synthMixReplay,
             replayRatio: synthMixReplay ? 0.2 : 0,
             maxSamples: synthMaxSamples,
@@ -678,7 +754,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 fileName: ds.name,
                 current: cur,
                 total: tot,
-                keptCount: evt.keptCount,
+                keptCount: evt.keptCount, reused:evt.reused, extracted:evt.extracted,
                 skippedLowQuality: evt.skippedLowQuality,
                 skippedFailed: evt.skippedFailed,
                 resumedFrom: evt.resumedFrom,
@@ -700,6 +776,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               }));
             } else if (evt.type === 'done' && evt.dataset) {
               created.push(evt.dataset);
+              const stats = evt.synthStats;
+              if (stats?.maxTokens) {
+                const details = stats.failures?.slice(0,4).map(e=>'第 '+(e.index+1)+' 段 '+e.reason).join('。');
+                const info = [ds.name+'　复用 '+stats.reused+' 条，新提炼 '+stats.extracted+' 条，编辑请求 '+stats.apiCalls+' 次，待补提 '+stats.needsRepair+' 条，未匹配 '+stats.unmatched+' 条，异常 '+stats.invalid+' 条。最长 '+stats.maxTokens+' / '+limit+' tokens，重拆 '+stats.splitCount+' 次，超限跳过 '+stats.overBudget+' 段，回放跳过 '+stats.skippedReplay+' 条，质检未通过 '+stats.skippedFailed+' 条（含超限）',details].filter(Boolean).join('。');
+                setSynthReport(old=>[...old,info]);
+              }
               setDatasets((prev) => mergeDatasetsById([evt.dataset!], prev));
               setCheckpoints((prev) => {
                 const next = { ...prev };
@@ -768,6 +850,27 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       setSynthDrawerOpen(false);
       setSynthTargets([]);
       setSelectedIds([]);
+    }
+  };
+
+  const prepareWorks = async () => {
+    if (grouping || !window.confirm('每份原文将作为一部独立作品或互不重叠的作品集。请确认没有把同一本书拆成多份。系统将新建数据集，测试作品不会参与训练。')) return;
+    setGrouping(true);
+    setGroupSummary('');
+    try {
+      const r = await api.buildWorkCorpus(selectedIds);
+      const list = (split: string) => r.works.filter(w => w.split === split).map(w => w.name).join('、');
+      setGroupSummary([
+        '已生成 ' + r.stages.join('、'),
+        '训练 ' + list('train'), '验证 ' + list('validation'), '留出测试 ' + list('test'),
+        '未纳入的已有消息 ' + r.skipped + ' 条。只有两侧都有足够样本才创建长上下文和偏好集。',
+      ].join('。'));
+      setSelectedIds([]);
+      await loadDatasets(true);
+    } catch (err: any) {
+      setGroupSummary(err.message || '分组失败');
+    } finally {
+      setGrouping(false);
     }
   };
 
@@ -888,7 +991,6 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           encodingLabel: `已转 UTF-8（原 ${f.fallbackCharset.toUpperCase()}）`,
           text: decoded,
           previewSnippet: decoded.slice(0, 140),
-          rawBytes: undefined,
         };
       })
     );
@@ -908,7 +1010,6 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           encodingLabel: `已转 UTF-8（原 ${f.fallbackCharset.toUpperCase()}）`,
           text: decoded,
           previewSnippet: decoded.slice(0, 140),
-          rawBytes: undefined,
         };
       })
     );
@@ -981,6 +1082,24 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     let abortedByUser = false;
 
     try {
+      if (paired) {
+        for (const [index,f] of queuedFiles.entries()) {
+          if (uploadStopRef.current) break;
+          setUploadProgress({current:index+1,total:queuedFiles.length,fileName:f.fileName});
+          const ctrl=new AbortController();
+          uploadAbortRef.current=ctrl;
+          const title=f.fileName.replace(/\.txt$/i,'');
+          const job=await api.startBook({
+            filename:f.fileName,name:queuedFiles.length===1 ? name.trim()||title : [name.trim(),title].filter(Boolean).join(' · '),
+            tags:parsedTags,base64:originalAttachment(f).base64,
+            encoding:f.encodingStatus==='utf8'?'utf-8':f.fallbackCharset,
+          },ctrl.signal);
+          setQueuedFiles(prev=>prev.filter(x=>x.id!==f.id));
+          setOpenedBook({id:job.id});
+        }
+        if (!uploadStopRef.current) {setContent('');setName('');}
+        return;
+      }
       const commonChunk = { splitMode, chunkChars, overlapChars };
       const commonClean = { enabled: autoClean };
 
@@ -1011,6 +1130,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             name: name.trim() || f.fileName.replace(/\.[^.]+$/, '') || '未命名语料',
             filename: f.fileName,
             content: f.text,
+            originals: isRaw && f.rawBytes ? [originalAttachment(f)] : undefined,
             tags: parsedTags,
             chunkOptions: isRaw ? commonChunk : undefined,
             cleanOptions: isRaw ? commonClean : undefined,
@@ -1039,6 +1159,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             name: defaultMergedName,
             filename: `merged_batch${mergedExt}`,
             content: mergedContent,
+            originals: allQueuedRawText ? queuedFiles.map(originalAttachment) : undefined,
             tags: parsedTags,
             chunkOptions: allQueuedRawText ? commonChunk : undefined,
             cleanOptions: allQueuedRawText ? commonClean : undefined,
@@ -1068,6 +1189,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 name: dsName,
                 filename: f.fileName,
                 content: f.text,
+                originals: isRaw && f.rawBytes ? [originalAttachment(f)] : undefined,
                 tags: parsedTags,
                 chunkOptions: isRaw ? commonChunk : undefined,
                 cleanOptions: isRaw ? commonClean : undefined,
@@ -1178,7 +1300,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           </div>
         </header>
 
-        <div className="split-grid">
+        <div className="split-grid ds-grid">
           {/* Left: Ingest form */}
           <section className="panel" aria-label="上传与校验数据集">
             <div className="panel-head">
@@ -1325,7 +1447,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     ))}
                   </div>
 
-                  {queuedFiles.length > 1 && (
+                  {queuedFiles.length > 1 && !paired && (
                     <div style={{ marginTop: 8 }}>
                       <div className="field-label" style={{ marginBottom: 6 }}>
                         多文件入库方式（两种方式均统一打上相同标签）
@@ -1397,7 +1519,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               <div className="form-row-2">
                 <div className="field-group">
                   <label className="field-label" htmlFor="ds-name">
-                    {queuedFiles.length > 1 && batchMode === 'separate'
+                    {queuedFiles.length > 1 && (paired || batchMode === 'separate')
                       ? '批量命名前缀（可选，留空直接用原文件名）'
                       : '数据集名称'}
                   </label>
@@ -1407,7 +1529,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder={
-                      queuedFiles.length > 1 && batchMode === 'separate'
+                      queuedFiles.length > 1 && (paired || batchMode === 'separate')
                         ? '留空则用各自文件名，如：第一卷'
                         : '例如：雾港白描文风 v1'
                     }
@@ -1438,7 +1560,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 )}
               </div>
 
-              {hasRawTextInUpload && (
+              {txtOnly && <div className="book-mode">
+                <label><input type="checkbox" checked={makePair} onChange={e=>setMakePair(e.target.checked)}/>
+                  整本校对并生成 CPT 和 SFT</label>
+                {paired && <p className="field-hint">每份 TXT 单独保存原件、清洗并按章切分。先用本地 MacBERT 初筛，确认外发范围和提炼参数后才调用 DeepSeek。</p>}
+              </div>}
+              {hasRawTextInUpload && !paired && (
                 <div className="subpanel">
                   <div className="field-label" style={{ marginBottom: 8 }}>
                     小说原文自动清洗与切分（入库后可一键反向提炼为 SFT）
@@ -1533,7 +1660,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     ? uploadProgress
                       ? `正在上传 (${uploadProgress.current}/${uploadProgress.total}) ${uploadProgress.fileName}…`
                       : '校验、清洗并入库中…'
-                    : hasQueuedFiles && queuedFiles.length > 1
+                    : paired ? '上传并开始本地校对' : hasQueuedFiles && queuedFiles.length > 1
                       ? batchMode === 'merged' && canMergeQueued
                         ? `合并 ${queuedFiles.length} 个文件并入库`
                         : `批量入库 ${queuedFiles.length} 个文件（统一标签）`
@@ -1552,19 +1679,39 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 )}
               </div>
             </form>
+            <BookPanel key={currentUser.id} open={openedBook} refresh={()=>void loadDatasets(true)} />
           </section>
 
           {/* Right: Shared Dataset list */}
           <section className="panel" aria-label="团队共享数据集列表">
             <div className="panel-head">
               <h2 className="panel-title">全员共享数据集</h2>
-              <span className="panel-meta tabular">
-                {activeTagFilter === 'ALL'
+              <span className="panel-meta tabular" style={{ display:'inline-flex', alignItems:'center', gap:6 }}>
+                {filteredDatasets.length === datasets.length
                   ? `${datasets.length} 份`
                   : `${filteredDatasets.length} / ${datasets.length} 份`}
+                <button type="button" className="icon-btn" aria-label="刷新数据集列表" title="刷新数据集列表"
+                  onClick={() => void loadDatasets()} disabled={loading}>
+                  <ArrowsClockwise size={16} />
+                </button>
               </span>
             </div>
 
+            <div className="ds-filter-tools">
+              <div className="segmented" role="group" aria-label="数据类型">
+                {['全部','CPT','SFT','DPO',...(datasets.some(d=>datasetClass(d)==='其他')?['其他']:[])].map(kind=>(
+                  <button key={kind} className={'segmented-item'+(datasetKind===kind?' is-active':'')}
+                    type="button" aria-pressed={kind===datasetKind} onClick={()=>setDatasetKind(kind)}>
+                    {kind} <span className="tabular">{kind==='全部'?searchResults.length:searchResults.filter(d=>datasetClass(d)===kind).length}</span>
+                  </button>
+                ))}
+              </div>
+              <label className="ds-quick-search">
+                <MagnifyingGlass size={16}/>
+                <input type="search" value={datasetQuery} aria-label="搜索数据集" placeholder="搜索名称、文件、标签、上传者或 ID"
+                  onChange={e=>setDatasetQuery(e.target.value)} />
+              </label>
+            </div>
             {synthRunning && !synthDrawerOpen && (
               <div className="ds-bg-synth-bar" role="status" aria-live="polite">
                 <div className="ds-bg-synth-main">
@@ -1654,13 +1801,18 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     />
                     <span>
                       {selectedIds.length > 0
-                        ? `已选 ${selectedIds.length} 份`
+                        ? `已选 ${selectedIds.length} 份${hiddenSelections?'（含筛选外 '+hiddenSelections+' 份）':''}`
                         : `全选当前列表 (${filteredDatasets.length})`}
                     </span>
                   </label>
 
                   {selectedIds.length > 0 && (
                     <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+                      <button type="button" className="btn" disabled={grouping || selectedTextCptDatasets.length < 2}
+                        title="至少选三部独立原文，可同时选择对应的 Messages 改写数据"
+                        onClick={prepareWorks}>
+                        {grouping ? '正在分组…' : '按作品构建训练集'}
+                      </button>
                       <button
                         type="button"
                         className="btn"
@@ -1688,7 +1840,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn--ghost ds-danger-btn"
-                        disabled={selectedDeletableDatasets.length === 0 || batchDeleting}
+                        disabled={selectedDeletableDatasets.length === 0 || batchDeleting || hiddenSelections>0}
                         onClick={handleBatchDelete}
                         title={
                           selectedDeletableDatasets.length > 0
@@ -1718,6 +1870,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   )}
                 </div>
 
+                {selectedIds.length > 0 && (
+                  <p className="field-hint">按作品分组需至少三部互不重叠的作品，已确认边界的合集可和其他原文一起选，可同时选对应的 Messages 或偏好对，正例需能匹配原文。将分别生成 CPT、续写与收束、长上下文和偏好数据。</p>
+                )}
+                {synthReport.map((s,i)=><p key={i} className="field-hint" role="status">{s}</p>)}
+                {groupSummary && <p className="field-hint" role="status">{groupSummary}</p>}
                 {batchTagOpen && selectedIds.length > 0 && (
                   <form className="ds-batch-tag-form" onSubmit={handleBatchTagSubmit}>
                     <input
@@ -1757,7 +1914,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               <div className="empty-inline">
                 {datasets.length === 0
                   ? '团队还没有上传任何语料。可以批量拖入 .txt 小说原稿，或点击右上角载入示例。'
-                  : `标签「${activeTagFilter}」下暂无数据集。`}
+                  : <>没有匹配的数据集。 <button type="button" className="link-btn" onClick={clearFilters}>清空筛选</button></>}
               </div>
             ) : (
               <div className="row-list">
@@ -1823,7 +1980,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                           >
                             <DownloadSimple size={14} />
                           </a>
-                          {ds.format === 'text_cpt' && (
+                          {ds.format === 'messages' && !ds.preview?.[0]?.edda && (
+                            <button type="button" className="btn btn--ghost" disabled={!!scanningId}
+                              onClick={()=>void openMigration(ds)} title="先核对原文和旧草稿，不调用编辑脑">
+                              <ArrowsClockwise size={14} />
+                              {scanningId===ds.id?'检查中…':'迁移与重建'}
+                            </button>
+                          )}
+                          {ds.format === 'text_cpt' && !ds.preview?.[0]?.edda && (
                             checkpoints[ds.id]?.running && !synthRunning ? (
                               <button
                                 type="button"
@@ -1875,6 +2039,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                       </div>
 
                       <div className="row-item-meta">
+                        <strong>{datasetClass(ds)}</strong>
+                        {(ds.format==='text_cpt' && !ds.preview?.[0]?.edda || ds.proofRevision) &&
+                          <button type="button" className="link-btn" onClick={()=>setProofDs(ds)}>
+                            {ds.proofRevision?'校订记录':'错字与 OCR 校对'}
+                          </button>}
                         <span>上传者：{ds.ownerName || '协作者'}{ds.isOwner ? '（我）' : ''}</span>
                         <span>·</span>
                         <span className="tabular">{ds.sampleCount} 条样本</span>
@@ -1920,6 +2089,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
           </section>
         </div>
       </div>
+
+      {proofDs && <ProofDrawer source={proofDs} datasets={datasets} close={()=>setProofDs(null)}
+        refresh={()=>void loadDatasets(true)} />}
 
       {/* Slide-over Full-Text Dataset Reader Drawer */}
       {viewerDs && (
@@ -2030,14 +2202,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 <h2 className="drawer-title">
                   {synthTargets.length > 1
                     ? `批量 AI 反向提炼 SFT（${synthTargets.length} 份）`
-                    : 'AI 反向提炼为 SFT'}
+                    : migrating ? '迁移与重建 SFT' : 'AI 反向提炼为 SFT'}
                 </h2>
                 <span className="panel-meta">
                   {synthTargets.length > 1
                     ? `已选 ${synthTargets.length} 份纯文本语料 · 共 ${synthTargets
                         .reduce((acc, d) => acc + d.sampleCount, 0)
                         .toLocaleString()} 段`
-                    : `源语料：${synthTargets[0].name}（${synthTargets[0].sampleCount} 段纯文本）`}
+                    : `源语料：${synthTargets[0].name}（${synthTargets[0].sampleCount} 条）`}
                 </span>
               </div>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2064,10 +2236,20 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </div>
             </div>
 
-            <p className="field-hint">
-              只需上传原始小说 .txt，提炼时会自动剥离章节标题/脚注/重叠、按 600–1200 字切完整场景，并由 DeepSeek 自动过滤水文噪声、严格校验 JSON（失败重试/跳过不灌垃圾）。每完成 1 段实时落盘支持断点续传。
-            </p>
-
+            {migration ? (
+              <div className="subpanel form-stack">
+                <strong>已检查 {migration.total} 条，保留原数据集</strong>
+                <span>改写可复用 {migration.reuse}　待补提 {migration.repair}　创作 {migration.creative}　细纲 {migration.outline}　回放 {migration.replay}</span>
+                <span>未匹配 {migration.unmatched}　异常 {migration.invalid}。这些样本留在原数据集，不调用编辑脑。</span>
+                <p className="field-hint">{Object.entries(migration.reasons).map(([k,v])=>k+' '+v).join('　')}</p>
+                <label className="check-pill">
+                  <input type="checkbox" checked={repairPlots} onChange={e=>setRepairPlots(e.target.checked)} disabled={synthRunning} />
+                  补提炼可定位的不合格段和重切后缺少草稿的片段（可能产生费用）
+                </label>
+                <p className="field-hint">默认只复用已有剧情，按当前模板和预算生成新数据集。已保存的剧情独立于断点。</p>
+              </div>
+            ) : <>
+            <p className="field-hint">原文保留为监督答案。每段剧情独立保存，换模板或上限可复用，清除断点不影响剧情资料。</p>
             <div className="field-group" style={{ marginBottom: 10 }}>
               <label className="field-label">反推构造范式</label>
               <div className="segmented">
@@ -2100,11 +2282,25 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </div>
               <p className="field-hint" style={{ marginTop: 4 }}>
                 {synthMode === 'style_rewrite'
-                  ? 'DeepSeek 将每段原著压缩为 35%–60% 的干瘪逻辑草稿（拆句去修辞、对话改间接转述、4-gram 照抄门禁 ≤35%），杜绝模型学成复读提示词；写作时由强模型写紧凑逻辑稿，14B LoRA 负责展开与文风精修。'
+                  ? '编辑脑提炼本段事件和停笔动作。原文用作答案，前文、草稿、人称、字数和停笔要求与写作页共用模板。'
                   : '反推主旨、角色、细纲与前情账本（已修复跨章串台、主旨覆盖与 JSON 静默降级）。'}
               </p>
             </div>
 
+            </>}
+            <div className="form-row-2">
+              <label className="field-group">
+                <span className="field-label">训练底座与官方分词器</span>
+                <input className="minimal-input" value={synthModel} disabled={synthRunning}
+                  onChange={e=>setSynthModel(e.target.value)} />
+              </label>
+              <label className="field-group">
+                <span className="field-label">完整样本上限 cutoff_len</span>
+                <input className="minimal-input mono" type="number" min={256} max={16384} step={1}
+                  value={synthCutoff} disabled={synthRunning} onChange={e=>setSynthCutoff(e.target.value)} />
+              </label>
+            </div>
+            <p className="field-hint">按完整对话和结束标记计数，关闭思考。超限先缩短衔接，再沿自然边界重拆原文并分别提炼。更换上限、分词器或模板会重新计量，合格剧情继续复用。</p>
             {synthTargets.some((t) => checkpoints[t.id]) && (
               <div className="subpanel" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div className="field-label-row">
@@ -2216,6 +2412,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 />
               </div>
 
+              {!migrating && <>
               <div className="field-group">
                 <label className="field-label" htmlFor="sy-theme">
                   作品主旨参考（可选，帮助每条样本保持统一母题）
@@ -2246,7 +2443,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor="sy-max">
-                    {synthTargets.length > 1 ? '每份最多提炼段数（1–2000）' : '本次最多提炼段数（1–2000）'}
+                    {synthTargets.length > 1 ? '每份最多选取原段（1–2000，重拆后可能更多）' : '本次最多选取原段（1–2000，重拆后可能更多）'}
                   </label>
                   <input
                     id="sy-max"
@@ -2290,6 +2487,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
               </div>
 
+              </>}
+              {(!migrating || repairPlots) && <>
               <div className="field-group">
                 <label className="field-label">反向提炼所用模型通道</label>
                 <div className="segmented">
@@ -2372,6 +2571,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </div>
               )}
 
+              </>}
               {synthProgress && (
                 <div className="progress-block">
                   <div className="progress-meta">
@@ -2384,6 +2584,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     </span>
                     <span className="mono">
                       {synthProgress.current} / {synthProgress.total}
+                      {synthProgress.reused !== undefined && ' · 复用 '+synthProgress.reused+' / 新提炼 '+synthProgress.extracted}
                       {synthProgress.keptCount !== undefined
                         ? ` · 保留 ${synthProgress.keptCount} / 滤除 ${(synthProgress.skippedLowQuality || 0) + (synthProgress.skippedFailed || 0)}`
                         : ''}
@@ -2408,12 +2609,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   type="submit"
                   className="btn btn--primary"
                   style={{ flex: 1 }}
-                  disabled={synthRunning || (synthProvider === 'editor_api' && !editorBrain?.ready)}
+                  disabled={synthRunning || ((!migrating || repairPlots) && synthProvider === 'editor_api' && !editorBrain?.ready)}
                 >
                   <MagicWand size={14} />
                   <span>
                     {synthRunning
                       ? '正在提炼…'
+                      : migrating ? (repairPlots ? '补提异常段并重建' : '只复用已有剧情并重建')
                       : synthTargets.some((t) => checkpoints[t.id]) && synthResume
                         ? synthTargets.length > 1
                           ? `继续批量提炼 ${synthTargets.length} 份`

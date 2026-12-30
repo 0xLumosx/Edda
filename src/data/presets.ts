@@ -32,7 +32,7 @@ export const TRAIN_METHOD_OPTIONS: Array<{
     id: 'dpo_lora',
     label: 'DPO 偏好对齐 LoRA',
     shortLabel: 'DPO LoRA',
-    desc: '用「好文风 chosen vs AI 味 rejected」对比对压制套话，零额外参考模型显存。',
+    desc: '训练前缓存初始策略分差，续训时包含父 LoRA。按平均 logp 优化偏好，并保留正例监督。',
   },
   {
     id: 'full_ft',
@@ -43,7 +43,7 @@ export const TRAIN_METHOD_OPTIONS: Array<{
 ];
 
 // Scene-sized targets (1800-2500 recommended per scene) + full long-chapter targets (6000-8000)
-export const TARGET_WORD_OPTIONS = [1000, 1800, 2500, 4000, 6000, 8000];
+export const TARGET_WORD_OPTIONS = [1000, 1800, 2500, 4000, 4500, 5000, 6000, 8000];
 
 export const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
   trainMethod: 'sft_lora',

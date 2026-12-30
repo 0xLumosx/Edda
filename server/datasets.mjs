@@ -494,6 +494,8 @@ function cleanSingleBlockLines(blockText, stats) {
  * - Removes author notes (PS, 求月票/求订阅/加更/书友群) & pirate-site watermarks/URLs
  */
 export function cleanRawNovelText(rawText, options = {}) {
+  // A replacement glyph should go to OCR review, not erase an entire short chapter.
+  const isCorrupted = text => isGarbledOrCorruptedBlock(options.reviewOCR ? text.replace(/[\p{Co}�]/gu,'□') : text);
   const normalized = String(rawText || '')
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
@@ -573,7 +575,7 @@ export function cleanRawNovelText(rawText, options = {}) {
         stats.removedFrontMatterChars += preamble.length;
       } else {
         const cleanedPreamble = cleanSingleBlockLines(preamble, stats);
-        if (cleanedPreamble && !isGarbledOrCorruptedBlock(cleanedPreamble)) {
+        if (cleanedPreamble && !isCorrupted(cleanedPreamble)) {
           keptChapters.push(cleanedPreamble);
         }
       }
@@ -620,7 +622,7 @@ export function cleanRawNovelText(rawText, options = {}) {
         stats.removedNoiseChapters += 1;
         continue;
       }
-      if (isGarbledOrCorruptedBlock(bodyRaw)) {
+      if (isCorrupted(bodyRaw)) {
         stats.removedNoiseChapters += 1;
         continue;
       }
@@ -651,7 +653,7 @@ export function cleanRawNovelText(rawText, options = {}) {
         (!/^第[零一二三四五六七八九十百千万两0-9]+[章节回]/i.test(firstLine) || bodyPart.length < 1800));
     const isSingleAntiTheft = ANTI_THEFT_BODY_RE.test(trimmedSingle) && trimmedSingle.length < 8000;
 
-    if (isSingleMetaChapter || isSingleAntiTheft || isGarbledOrCorruptedBlock(trimmedSingle)) {
+    if (isSingleMetaChapter || isSingleAntiTheft || isCorrupted(trimmedSingle)) {
       stats.removedNoiseChapters += 1;
       cleanedText = '';
     } else {
@@ -903,6 +905,8 @@ function toUnifiedMessagesRecord(kind, rec) {
 
 export function detectAndNormalizeRecords(rawRecords) {
   const list = Array.isArray(rawRecords) ? rawRecords : [];
+  if (list.some(row => row?.sftBudget)) throw new Error('已计量的提炼样本请直接使用原数据集，不能按普通消息重新导入');
+  if (list.some(row => row?.edda?.plan)) throw new Error('不能把已分组数据作为普通样本导入。请用原文重建作品分组。');
   const classified = [];
   const recognizedKinds = new Set();
   const validKinds = new Set();
@@ -1083,6 +1087,7 @@ function deduplicateRepeatedParagraphs(text) {
  *   still supporting custom overlap for CPT.
  */
 export function chunkRawNovelText(rawText, options = {}) {
+  const preserve = options.preserveText === true;
   const mode = options.splitMode === 'chapter' ? 'chapter' : 'length';
   const chunkChars = Math.max(300, Math.min(8000, Number(options.chunkChars) || 1000));
   const overlapChars =
@@ -1098,14 +1103,16 @@ export function chunkRawNovelText(rawText, options = {}) {
 
   if (mode === 'chapter') {
     const matches = [...cleaned.matchAll(CHAPTER_SPLIT_RE)];
-    if (matches.length >= 2) {
+    if (matches.length >= 2 || (preserve && matches.length)) {
+      const lead = cleaned.slice(0,matches[0].index).trim();
+      if (preserve && lead) blocks.push({chapterTitle:'',body:lead});
       for (let i = 0; i < matches.length; i++) {
         const start = matches[i].index ?? 0;
         const end = i + 1 < matches.length ? matches[i + 1].index : cleaned.length;
         const segment = cleaned.slice(start, end).trim();
         const { chapterTitle, body } = stripLeadingChapterHeading(segment);
-        const dedupedBody = deduplicateRepeatedParagraphs(body);
-        if (dedupedBody.length >= 40) {
+        const dedupedBody = preserve ? body : deduplicateRepeatedParagraphs(body);
+        if (dedupedBody.length >= (preserve ? 1 : 40)) {
           blocks.push({ chapterTitle, body: dedupedBody });
         }
       }
@@ -1114,8 +1121,8 @@ export function chunkRawNovelText(rawText, options = {}) {
 
   if (blocks.length === 0) {
     const { chapterTitle, body } = stripLeadingChapterHeading(cleaned);
-    const dedupedBody = deduplicateRepeatedParagraphs(body || cleaned);
-    if (dedupedBody.length >= 40) {
+    const dedupedBody = preserve ? (body || cleaned) : deduplicateRepeatedParagraphs(body || cleaned);
+    if (dedupedBody.length >= (preserve ? 1 : 40)) {
       blocks.push({ chapterTitle, body: dedupedBody });
     }
   }
@@ -1126,7 +1133,7 @@ export function chunkRawNovelText(rawText, options = {}) {
   for (const src of blocks) {
     const pushChunk = (txt, isFirstInChapter) => {
       const normalized = normalizeParagraphBreaks(txt);
-      if (normalized.length < 40) return;
+      if (normalized.length < (preserve ? 1 : 40)) return;
       const item = { text: normalized };
       if (src.chapterTitle) item.chapterTitle = src.chapterTitle;
       if (isFirstInChapter) item.chapterStart = true;
@@ -1186,7 +1193,7 @@ export function chunkRawNovelText(rawText, options = {}) {
         chapterChunks[chapterChunks.length - 1].length + current.trim().length + 2 <= chunkChars * 1.45
       ) {
         chapterChunks[chapterChunks.length - 1] = `${chapterChunks[chapterChunks.length - 1]}\n\n${current.trim()}`;
-      } else if (current.trim().length >= 60) {
+      } else if (preserve || current.trim().length >= 60) {
         chapterChunks.push(current.trim());
       }
     }
@@ -1230,7 +1237,13 @@ export function saveDatasetRecords({ userId, name, filename, format, records, ta
   };
 }
 
+export function originalFiles(filePath) {
+  const manifest=filePath+'.originals/manifest.json';
+  return fs.existsSync(manifest)?JSON.parse(fs.readFileSync(manifest,'utf8')):[];
+}
+
 export function ingestDataset({
+  originals,
   userId,
   name,
   filename,
@@ -1306,6 +1319,20 @@ export function ingestDataset({
   }
 
   const saved = saveDatasetRecords({ userId, name, filename, format, records, tags });
+  if (ext==='.txt' || ext==='.md') {
+    const dir=saved.filePath+'.originals';
+    const list=originals ?? [{name:filename}];
+    if (!Array.isArray(list) || !list.length || list.length>1000) throw Error('请检查原始文本列表');
+    fs.mkdirSync(dir,{mode:0o700});
+    const manifest=list.map((entry,i)=>{
+      const bytes=entry.base64 ? Buffer.from(entry.base64,'base64') : Buffer.from(String(content),'utf8');
+      if (list.length>1 && !entry.base64) throw Error('合并文本缺少原件');
+      fs.writeFileSync(path.join(dir,String(i)),bytes,{flag:'wx',mode:0o600});
+      return {name:path.basename(String(entry.name||filename)),sha256:crypto.createHash('sha256').update(bytes).digest('hex')};
+    });
+    fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(manifest),{flag:'wx',mode:0o600});
+    saved.originals=manifest;
+  }
   return { ...saved, cleaningStats };
 }
 

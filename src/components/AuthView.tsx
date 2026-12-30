@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Brand } from './Brand';
 import { ArrowRight, Key, Lock, Moon, Sun, User, WarningCircle } from '@phosphor-icons/react';
 import { api } from '../lib/api';
 import type { AuthUser, ThemeMode } from '../types';
@@ -51,7 +52,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   return (
     <div className="auth-shell">
       <div className="auth-topbar">
-        <span className="brand-name">Edda</span>
+        <Brand />
         <button
           type="button"
           className="icon-btn"

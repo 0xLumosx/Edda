@@ -1,5 +1,5 @@
 export type ThemeMode = 'light' | 'dark';
-export type NavTab = 'write' | 'datasets' | 'train' | 'monitor' | 'nodes';
+export type NavTab = 'write' | 'datasets' | 'train' | 'monitor' | 'nodes' | 'updates';
 export type TrainMethod = 'sft_lora' | 'cpt_lora' | 'dpo_lora' | 'full_ft';
 
 export interface AuthUser {
@@ -19,6 +19,9 @@ export interface TelemetryPoint {
 }
 
 export interface GpuWorker {
+  workCorpus?: boolean;
+  rewriteProbe?: boolean;
+  sceneTraining?: boolean;
   id: string;
   name: string;
   role: 'both' | 'train' | 'infer';
@@ -91,7 +94,8 @@ export interface CharacterCard {
   speechStyle: string;
   currentState: string;
   relationships: string;
-  stateHistory?: Array<{ chapterNumber: number; state: string; relationships?: string }>;
+  createdByArchive?: string;
+  stateHistory?: Array<{ chapterNumber: number; state: string; relationships?: string; archiveId?: string }>;
 }
 
 export interface ChapterRoadmapItem {
@@ -302,6 +306,8 @@ export interface Chapter {
   summary: string;
   foreshadowing: string;
   archivedContentLen?: number;
+  archiveState?: 'draft' | 'review' | 'ready';
+  archivedVersion?: number;
   contentVersion?: number;
   thinking: string;
   modelId: string;
@@ -355,7 +361,26 @@ export interface DatasetCleaningStats {
   removedInlineWatermarks: number;
 }
 
+export interface PlotSummary {
+  total:number; reuse:number; repair:number; unmatched:number; invalid:number;
+  creative:number; outline:number; replay:number; reasons:Record<string,number>;
+}
+
+export interface ProofEdit {
+  index:number; offset:number; before:string; after:string; reason:string; semantic:boolean; context?:string;
+}
+export interface ProofInput {
+  sourceId:string; sftId?:string; sourceSha256:string; sftSha256?:string; edits:ProofEdit[]; cutoffLen?:number; trainingCutoff?:number;
+}
+export interface ProofReport extends ProofInput {
+  trainingId?:string; trainingIndexes:number[]; cleanCptId?:string; heldRows:number[];
+  revision:string; datasetIds:string[]; reused:number; changed:number; refreshed:number; review:number; replay:number;
+  total:number; maxTokens:number; budget?:{cutoffLen:number}; existing?:boolean;
+}
 export interface DatasetItem {
+  originals?:{name:string;sha256:string}[];
+  proofRevision?:string;
+  plotSummary?: PlotSummary | null;
   id: string;
   ownerId: string;
   ownerName: string;
@@ -414,6 +439,16 @@ export interface TrainingConfig {
   evalSteps: number;
   saveSteps: number;
   loggingSteps: number;
+  pairedProbe?: boolean;
+  probeSuite?: boolean;
+  probeExtras?: string[];
+  retainSnapshots?: boolean;
+  probeMode?: 'auto' | 'rewrite' | 'creative';
+  probeTarget?: number;
+  probePov?: string;
+  probeStyle?: string;
+  probeTail?: string;
+  probeSceneEnd?: boolean;
   samplePrompt: string;
   sampleSteps: number;
   _source?: {
@@ -466,6 +501,7 @@ export interface TrainingMetric {
 }
 
 export interface TrainingSample {
+  variant?: string;
   step: number;
   prompt: string;
   output: string;

@@ -134,7 +134,7 @@ function normalizeLearnedEvents(raw) {
     const chapterNumber = Math.max(0, Number(ev?.chapterNumber) || 0);
     const status = ['known', 'unaware', 'misled'].includes(ev?.status) ? ev.status : 'known';
     if (!name) continue;
-    out.push({ name, chapterNumber, status });
+    out.push({ name, chapterNumber, status, ...(ev.archiveId ? {archiveId:ev.archiveId} : {}) });
   }
   out.sort((a, b) => a.chapterNumber - b.chapterNumber);
   return out;
@@ -159,7 +159,7 @@ function evaluateEpistemicEventsAtChapter(events, maxChapter = Infinity) {
   return { knownBy, unknownBy };
 }
 
-export function resolveCharacterCardAtChapter(card, curNum) {
+export function resolveCharacterCardAtChapter(card, curNum, excluded = new Set()) {
   const history = Array.isArray(card?.stateHistory)
     ? card.stateHistory
         .filter((h) => h && Number.isFinite(Number(h.chapterNumber)))
@@ -183,6 +183,7 @@ export function resolveCharacterCardAtChapter(card, curNum) {
   let resolvedRel = '';
   for (const entry of history) {
     if (entry.chapterNumber > curNum) break;
+    if (excluded.has(entry.chapterNumber)) continue;
     if (entry.state) resolvedState = entry.state;
     if (entry.relationships !== undefined && entry.relationships !== '') {
       resolvedRel = entry.relationships;
@@ -195,10 +196,17 @@ export function resolveCharacterCardAtChapter(card, curNum) {
   };
 }
 
-export function resolveEpistemicFactAtChapter(fact, curNum) {
-  if (!fact || fact.status === 'obsolete') return null;
-  if (Number(fact.introducedChapter || 1) > curNum) return null;
-
+export function resolveEpistemicFactAtChapter(fact, curNum, excluded = new Set()) {
+  if (!fact) return null;
+  const intro = Number(fact.introducedChapter || 1);
+  if (intro > curNum || excluded.has(intro)) return null;
+  const revisions = fact.summaryHistory || [];
+  if (revisions.length) {
+    const snapshot = revisions.filter(h => h.chapterNumber <= curNum && !excluded.has(h.chapterNumber)).at(-1);
+    if (!snapshot) return null;
+    fact = {...fact, factSummary:snapshot.summary, status:snapshot.status};
+  }
+  if (fact.status === 'obsolete') return null;
   const events = normalizeLearnedEvents(fact.learnedEvents);
   if (events.length === 0) {
     return {
@@ -208,7 +216,7 @@ export function resolveEpistemicFactAtChapter(fact, curNum) {
       effectiveStatus: fact.status || 'active',
     };
   }
-  const { knownBy, unknownBy } = evaluateEpistemicEventsAtChapter(events, curNum);
+  const { knownBy, unknownBy } = evaluateEpistemicEventsAtChapter(events.filter(e=>!excluded.has(e.chapterNumber)), curNum);
   const effectiveStatus = unknownBy.length > 0 ? 'active' : fact.status || 'public';
   return {
     ...fact,
@@ -218,13 +226,13 @@ export function resolveEpistemicFactAtChapter(fact, curNum) {
   };
 }
 
-export function resolveForeshadowingAtChapter(item, curNum) {
+export function resolveForeshadowingAtChapter(item, curNum, excluded = new Set()) {
   if (!item || item.status === 'dropped') return null;
   const planted = Math.max(1, Number(item.plantedChapter) || 1);
-  if (planted > curNum) return null;
+  if (planted > curNum || excluded.has(planted)) return null;
   let effectiveStatus = item.status || 'open';
   let resolvedChapter = item.resolvedChapter != null ? Number(item.resolvedChapter) : null;
-  if (effectiveStatus === 'resolved' && resolvedChapter != null && resolvedChapter > curNum) {
+  if (effectiveStatus === 'resolved' && resolvedChapter != null && (resolvedChapter > curNum || excluded.has(resolvedChapter))) {
     // Resolved in a FUTURE chapter — still open at curNum!
     effectiveStatus = 'open';
     resolvedChapter = null;
@@ -326,6 +334,7 @@ export function mapEpistemicRow(r) {
     novelId: r.novel_id,
     factKey: r.fact_key || '',
     factSummary: r.fact_summary || '',
+    summaryHistory: safeJson(r.summary_history_json || '[]', []),
     introducedChapter: Number(r.introduced_chapter || 1),
     knownBy: safeJson(r.known_by_json || '[]', []),
     unknownBy: safeJson(r.unknown_by_json || '[]', []),
@@ -443,15 +452,16 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
 
   if (Array.isArray(payload.epistemicFacts)) {
     const prevRows = db
-      .prepare('SELECT id, learned_events_json FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
+      .prepare('SELECT * FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
       .all(novelId, userId);
+    const factsById = new Map(prevRows.map(r=>[r.id,r]));
     const prevEventsById = new Map(prevRows.map((r) => [r.id, normalizeLearnedEvents(safeJson(r.learned_events_json || '[]', []))]));
 
     db.prepare('DELETE FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?').run(novelId, userId);
     const ins = db.prepare(
       `INSERT INTO novel_epistemic_facts
-       (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, summary_history_json, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const item of payload.epistemicFacts) {
       const factKey = String(item?.factKey || '').trim();
@@ -470,6 +480,12 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
           ...unknown.map((name) => ({ name, chapterNumber: introChap, status: 'unaware' })),
         ];
       }
+      const previous = factsById.get(rowId);
+      const state = ['active', 'public', 'obsolete'].includes(item?.status) ? item.status : 'active';
+      const keepHistory = previous && previous.fact_summary === factSummary && previous.status === state &&
+        previous.introduced_chapter === introChap && previous.fact_key === factKey &&
+        JSON.stringify(known) === previous.known_by_json && JSON.stringify(unknown) === previous.unknown_by_json &&
+        JSON.stringify(events) === JSON.stringify(prevEventsById.get(rowId));
       ins.run(
         rowId,
         novelId,
@@ -480,7 +496,8 @@ export function saveNovelMemoryBundle(novelId, userId, payload = {}) {
         JSON.stringify(known),
         JSON.stringify(unknown),
         JSON.stringify(events),
-        ['active', 'public', 'obsolete'].includes(item?.status) ? item.status : 'active',
+        keepHistory ? previous.summary_history_json : '[]',
+        state,
         now
       );
     }
@@ -522,14 +539,12 @@ export async function indexChapterMemoryChunks({ novelId, userId, chapter, chara
   if (!chapter?.id) return { indexed: 0, embedded: 0 };
 
   const currentChapterRow = db
-    .prepare('SELECT content_version, number, title FROM chapters WHERE id = ? AND user_id = ?')
+    .prepare('SELECT content_version, archive_state, number, title FROM chapters WHERE id = ? AND user_id = ?')
     .get(chapter.id, userId);
-  if (!currentChapterRow) return { indexed: 0, embedded: 0, staleSkipped: true };
+  if (!currentChapterRow || currentChapterRow.archive_state !== 'ready') return { indexed: 0, embedded: 0, staleSkipped: true };
 
   const expectedContentVersion =
-    chapter.contentVersion !== undefined
-      ? Number(chapter.contentVersion)
-      : Number(currentChapterRow.content_version || 1);
+    Number(chapter.contentVersion ?? chapter.content_version ?? currentChapterRow.content_version ?? 1);
   if (Number(currentChapterRow.content_version || 1) !== expectedContentVersion) {
     return { indexed: 0, embedded: 0, staleSkipped: true };
   }
@@ -590,9 +605,9 @@ export async function indexChapterMemoryChunks({ novelId, userId, chapter, chara
 
   // CAS re-check: abort if a newer chapter edit landed while embeddings were in flight
   const latestRow = db
-    .prepare('SELECT content_version, number, title FROM chapters WHERE id = ? AND user_id = ?')
+    .prepare('SELECT content_version, archive_state, number, title FROM chapters WHERE id = ? AND user_id = ?')
     .get(chapter.id, userId);
-  if (!latestRow || Number(latestRow.content_version || 1) !== expectedContentVersion) {
+  if (!latestRow || latestRow.archive_state !== 'ready' || Number(latestRow.content_version || 1) !== expectedContentVersion) {
     return { indexed: 0, embedded: 0, staleSkipped: true };
   }
 
@@ -636,7 +651,9 @@ export async function indexChapterMemoryChunks({ novelId, userId, chapter, chara
 export async function ensureNovelChunksIndexed(novelId, userId, chapters, characterCards = []) {
   const charNames = (characterCards || []).map((c) => String(c?.name || '').trim()).filter((n) => n.length >= 2);
   const existingCounts = db
-    .prepare('SELECT chapter_id, COUNT(*) AS cnt FROM novel_memory_chunks WHERE novel_id = ? AND user_id = ? GROUP BY chapter_id')
+    .prepare(`SELECT m.chapter_id, COUNT(*) AS cnt FROM novel_memory_chunks m
+       JOIN chapters c ON c.id = m.chapter_id AND c.content_version = m.content_version AND c.archive_state = 'ready'
+       WHERE m.novel_id = ? AND m.user_id = ? GROUP BY m.chapter_id`)
     .all(novelId, userId);
   const byChap = new Map(existingCounts.map((r) => [r.chapter_id, Number(r.cnt || 0)]));
 
@@ -662,9 +679,11 @@ export async function retrieveHybridHistoricalContext({
 }) {
   const rows = db
     .prepare(
-      `SELECT * FROM novel_memory_chunks
-       WHERE novel_id = ? AND user_id = ? AND chapter_number < ?
-       ORDER BY chapter_number ASC, chunk_index ASC`
+      `SELECT m.* FROM novel_memory_chunks m
+       JOIN chapters c ON c.id=m.chapter_id AND c.novel_id=m.novel_id AND c.user_id=m.user_id
+       WHERE m.novel_id = ? AND m.user_id = ? AND m.chapter_number < ? AND c.archive_state = 'ready'
+         AND m.content_version = c.content_version AND m.chapter_number=c.number
+       ORDER BY m.chapter_number ASC, m.chunk_index ASC`
     )
     .all(novelId, userId, currentChapterNumber);
 
@@ -808,6 +827,18 @@ function trimToBudget(text, maxChars) {
   return `${s.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+function archiveUsable(chapter) {
+  const version = Number(chapter.archived_version ?? chapter.archivedVersion ?? 0);
+  return (chapter.archive_state ?? chapter.archiveState ?? 'ready') === 'ready' &&
+    (!version || version === Number(chapter.content_version ?? chapter.contentVersion));
+}
+
+function visibleCard(card, asOf, excluded) {
+  if (!card?.name?.trim()) return false;
+  if (!card.createdByArchive || card.coreTraits || card.speechStyle) return true;
+  return card.stateHistory?.some(h=>h.chapterNumber<=asOf && !excluded.has(h.chapterNumber));
+}
+
 export async function compileSceneContext({
   novel,
   chapters,
@@ -815,6 +846,7 @@ export async function compileSceneContext({
   currentChapterNumber,
   scenePrompt = '',
   currentChapterContent = '',
+  fromChapterStart = false,
   budgetChars = 2200,
   enableRetrieval = true,
   maxSnippets = 3,
@@ -822,13 +854,29 @@ export async function compileSceneContext({
   const totalBudget = Math.max(1000, Math.min(5000, Number(budgetChars) || 2200));
   const curNum = Math.max(1, Number(currentChapterNumber) || 1);
   const memoryBundle = getNovelMemoryBundle(novel.id, userId);
+  const asOf = fromChapterStart ? curNum - 1 : curNum;
+  const excluded = new Set();
+  // Unreviewed chapters stay readable, but neither their draft nor a previous
+  // version's ledger is evidence. A saved replacement can supply its actual text.
+  chapters = chapters.flatMap(ch => {
+    if ((ch.archive_state ?? ch.archiveState ?? 'ready') !== 'ready') {
+      excluded.add(ch.number);
+      return [];
+    }
+    if (!archiveUsable(ch)) {
+      excluded.add(ch.number);
+      return [{...ch, summary:'', foreshadowing:''}];
+    }
+    return [ch];
+  });
+  memoryBundle.timelineEvents = memoryBundle.timelineEvents.filter(e => e.source === 'manual' || !excluded.has(e.chapterNumber));
 
-  const rawCharacterCards = safeJson(novel.character_cards_json || '[]', []).filter((c) => String(c?.name || '').trim());
-  const characterCards = rawCharacterCards.map((c) => resolveCharacterCardAtChapter(c, curNum));
+  const rawCharacterCards = safeJson(novel.character_cards_json || '[]', []).filter(c=>visibleCard(c,asOf,excluded));
+  const characterCards = rawCharacterCards.map((c) => resolveCharacterCardAtChapter(c, asOf, excluded));
   const roadmap = safeJson(novel.roadmap_json || '[]', []).sort((a, b) => a.chapterNumber - b.chapterNumber);
   const fsItems = safeJson(novel.foreshadowing_json || '[]', [])
     .filter((f) => String(f?.title || '').trim())
-    .map((f) => resolveForeshadowingAtChapter(f, curNum))
+    .map((f) => resolveForeshadowingAtChapter(f, asOf, excluded))
     .filter(Boolean);
 
   const curRoad = roadmap.find((r) => r.chapterNumber === curNum);
@@ -841,7 +889,7 @@ export async function compileSceneContext({
     curRoad?.goal || '',
     curRoad?.forbidden || '',
     (curRoad?.cast || []).join(' '),
-    String(currentChapterContent || '').slice(-450),
+    fromChapterStart ? '' : String(currentChapterContent || '').slice(-450),
     String(prevChapter?.content || '').slice(-450),
   ].join('\n');
 
@@ -932,11 +980,11 @@ export async function compileSceneContext({
 
   // 4) L2B: Epistemic Matrix (temporally reconstructed at curNum!)
   const activeFacts = memoryBundle.epistemicFacts
-    .map((f) => resolveEpistemicFactAtChapter(f, curNum))
+    .map((f) => resolveEpistemicFactAtChapter(f, asOf, excluded))
     .filter((f) => {
       if (!f) return false;
       const touchesCast =
-        activeCharNames.some((n) => f.knownBy.includes(n) || f.unknownBy.includes(n)) ||
+        [...f.knownBy,...f.unknownBy].some(n=>activeCharNames.includes(n) || (n.length>1 && probeCorpus.includes(n))) ||
         probeCorpus.includes(f.factKey);
       return touchesCast || f.unknownBy.length > 0 || f.effectiveStatus === 'active';
     })
@@ -1116,7 +1164,7 @@ export async function compileSceneContext({
   }
 
   if (enableRetrieval && curNum > 1 && totalBudget - usedChars >= 120) {
-    await ensureNovelChunksIndexed(novel.id, userId, chapters, characterCards);
+    await ensureNovelChunksIndexed(novel.id, userId, chapters.filter(ch=>ch.number < curNum), characterCards);
     const canonKeywords = selectedRules.flatMap((r) => normalizeList(r.keywords).concat(r.title));
     const ret = await retrieveHybridHistoricalContext({
       novelId: novel.id,
@@ -1161,10 +1209,14 @@ export async function compileSceneContext({
 
 // ───────── Write-After Structured Memory Diff Proposal & Safe Application ─────────
 
-export function buildMemoryDiffExtractionMessages({ novel, chapter, memoryBundle }) {
-  const existingCards = safeJson(novel.character_cards_json || '[]', []).filter((c) => c?.name?.trim());
-  const activeFs = safeJson(novel.foreshadowing_json || '[]', []).filter((f) => f?.status !== 'dropped');
-  const activeEpi = (memoryBundle?.epistemicFacts || []).filter((f) => f.status !== 'obsolete');
+export function buildMemoryDiffExtractionMessages({ novel, chapter, memoryBundle, chapters=[] }) {
+  const before = Math.max(0, chapter.number-1);
+  const excluded = new Set(chapters.filter(ch=>!archiveUsable(ch)).map(ch=>ch.number));
+  const existingCards = safeJson(novel.character_cards_json || '[]', []).filter(c=>visibleCard(c,before,excluded));
+  const activeFs = safeJson(novel.foreshadowing_json || '[]', [])
+    .map(f=>resolveForeshadowingAtChapter(f,before,excluded)).filter(Boolean);
+  const activeEpi = (memoryBundle?.epistemicFacts || [])
+    .map(f=>resolveEpistemicFactAtChapter(f,before,excluded)).filter(Boolean);
 
   return [
     {
@@ -1182,8 +1234,8 @@ export function buildMemoryDiffExtractionMessages({ novel, chapter, memoryBundle
         '}\n' +
         '注意：\n' +
         '1. characterUpdates 只能更新动态处境与关系，绝不修改角色原有性格底线与口癖。\n' +
-        '2. epistemicUpdates 重点记录本章出现的新秘密或“某角色得知了此前不知道的真相”。\n' +
-        '3. timelineEvents 每章最多提炼 2-3 条最关键的不可逆事件。',
+        '2. epistemicUpdates 只记录正文实际发生的认知变化，对已有事实沿用完全相同的 factKey。分清亲眼见到、听到报告和推测。读者知道不等于角色知道。未知者不可凭空获知。\n' +
+        '3. timelineEvents 每章提炼 2～3 条关键事件，保留数值单位、关键物件在谁手里以及最后实际发生的动作。划清已做与打算做的界线，不补写下一步。',
     },
     {
       role: 'user',
@@ -1200,7 +1252,69 @@ export function buildMemoryDiffExtractionMessages({ novel, chapter, memoryBundle
   ];
 }
 
-export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
+export function applyMemoryDiffToNovel(args) {
+  db.exec('SAVEPOINT archive_chapter');
+  try {
+    const result = applyMemoryChanges(args);
+    db.exec('RELEASE archive_chapter');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK TO archive_chapter; RELEASE archive_chapter');
+    throw err;
+  }
+}
+
+// On a replacement, withdraw only entries carrying this chapter's source ID.
+// Keep manual baselines, legacy records of unknown origin and later chapters.
+function withoutArchive(novel, userId, chapterId) {
+  const keep = entry => entry?.archiveId !== chapterId;
+  const cards = safeJson(novel.character_cards_json || '[]', []).flatMap(card => {
+    if (!card.stateHistory?.some(h=>!keep(h))) return [card];
+    const stateHistory = card.stateHistory.filter(keep);
+    const current = resolveCharacterCardAtChapter(card,Infinity);
+    const manualState = current.currentState !== card.currentState;
+    const manualRel = current.relationships !== card.relationships;
+    if (!stateHistory.length && card.createdByArchive === chapterId && !card.coreTraits && !card.speechStyle &&
+        !manualState && !manualRel) return [];
+    const restored = resolveCharacterCardAtChapter({...card,stateHistory,currentState:'',relationships:''}, Infinity);
+    return [{...restored, currentState:manualState ? card.currentState : restored.currentState,
+      relationships:manualRel ? card.relationships : restored.relationships}];
+  });
+  const foreshadowing = safeJson(novel.foreshadowing_json || '[]', []).flatMap(item => {
+    const mark=item.plantedByArchive;
+    if (mark?.id === chapterId && mark.title === item.title && mark.detail === item.detail &&
+        item.status === 'open' && mark.targetChapter === item.targetChapter) return [];
+    if (item.resolvedByArchive === chapterId && item.status === 'resolved') {
+      return [{...item,status:item.previousStatus || 'open',resolvedChapter:null,resolutionNote:'',resolvedByArchive:null}];
+    }
+    return [item];
+  });
+  const rows = db.prepare('SELECT * FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?').all(novel.id,userId);
+  for (const row of rows) {
+    const history = safeJson(row.summary_history_json || '[]', []);
+    if (!history.some(h=>!keep(h))) continue;
+    const versions = history.filter(keep);
+    if (!versions.length) {
+      // A fact with no surviving version was created solely by this chapter.
+      db.prepare('DELETE FROM novel_epistemic_facts WHERE id=? AND novel_id=? AND user_id=?').run(row.id,novel.id,userId);
+      continue;
+    }
+    const latest = versions.at(-1);
+    const events = normalizeLearnedEvents(safeJson(row.learned_events_json || '[]', [])).filter(keep);
+    const knowledge = evaluateEpistemicEventsAtChapter(events);
+    db.prepare(
+      'UPDATE novel_epistemic_facts SET introduced_chapter=?,fact_summary=?,status=?,known_by_json=?,unknown_by_json=?, learned_events_json=?,summary_history_json=?,updated_at=? WHERE id=? AND novel_id=? AND user_id=?'
+    ).run(versions[0].chapterNumber,latest.summary,latest.status,JSON.stringify(knowledge.knownBy),JSON.stringify(knowledge.unknownBy),
+      JSON.stringify(events),JSON.stringify(versions),Date.now(),row.id,novel.id,userId);
+  }
+  return {...novel,character_cards_json:JSON.stringify(cards),foreshadowing_json:JSON.stringify(foreshadowing)};
+}
+
+
+function applyMemoryChanges({ novel, chapter, userId, diff }) {
+  const replacing = chapter.archived_version > 0 && chapter.content_version !== chapter.archived_version;
+  if (replacing) novel = withoutArchive(novel,userId,chapter.id);
+  const archiveId = chapter.id;
   const now = Date.now();
   const nextSummary = String(diff?.summary || '').trim();
   const nextForeshadow = String(diff?.foreshadowing || '').trim();
@@ -1209,11 +1323,12 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
   // 1. Update chapter summary & foreshadowing
   db.prepare(
     `UPDATE chapters
-     SET summary = ?, foreshadowing = ?, archived_content_len = ?, updated_at = ?
+     SET summary = ?, foreshadowing = ?, archived_content_len = ?, archive_state = 'ready',
+         archived_version = content_version, updated_at = ?
      WHERE id = ? AND user_id = ?`
   ).run(
-    nextSummary || chapter.summary || '',
-    nextForeshadow || chapter.foreshadowing || '',
+    nextSummary || (!replacing && chapter.summary) || '',
+    nextForeshadow || (!replacing && chapter.foreshadowing) || '',
     contentLen,
     now,
     chapter.id,
@@ -1245,38 +1360,27 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
         const existingChapIdx = history.findIndex((h) => Number(h.chapterNumber) === chapter.number);
         const entry = {
           chapterNumber: chapter.number,
-          state: newState || (existingChapIdx !== -1 ? history[existingChapIdx].state : String(existing.currentState || '').trim()),
-          relationships: newRel || (existingChapIdx !== -1 ? history[existingChapIdx].relationships : String(existing.relationships || '').trim()),
+          archiveId,
+          state: newState || history[existingChapIdx]?.state || '',
+          relationships: newRel || history[existingChapIdx]?.relationships || '',
         };
         if (existingChapIdx !== -1) history[existingChapIdx] = entry;
         else history.push(entry);
         history.sort((a, b) => Number(a.chapterNumber) - Number(b.chapterNumber));
 
-        const maxChap = history.reduce((m, h) => Math.max(m, Number(h.chapterNumber) || 0), 0);
-        const latest = history[history.length - 1];
-        cards[idx] = {
-          ...existing,
-          stateHistory: history,
-          currentState:
-            chapter.number >= maxChap
-              ? newState || existing.currentState
-              : latest?.state || existing.currentState,
-          relationships:
-            chapter.number >= maxChap
-              ? newRel || existing.relationships
-              : latest?.relationships || existing.relationships,
-        };
+        cards[idx] = resolveCharacterCardAtChapter({...existing, stateHistory:history}, Infinity);
       } else {
         cards.push({
           id: `char_${crypto.randomBytes(4).toString('hex')}`,
           name: uname,
+          createdByArchive:archiveId,
           coreTraits: '',
           speechStyle: '',
           currentState: newState,
           relationships: newRel,
           stateHistory: [
             {
-              chapterNumber: chapter.number,
+              chapterNumber: chapter.number, archiveId,
               state: newState,
               relationships: newRel,
             },
@@ -1319,6 +1423,7 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
 
         fsItems[idx] = {
           ...prevItem,
+          ...(nextStatus === 'resolved' && prevStatus !== nextStatus ? {resolvedByArchive:archiveId,previousStatus:prevStatus} : {}),
           status: nextStatus,
           resolvedChapter: nextResolvedChapter,
           resolutionNote: String(upd.resolutionNote || '').trim() || prevItem.resolutionNote,
@@ -1336,6 +1441,8 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
       fsItems.unshift({
         id: `fs_${crypto.randomBytes(4).toString('hex')}`,
         title: ntitle,
+        plantedByArchive:{id:archiveId,title:ntitle,detail:String(nf?.detail || '').trim(),
+          targetChapter:nf?.targetChapter ? Math.max(chapter.number + 1, Number(nf.targetChapter)) : null},
         detail: String(nf?.detail || '').trim(),
         plantedChapter: chapter.number,
         targetChapter: nf?.targetChapter ? Math.max(chapter.number + 1, Number(nf.targetChapter)) : null,
@@ -1389,33 +1496,41 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
         const touchedSet = new Set([...newKnown, ...newUnknown]);
         events = events.filter((ev) => !(ev.chapterNumber === chapter.number && touchedSet.has(ev.name)));
         for (const name of newKnown) {
-          events.push({ name, chapterNumber: chapter.number, status: 'known' });
+          events.push({ name, chapterNumber: chapter.number, status: 'known', archiveId });
         }
         for (const name of newUnknown) {
-          events.push({ name, chapterNumber: chapter.number, status: 'unaware' });
+          events.push({ name, chapterNumber: chapter.number, status: 'unaware', archiveId });
         }
         events = normalizeLearnedEvents(events);
         const latestEval = evaluateEpistemicEventsAtChapter(events, Infinity);
         const nextIntro = Math.min(Number(found.introduced_chapter || chapter.number), chapter.number);
+        const history = safeJson(found.summary_history_json || '[]', []);
+        if (!history.length) history.push({chapterNumber:found.introduced_chapter, summary:found.fact_summary, status:found.status});
+        const versions = history.filter(h => h.chapterNumber !== chapter.number);
+        const prior = history.filter(h=>h.chapterNumber<=chapter.number).at(-1);
+        versions.push({chapterNumber:chapter.number, summary:summary || prior?.summary || key, status:st, archiveId});
+        versions.sort((a,b)=>a.chapterNumber-b.chapterNumber);
+        const latest = versions.at(-1);
         db.prepare(
           `UPDATE novel_epistemic_facts
-           SET fact_summary = ?, introduced_chapter = ?, known_by_json = ?, unknown_by_json = ?, learned_events_json = ?, status = ?, updated_at = ?
+           SET fact_summary = ?, introduced_chapter = ?, known_by_json = ?, unknown_by_json = ?, learned_events_json = ?, summary_history_json = ?, status = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
         ).run(
-          summary || found.fact_summary,
+          latest.summary,
           nextIntro,
           JSON.stringify(latestEval.knownBy),
           JSON.stringify(latestEval.unknownBy),
           JSON.stringify(events),
-          st,
+          JSON.stringify(versions),
+          latest.status,
           now,
           found.id,
           userId
         );
       } else if (summary) {
         const initEvents = normalizeLearnedEvents([
-          ...newKnown.map((name) => ({ name, chapterNumber: chapter.number, status: 'known' })),
-          ...newUnknown.map((name) => ({ name, chapterNumber: chapter.number, status: 'unaware' })),
+          ...newKnown.map((name) => ({ name, chapterNumber: chapter.number, status: 'known', archiveId })),
+          ...newUnknown.map((name) => ({ name, chapterNumber: chapter.number, status: 'unaware', archiveId })),
         ]);
         const newRow = {
           id: `epi_${crypto.randomBytes(5).toString('hex')}`,
@@ -1425,11 +1540,13 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
           known_by_json: JSON.stringify(newKnown),
           unknown_by_json: JSON.stringify(newUnknown),
           learned_events_json: JSON.stringify(initEvents),
+          status:st,
+          summary_history_json:JSON.stringify([{chapterNumber:chapter.number, summary, status:st, archiveId}]),
         };
         db.prepare(
           `INSERT INTO novel_epistemic_facts
-           (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, status, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, novel_id, user_id, fact_key, fact_summary, introduced_chapter, known_by_json, unknown_by_json, learned_events_json, summary_history_json, status, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           newRow.id,
           novel.id,
@@ -1440,6 +1557,7 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
           newRow.known_by_json,
           newRow.unknown_by_json,
           newRow.learned_events_json,
+          newRow.summary_history_json,
           st,
           now
         );
@@ -1449,7 +1567,7 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
   }
 
   // 5. Replace ONLY chapter's auto-extracted timeline events (preserves manual entries and anchors by chapter_id!)
-  if (Array.isArray(diff?.timelineEvents) && diff.timelineEvents.length > 0) {
+  if (replacing || Array.isArray(diff?.timelineEvents)) {
     db.prepare(
       `DELETE FROM novel_timeline_events
        WHERE novel_id = ? AND user_id = ? AND source = 'auto'
@@ -1460,7 +1578,7 @@ export function applyMemoryDiffToNovel({ novel, chapter, userId, diff }) {
        (id, novel_id, user_id, chapter_id, chapter_number, story_time, location, summary, involved_chars_json, key_items_json, source, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    for (const ev of diff.timelineEvents.slice(0, 5)) {
+    for (const ev of (Array.isArray(diff?.timelineEvents) ? diff.timelineEvents.slice(0,5) : [])) {
       const sum = String(ev?.summary || '').trim();
       if (!sum) continue;
       insTl.run(
@@ -1520,6 +1638,10 @@ export function deleteChapterAndRemapMemory(chapterId, userId) {
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const source = db.prepare('SELECT * FROM novels WHERE id=? AND user_id=?').get(existing.novel_id,userId);
+    const clean = withoutArchive(source,userId,existing.id);
+    db.prepare('UPDATE novels SET character_cards_json=?,foreshadowing_json=? WHERE id=? AND user_id=?')
+      .run(clean.character_cards_json,clean.foreshadowing_json,source.id,userId);
     // 1. Delete chapter (cascades novel_memory_chunks for this chapter)
     db.prepare('DELETE FROM chapters WHERE id = ? AND user_id = ?').run(existing.id, userId);
 
@@ -1549,10 +1671,10 @@ export function deleteChapterAndRemapMemory(chapterId, userId) {
 
     // 4. Remap epistemic facts (introduced_chapter + learned_events_json)
     const epiRows = db
-      .prepare('SELECT id, introduced_chapter, learned_events_json FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
+      .prepare('SELECT id, introduced_chapter, learned_events_json, summary_history_json FROM novel_epistemic_facts WHERE novel_id = ? AND user_id = ?')
       .all(existing.novel_id, userId);
     const updEpi = db.prepare(
-      'UPDATE novel_epistemic_facts SET introduced_chapter = ?, learned_events_json = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+      'UPDATE novel_epistemic_facts SET introduced_chapter = ?, learned_events_json = ?, summary_history_json = ?, updated_at = ? WHERE id = ? AND user_id = ?'
     );
     const now = Date.now();
     for (const row of epiRows) {
@@ -1561,7 +1683,10 @@ export function deleteChapterAndRemapMemory(chapterId, userId) {
         ...ev,
         chapterNumber: ev.chapterNumber === 0 ? 0 : remapNum(ev.chapterNumber) || 1,
       }));
-      updEpi.run(nextIntro, JSON.stringify(events), now, row.id, userId);
+      const history = safeJson(row.summary_history_json || '[]', []).map(h => ({
+        ...h, chapterNumber:remapNum(h.chapterNumber) || 1,
+      }));
+      updEpi.run(nextIntro, JSON.stringify(events), JSON.stringify(history), now, row.id, userId);
     }
 
     // 5. Remap macro arcs

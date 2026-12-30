@@ -267,6 +267,43 @@ CREATE TABLE IF NOT EXISTS novel_memory_chunks (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS plot_artifacts (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  source_index INTEGER NOT NULL,
+  prose_hash TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plot_source ON plot_artifacts(source_id, prose_hash, kind, created_at DESC);
+CREATE TABLE IF NOT EXISTS book_jobs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_book_jobs_owner ON book_jobs(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS proof_editions (
+  revision TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  original_sft TEXT,
+  cpt_id TEXT UNIQUE NOT NULL,
+  sft_id TEXT UNIQUE,
+  training_id TEXT UNIQUE,
+  clean_cpt_id TEXT UNIQUE,
+  report TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plot_imports (
+  dataset_id TEXT PRIMARY KEY,
+  revision TEXT NOT NULL,
+  summary_json TEXT NOT NULL,
+  entries_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_datasets_user ON datasets(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_datasets_created ON datasets(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_user ON training_runs(user_id, created_at DESC);
@@ -291,6 +328,7 @@ function ensureColumn(table, column, definition) {
 }
 
 // Idempotent incremental migrations for existing SQLite databases
+ensureColumn('training_samples', 'variant', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('datasets', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novels', 'theme', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('novels', 'character_cards_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -303,6 +341,9 @@ ensureColumn('chapters', 'summary', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'foreshadowing', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('chapters', 'archived_content_len', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('chapters', 'content_version', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('chapters', 'archive_state', "TEXT NOT NULL DEFAULT 'ready'");
+ensureColumn('chapters', 'archived_version', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('novel_epistemic_facts', 'summary_history_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novel_epistemic_facts', 'learned_events_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('novel_timeline_events', 'chapter_id', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('novel_timeline_events', 'source', "TEXT NOT NULL DEFAULT 'auto'");
@@ -382,10 +423,13 @@ if (!getSetting('embedding_api_key') && process.env.EDDA_EMBEDDING_API_KEY) {
   if (!getSetting('embedding_api_enabled')) setSetting('embedding_api_enabled', '1');
 }
 
-// Recover any stale 'running' jobs left over after a server restart
-db.prepare(
-  "UPDATE training_runs SET status = 'failed', error_msg = 'Server restarted before training completed', finished_at = ? WHERE status = 'running'"
-).run(Date.now());
+// Import workers and offline corpus builders share this module with the control plane.
+// They must not mark live training jobs as interrupted.
+export function recoverInterruptedRuns() {
+  db.prepare(
+    "UPDATE training_runs SET status = 'failed', error_msg = 'Server restarted before training completed', finished_at = ? WHERE status = 'running'"
+  ).run(Date.now());
+}
 
 export function getEditorBrainConfigForServer() {
   const enabled = getSetting('editor_api_enabled', '0') === '1';

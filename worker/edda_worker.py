@@ -347,6 +347,7 @@ class EddaWorkerAgent:
                     repetition_penalty=float(msg.get("repetitionPenalty", 1.0)),
                     presence_penalty=float(msg.get("presencePenalty", 0.15)),
                     dry_multiplier=float(msg.get("dryMultiplier", 0.8)),
+                    seed=msg.get("seed"),
                     lora_scale=float(msg.get("loraScale", 1.0)),
                     max_tokens=int(msg.get("maxTokens", 3200)),
                     enable_thinking=bool(msg.get("enableThinking", True)),
@@ -790,6 +791,9 @@ class EddaWorkerAgent:
                     await ws_send_json(
                         {
                             "type": "register",
+                            "workCorpus": 1,
+                            "rewriteProbe": 1,
+                            "sceneTraining": 1,
                             "workerId": self.worker_id,
                             "bootId": self.boot_id,
                             "name": self.name,

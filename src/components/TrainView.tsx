@@ -1,3 +1,4 @@
+import { rewriteSuite, trainingProbe } from '../lib/trainingProbe';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -278,6 +279,10 @@ export const TrainView: React.FC<TrainViewProps> = ({
   }, [tagMatchedDatasets, excludedTagDatasetIds]);
 
   const activeTrainingDatasets = sourceMode === 'tag' ? activeTagDatasets : selectedDataset ? [selectedDataset] : [];
+  const probe = trainingProbe(cfg, activeTrainingDatasets.flatMap(d => d.preview || []),
+    activeTrainingDatasets.length > 0 && activeTrainingDatasets.every(d => d.format === 'text_cpt'));
+  const grouping = activeTrainingDatasets[0]?.preview?.[0]?.edda as {plan:string;stage:string;measured?:{targetModel:string;maxTokens:number}} | undefined;
+  const extraction = activeTrainingDatasets[0]?.preview?.[0]?.sftBudget as {targetModel:string;cutoffLen:number} | undefined;
   const totalMergedSamples = useMemo(
     () => activeTrainingDatasets.reduce((acc, d) => acc + d.sampleCount, 0),
     [activeTrainingDatasets]
@@ -458,6 +463,18 @@ export const TrainView: React.FC<TrainViewProps> = ({
           ? '请先选择一个包含语料的标签，并至少勾选 1 份数据集。'
           : '请先在「数据集」中上传或载入一份语料。'
       );
+      return;
+    }
+    if (cfg.probeSuite && probe.mode==='rewrite' && !cfg.samplePrompt.trim()) {
+      setError('多题复测需要先填写主试写的剧情初稿'); return;
+    }
+    if (cfg.probeSuite && probe.mode==='rewrite') {
+      try { rewriteSuite(cfg); } catch (err) {
+        setError(err instanceof Error ? err.message : '请检查复测题'); return;
+      }
+    }
+    if (cfg.samplePrompt.trim() && probe.mode === 'rewrite' && probe.error) {
+      setError(probe.error);
       return;
     }
     if (cfg.trainMethod === 'dpo_lora') {
@@ -1279,18 +1296,28 @@ export const TrainView: React.FC<TrainViewProps> = ({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="p-len">
-                  Cutoff Length (最高 16384)
+                  完整序列上限（tokens）
                 </label>
                 <input
                   id="p-len"
                   type="number"
                   min={256}
                   max={16384}
-                  step={256}
+                  step={1}
                   className="minimal-input mono"
                   value={cfg.cutoffLen}
                   onChange={(e) => patchCfg('cutoffLen', Number(e.target.value) || 4096)}
                 />
+                {extraction && <p className="field-hint">提炼底座 {extraction.targetModel}，当时上限 {extraction.cutoffLen}。训练前会重新核对每条样本。</p>}
+                {grouping?.measured && <p className="field-hint">提炼底座 {grouping.measured.targetModel}，已计量的最长样本 {grouping.measured.maxTokens} tokens。</p>}
+                {(grouping || extraction || cfg.pairedProbe || cfg.trainMethod === 'dpo_lora') &&
+                  onlineTrainWorkers.length > 0 && !onlineTrainWorkers.some(w => w.workCorpus) && (
+                    <p className="field-hint" role="status">训练节点版本较旧。分组、双试写和续训偏好任务会等待新版 Worker。</p>
+                  )}
+                <p className="field-hint">{grouping
+                  ? '按作品隔离 · ' + grouping.plan.slice(0, 8) + ' · ' +
+                    (grouping.stage === 'long' ? '长上下文建议先验证 8192，超长样本整条跳过' : '先分组再编码，忽略行级验证比例')
+                  : '普通切分，未核对跨阶段作品重合。SFT 上限包含模板、前文、指令与正文。'}</p>
               </div>
 
               <div className="field-group">
@@ -1507,6 +1534,7 @@ export const TrainView: React.FC<TrainViewProps> = ({
                       max={0.3}
                       step={0.05}
                       className="minimal-input mono"
+                      disabled={!!grouping}
                       value={cfg.valSize}
                       onChange={(e) => patchCfg('valSize', Number(e.target.value) || 0)}
                     />
@@ -1721,28 +1749,86 @@ export const TrainView: React.FC<TrainViewProps> = ({
           <section className="panel">
             <div className="panel-head">
               <h2 className="panel-title">训练期固定试写观测</h2>
+              {grouping && ['cpt','sft'].includes(grouping.stage) && <button type="button" className="btn btn-ghost" onClick={()=>{
+                const sft=grouping.stage==='sft';
+                setCfg(c=>({...c, trainMethod:sft?'sft_lora':'cpt_lora',trainMode:sft?'sft':'cpt',
+                  precision:'4bit',epochs:1,maxSteps:-1,batchSize:1,gradAccum:sft?8:4,packing:!sft,
+                  cutoffLen:sft?Math.max(1800,grouping.measured?.maxTokens||0):2048,learningRate:sft?1e-5:3e-5,
+                  loraR:16,loraAlpha:16,loraDropout:.05,neftuneNoiseAlpha:sft?5:0,loadBestModelAtEnd:false,
+                  earlyStoppingPatience:0,saveSteps:sft?10:30,retainSnapshots:true,evalSteps:sft?10:30,
+                  sampleSteps:sft?10:30,pairedProbe:sft,probeSuite:sft && !!c.probeSuite,
+                }));
+              }}>套用分组一轮参数</button>}
               <span className="panel-meta">每隔 N 步自动用同一段题干试写，在监测页直观对比文风演化</span>
             </div>
 
+            {probe.sft && (
+              <div className="probe-settings">
+                <label className="field-group">
+                  <span className="field-label">试写方式</span>
+                  <select className="minimal-input" value={cfg.probeMode || 'auto'}
+                    onChange={e => patchCfg('probeMode',e.target.value as TrainingConfig['probeMode'])}>
+                    <option value="auto">自动 · {probe.mode === 'rewrite' ? '方案 A 改写' : probe.mode === 'creative' ? '自由创作' : '剧情细纲'}</option>
+                    <option value="rewrite">方案 A 改写</option>
+                    <option value="creative">自由创作</option>
+                  </select>
+                </label>
+                {probe.mode === 'rewrite' && <>
+                  <label className="field-group">
+                    <span className="field-label">本段目标字数</span>
+                    <input className="minimal-input mono" type="number" min={1} step={1}
+                      value={cfg.probeTarget ?? ''} placeholder={String(probe.targetChars)}
+                      onChange={e => patchCfg('probeTarget',e.target.value ? Number(e.target.value) : undefined)} />
+                  </label>
+                  <label className="field-group">
+                    <span className="field-label">叙事人称</span>
+                    <select className="minimal-input" value={cfg.probePov || ''}
+                      onChange={e => patchCfg('probePov',e.target.value)}>
+                      <option value="">自动识别</option>
+                      {['第一人称','第二人称','第三人称'].map(pov => <option key={pov}>{pov}</option>)}
+                    </select>
+                  </label>
+                  <label className="field-group">
+                    <span className="field-label">段落位置</span>
+                    <select className="minimal-input" value={cfg.probeSceneEnd === false ? 'middle' : 'end'}
+                      onChange={e => patchCfg('probeSceneEnd',e.target.value === 'end')}>
+                      <option value="end">幕末停笔</option>
+                      <option value="middle">幕中衔接</option>
+                    </select>
+                  </label>
+                  <label className="field-group probe-wide">
+                    <span className="field-label">目标文风（选填）</span>
+                    <textarea className="minimal-textarea" rows={2} value={cfg.probeStyle ?? ''} placeholder="与写作页填相同的文风，留空则不指定"
+                      onChange={e => patchCfg('probeStyle',e.target.value)} />
+                  </label>
+                  <label className="field-group probe-wide">
+                    <span className="field-label">前文末尾（选填，取最后 160 字）</span>
+                    <textarea className="minimal-textarea" rows={2} value={cfg.probeTail ?? ''}
+                      placeholder="续写时粘贴上一段已定稿正文" onChange={e => patchCfg('probeTail',e.target.value)} />
+                  </label>
+                </>}
+              </div>
+            )}
             <div className="form-row-probe">
-              <div className="field-group" style={{ flex: 1 }}>
+              <div className="field-group" style={{ flex: 1, minWidth: 0, width: '100%' }}>
                 <label className="field-label" htmlFor="p-sample-prompt">
-                  固定试写题干（留空则不采样）
+                  {probe.mode === 'rewrite' ? '本段剧情初稿' : '固定试写题干'}（留空则不采样）
                 </label>
                 <textarea
                   id="p-sample-prompt"
                   className="minimal-textarea"
-                  rows={3}
+                  rows={4}
                   value={cfg.samplePrompt}
                   onChange={(e) => patchCfg('samplePrompt', e.target.value)}
-                  placeholder={
-                    '自由创作试写直接写题干即可，例如：写深夜大雾中人物推开旧修船棚木门时的动作与对白。\n' +
-                    '若要按方案 A 改写协议试写，请带【待文风改写的剧情逻辑初稿】标签再贴剧情草稿。'
-                  }
+                  placeholder={probe.mode === 'rewrite'
+                    ? '填入当前作品之外的一段剧情，交代人物、行动顺序和本段结束的位置。'
+                    : '写深夜大雾中人物推开旧修船棚木门时的动作与对白。'}
                 />
-                <p className="field-hint" style={{ marginTop: 6 }}>
-                  自由创作题干会自动切换通用小说写作提示词（保留目标文风标签，不套用“禁止增删剧情”改写铁律）；带{' '}
-                  <code>【待文风改写的剧情逻辑初稿】</code> 时才启用方案 A 改写系统提示词。
+                <p className="field-hint">
+                  {probe.mode === 'rewrite'
+                    ? '直接贴一段剧情，也可用旧版初稿标签。只试写方案 A 的首轮改写，完整输入超过 2048 tokens 会跳过并记入日志。'
+                    : probe.mode === 'creative' ? '直接填创作要求。自动模式会根据数据集预览和初稿标签识别改写任务。'
+                    : '直接填写试写题干。'}
                 </p>
               </div>
               <div className="field-group" style={{ width: 150 }}>
@@ -1759,6 +1845,53 @@ export const TrainView: React.FC<TrainViewProps> = ({
                 />
               </div>
             </div>
+            {cfg.samplePrompt.trim() && probe.mode === 'rewrite' && (probe.error
+              ? <p role="alert" className="field-hint">{probe.error}</p>
+              : <details className="probe-preview">
+                  <summary>查看实际改写提示词 · 最多生成 {probe.request.maxTokens} tokens</summary>
+                  {probe.request.messages.map(msg => <div key={msg.role}>
+                    <strong>{msg.role}</strong>
+                    <pre>{msg.content}</pre>
+                  </div>)}
+                </details>)}
+            {cfg.samplePrompt.trim() && probe.mode !== 'legacy' && onlineTrainWorkers.length > 0 &&
+              !onlineTrainWorkers.some(w => w.rewriteProbe) &&
+              <p className="field-hint" role="status">当前节点不支持新版试写模板，任务会等待兼容节点上线。</p>}
+            <label className="field-hint" style={{display:'flex',alignItems:'center',gap:8,minHeight:44}}>
+              <input type="checkbox" checked={!!cfg.pairedProbe}
+                onChange={e => patchCfg('pairedProbe',e.target.checked)} />
+              同种子双试写，比较原始采样与写作参数（LoRA 0.65、DRY 0.8）。每次多生成一篇。
+            </label>
+            {probe.mode === 'rewrite' && <label className="field-hint" style={{display:'flex',alignItems:'center',gap:8,minHeight:44}}>
+              <input type="checkbox" checked={!!cfg.probeSuite} onChange={e=>patchCfg('probeSuite',e.target.checked)} />
+              多题复测 · 导出时用两个种子复测主试写和两道附加题，增加约 5～6 次生成。需填写主试写初稿。
+            </label>}
+            {probe.mode === 'rewrite' && cfg.probeSuite && <>
+              <div className="probe-settings">
+                {['水库续写','隔离舱对白'].map((example,i) => (
+                  <label className="field-group" key={example}>
+                    <span className="field-label">复测题 {i+1} · 留空使用{example}</span>
+                    <textarea className="minimal-textarea" rows={3} value={cfg.probeExtras?.[i] || ''}
+                      onChange={e=>{
+                        const next = [...(cfg.probeExtras || ['',''])];
+                        next[i] = e.target.value;
+                        patchCfg('probeExtras',next);
+                      }}
+                      placeholder="粘贴另一段剧情，可附这道题自己的前文和人称标签。" />
+                  </label>
+                ))}
+              </div>
+              <p className="field-hint">自定题沿用主试写的字数、文风和幕末设置。前文与人称各题独立。</p>
+            </>}
+            {(cfg.trainMethod==='sft_lora'||cfg.trainMethod==='cpt_lora') && <div className="probe-settings">
+              <label className="field-hint"><input type="checkbox" checked={!!cfg.retainSnapshots}
+                onChange={e=>patchCfg('retainSnapshots',e.target.checked)} /> 在训练节点保留最近 3 份阶段 LoRA，独立于最终导出</label>
+              {cfg.retainSnapshots && <label className="field-group">保存间隔（步）
+                <input type="number" min={1} value={cfg.saveSteps} className="minimal-input"
+                  onChange={e=>patchCfg('saveSteps',Math.max(1,Math.floor(Number(e.target.value)||1)))} /></label>}
+            </div>}
+            {(cfg.retainSnapshots || cfg.probeSuite) && !onlineTrainWorkers.some(w=>w.sceneTraining) &&
+              <p className="field-hint" role="status">任务将等待支持多题复测和阶段权重的训练节点。</p>}
           </section>
 
           <div className="train-submit-bar">

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Brand, PageLoading } from './components/Brand';
 import {
   ChartLineUp,
+  Newspaper,
   Database,
   HardDrives,
   Moon,
@@ -12,6 +14,7 @@ import {
 import { AuthView } from './components/AuthView';
 import { DatasetsView } from './components/DatasetsView';
 import { MonitorView } from './components/MonitorView';
+import { UpdatesView } from './components/UpdatesView';
 import { NodesView } from './components/NodesView';
 import { TrainView } from './components/TrainView';
 import { WriteView } from './components/WriteView';
@@ -299,7 +302,7 @@ export default function App() {
         emitLiveEvent({
           type: 'sample',
           runId: msg.runId,
-          item: { step: msg.step, prompt: msg.prompt, output: msg.output, ts: msg.ts },
+          item: { step: msg.step, prompt: msg.prompt, output: msg.output, variant: msg.variant, ts: msg.ts },
         });
       } catch {
         // ignore
@@ -322,11 +325,7 @@ export default function App() {
   };
 
   if (authLoading) {
-    return (
-      <div className="page-loading" style={{ height: '100dvh' }}>
-        <span>Edda</span>
-      </div>
-    );
+    return <PageLoading />;
   }
 
   if (!user) {
@@ -390,11 +389,13 @@ export default function App() {
     navItems.push({ id: 'nodes', label: '节点与权限', icon: <HardDrives size={15} /> });
   }
 
+  navItems.push({ id: 'updates', label: '更新说明', icon: <Newspaper size={15} /> });
+
   return (
     <div className="platform-shell">
       <header className="global-nav">
         <div className="global-nav-left">
-          <span className="brand-name">Edda</span>
+          <Brand />
           <nav className="nav-tabs" aria-label="主导航">
             {navItems.map((item) => (
               <button
@@ -539,6 +540,7 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'updates' && <UpdatesView />}
         {activeTab === 'nodes' && user.role === 'admin' && (
           <NodesView currentUser={user} workers={workers} showToast={showToast} />
         )}

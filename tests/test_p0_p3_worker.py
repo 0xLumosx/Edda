@@ -195,6 +195,16 @@ class TestP1TrainingHardening(unittest.TestCase):
         self.assertIn("故事开头段落", rendered)
         self.assertIn("关键结尾转折", rendered)
 
+    def test_cpt_does_not_pack_across_excluded_prose(self):
+        tok = _WordTokenizer()
+        data = [{"text": "左"*80}, {"text": "右"*90, "gapBefore": True, "chapterStart": True}]
+        ds, _, stats = trainer_engine._build_causal_datasets(data, "text_cpt", "cpt", tok, 512, True, False, 0, 42)
+        self.assertEqual(stats["total_tokens"], 172)
+        self.assertEqual(len(ds), 2)
+        for item in ds:
+            text = tok.decode(item["input_ids"])
+            self.assertFalse("左" in text and "右" in text)
+
     def test_build_causal_datasets_hygiene_dedup_and_post_snap_retention(self):
         tok = _WordTokenizer()
         good_user = "请将下面剧情扩写成小说：主角在雨夜登上旧灯塔检查蓄电池并发现海面远处出现异常光点。"

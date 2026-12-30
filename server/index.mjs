@@ -1,4 +1,9 @@
+import { memoryReviewMessages, verifyMemoryReview } from './memoryReview.mjs';
+import {bookEndpoint} from './bookJobs.mjs';
+import { recoverInterruptedRuns } from './db.mjs';
+import { trainingProbe, rewriteSuite } from '../src/lib/trainingProbe.ts';
 import http from 'node:http';
+import { Worker } from 'node:worker_threads';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -32,7 +37,8 @@ import {
   registerUser,
   loginUser,
 } from './auth.mjs';
-import { ingestDataset, readDatasetRecords } from './datasets.mjs';
+import {proofPreview,publishProof,getEdition} from './proofreading.mjs';
+import { ingestDataset, readDatasetRecords, originalFiles } from './datasets.mjs';
 import {
   callExternalOpenAi,
   clearSynthCheckpoint,
@@ -90,7 +96,10 @@ const PORT = Number(process.env.EDDA_PORT || process.env.PORT || 3880);
 const HOST = process.env.EDDA_HOST || '0.0.0.0';
 const ALLOWED_TRAIN_METHODS = new Set(['sft_lora', 'cpt_lora', 'dpo_lora', 'full_ft']);
 
+recoverInterruptedRuns();
 bootstrapEnvAdminIfNeeded();
+let buildingCorpus = false;
+let scanningPlots = false;
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
@@ -195,6 +204,14 @@ function stripJsonFenceServer(raw) {
   return cleaned;
 }
 
+async function memoryCompletion(messages, config) {
+  const args = { messages, temperature: 0.15, maxTokens: 3000 };
+  if (config.ready) {
+    return callExternalOpenAi({ ...args, baseUrl: config.baseUrl, apiKey: config.apiKey, model: config.model });
+  }
+  return workerHub.runCompletionOnce({ ...args, topP: 0.85, enableThinking: false });
+}
+
 function mapNovelRow(novel) {
   const bundle = novel?.id && novel?.user_id ? getNovelMemoryBundle(novel.id, novel.user_id) : null;
   return {
@@ -231,6 +248,8 @@ function mapChapterRow(row) {
     summary: row.summary || '',
     foreshadowing: row.foreshadowing || '',
     archivedContentLen: Number(row.archived_content_len || 0),
+    archiveState: row.archive_state || 'ready',
+    archivedVersion: Number(row.archived_version || 0),
     thinking: row.thinking,
     modelId: row.model_id,
     modelLabel: row.model_label,
@@ -363,6 +382,60 @@ function resolveTrainingRunSubmission(body, runId) {
     delete cfg.resumeFromAdapterName;
   }
 
+  // A tagged bundle and its parent must share the same immutable work assignment.
+  delete cfg._workPlan;
+  delete cfg._budgetCheck;
+  const preview = selectedRows.flatMap(row => safeParseJson(row.preview_json, []));
+  // Always rebuild on create/edit. Never trust a browser-supplied or stale system message.
+  delete cfg._probe;
+  if (String(cfg.samplePrompt || '').trim()) {
+    const probe = trainingProbe(cfg, preview, selectedRows.every(row => row.format === 'text_cpt'));
+    if (probe.mode === 'rewrite') {
+      if (probe.error) return {errorStatus:400,error:probe.error};
+      if (cfg.probeSuite && cfg.probeExtras!==undefined &&
+          (!Array.isArray(cfg.probeExtras) || cfg.probeExtras.length>2 || cfg.probeExtras.some(s=>typeof s!=='string'))) {
+        return {errorStatus:400,error:'请提供至多两道复测题的剧情初稿'};
+      }
+      try {
+        cfg._probe = {mode:'rewrite', ...probe.request, ...(cfg.probeSuite === true ? {suite:rewriteSuite(cfg)} : {})};
+      } catch (err) {
+        return {errorStatus:400,error:err.message};
+      }
+    } else if (probe.mode === 'creative') {
+      cfg._probe = {mode:'creative'};
+    }
+  }
+  const measured = preview.filter(r=>r.sftBudget);
+  if (measured.length) {
+    if (measured.some(r => r.sftBudget.targetModel !== baseModel)) {
+      return {errorStatus:400,error:'目标底座与提炼分词器不同，请按实际底座重新提炼'};
+    }
+    if (trainMethod !== 'sft_lora' && !(trainMethod === 'full_ft' && cfg.trainMode !== 'cpt')) {
+      return {errorStatus:400,error:'反向提炼的消息只能用于 SFT'};
+    }
+    cfg._budgetCheck = true;
+  }
+  const metadata = selectedRows.map(row => safeParseJson(row.preview_json, [])[0]?.edda);
+  if (metadata.some(Boolean)) {
+    const first = metadata[0];
+    if (!first || metadata.some(m => !m || m.plan !== first.plan || m.stage !== first.stage)) {
+      return {errorStatus:400, error:'隔离数据不能混合不同划分、不同阶段或普通数据集'};
+    }
+    const groupedBudget = metadata.map(m=>m.measured).filter(Boolean);
+    if (groupedBudget.some(m=>m.targetModel!==baseModel || m.maxTokens>Number(cfg.cutoffLen || 4096))) {
+      return {errorStatus:400,error:'所选模型或序列上限与分组中的提炼样本不匹配，请按目标配置重新提炼或提高上限'};
+    }
+    const method = {cpt:'cpt_lora',sft:'sft_lora',long:'sft_lora',dpo:'dpo_lora'}[first.stage];
+    if (trainMethod !== method) return {errorStatus:400,error:'该作品分组应选择 ' + method};
+    if (resumeAdapterId) {
+      const parent = db.prepare('SELECT r.config_json FROM training_runs r JOIN lora_adapters a ON a.run_id=r.id WHERE a.id=?').get(resumeAdapterId);
+      if (safeParseJson(parent?.config_json || '{}', {})._workPlan?.plan !== first.plan) {
+        return {errorStatus:400,error:'父权重没有相同的作品划分，验证集可能泄漏。请从底座或同组权重开始'};
+      }
+    }
+    if (first.measured) cfg._budgetCheck = true;
+    cfg._workPlan = {plan:first.plan,stage:first.stage,works:first.works};
+  }
   cfg._source = {
     mode: datasetTag || rawIds.length > 1 ? 'tag' : 'single',
     datasetTag: datasetTag || '',
@@ -473,6 +546,11 @@ function mapDatasetRow(r, currentUserId) {
     totalChars: r.total_chars,
     avgChars: r.avg_chars,
     preview: safeParseJson(r.preview_json || '[]', []),
+    originals: r.user_id===currentUserId ? originalFiles(r.file_path) : [],
+    proofRevision: db.prepare('SELECT revision FROM proof_editions WHERE cpt_id=? OR sft_id=? OR training_id=? OR clean_cpt_id=?').get(r.id,r.id,r.id,r.id)?.revision,
+    plotSummary: r.format==='messages' ? safeParseJson(
+      db.prepare('SELECT summary_json FROM plot_imports WHERE dataset_id=?').get(r.id)?.summary_json || 'null',null
+    ) : null,
     tags: safeParseJson(r.tags_json || '[]', []),
     createdAt: r.created_at,
   };
@@ -1217,7 +1295,7 @@ const server = http.createServer(async (req, res) => {
         if (!novel) return sendJson(res, 404, { error: '作品不存在' });
         const body = await readJsonBody(req);
         const chapters = db
-          .prepare('SELECT id, number, title, content, summary, foreshadowing FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
+          .prepare('SELECT id, number, title, content, summary, foreshadowing, archive_state, archived_version, content_version FROM chapters WHERE novel_id = ? AND user_id = ? ORDER BY number ASC')
           .all(novel.id, user.id);
 
         const compiled = await compileSceneContext({
@@ -1227,6 +1305,7 @@ const server = http.createServer(async (req, res) => {
           currentChapterNumber: Number(body.currentChapterNumber || 1),
           scenePrompt: String(body.scenePrompt || body.prompt || ''),
           currentChapterContent: String(body.currentChapterContent || ''),
+          fromChapterStart: body.fromChapterStart === true,
           budgetChars: Number(body.budgetChars || 2200),
           enableRetrieval: body.enableRetrieval !== false,
           maxSnippets: Math.max(1, Math.min(6, Number(body.maxSnippets || 3))),
@@ -1277,43 +1356,29 @@ const server = http.createServer(async (req, res) => {
           .prepare('SELECT * FROM chapters WHERE id = ? AND novel_id = ? AND user_id = ?')
           .get(String(body.chapterId || ''), novel.id, user.id);
         if (!ch) return sendJson(res, 404, { error: '章节不存在' });
-        if (typeof body.content === 'string' && body.content.trim()) {
-          ch.content = body.content;
+        if (body.automatic && ch.archive_state !== 'ready') {
+          return sendJson(res, 409, {error:'未完成或待复核的章节不能自动归档', code:'ARCHIVE_HELD'});
+        }
+        if (typeof body.content === 'string' && body.content !== ch.content) {
+          return sendJson(res, 409, {error:'正文与已保存的版本不一致，请保存后再抽取', code:'CONTENT_VERSION_CONFLICT'});
         }
         if (!String(ch.content || '').trim()) {
           return sendJson(res, 400, { error: '章节正文为空，无法抽取记忆增量' });
         }
 
         const memoryBundle = getNovelMemoryBundle(novel.id, user.id);
-        const messages = buildMemoryDiffExtractionMessages({ novel, chapter: ch, memoryBundle });
+        const chapters = db.prepare('SELECT number,archive_state,archived_version,content_version FROM chapters WHERE novel_id=? AND user_id=? AND number<?')
+          .all(novel.id,user.id,ch.number);
+        const messages = buildMemoryDiffExtractionMessages({ novel, chapter: ch, memoryBundle, chapters });
 
         const brainCfg = getEditorBrainConfigForServer();
-        let rawContent = '';
-        let usedProvider = 'worker';
-        let usedModel = DEFAULT_BASE_MODEL;
-        if (brainCfg.ready) {
-          rawContent = await callExternalOpenAi({
-            baseUrl: brainCfg.baseUrl,
-            apiKey: brainCfg.apiKey,
-            model: brainCfg.model,
-            messages,
-            temperature: 0.15,
-            maxTokens: 1600,
-          });
-          usedProvider = 'editor_api';
-          usedModel = brainCfg.model;
-        } else {
-          rawContent = await workerHub.runCompletionOnce({
-            messages,
-            temperature: 0.15,
-            topP: 0.85,
-            maxTokens: 1600,
-            enableThinking: false,
-          });
-          usedModel = workerHub.pickInferenceWorker()?.baseModel || DEFAULT_BASE_MODEL;
-        }
-
+        const rawContent = await memoryCompletion(messages, brainCfg);
+        const usedProvider = brainCfg.ready ? 'editor_api' : 'worker';
+        const usedModel = brainCfg.ready ? brainCfg.model : (workerHub.pickInferenceWorker()?.baseModel || DEFAULT_BASE_MODEL);
         const parsed = JSON.parse(stripJsonFenceServer(rawContent));
+        if (typeof parsed?.summary !== 'string' || !parsed.summary.trim()) {
+          return sendJson(res,502,{error:'编辑脑未返回章节摘要，原记忆已保留。请重新提炼。'});
+        }
         return sendJson(res, 200, {
           ok: true,
           chapterId: ch.id,
@@ -1335,7 +1400,7 @@ const server = http.createServer(async (req, res) => {
 
       const applyDiffMatch = pathname.match(/^\/api\/novels\/([^/]+)\/apply-memory-diff$/);
       if (applyDiffMatch && method === 'POST') {
-        const novel = db
+        let novel = db
           .prepare('SELECT * FROM novels WHERE id = ? AND user_id = ?')
           .get(applyDiffMatch[1], user.id);
         if (!novel) return sendJson(res, 404, { error: '作品不存在' });
@@ -1345,6 +1410,9 @@ const server = http.createServer(async (req, res) => {
           .get(String(body.chapterId || ''), novel.id, user.id);
         if (!ch) return sendJson(res, 404, { error: '章节不存在' });
 
+        if (body.automatic && ch.archive_state !== 'ready') {
+          return sendJson(res, 409, {error:'章节状态已变化，已跳过自动归档', code:'ARCHIVE_HELD'});
+        }
         if (body.expectedContentVersion !== undefined && body.expectedContentVersion !== null) {
           const expectedVer = Number(body.expectedContentVersion);
           const currentVer = Number(ch.content_version || 1);
@@ -1358,11 +1426,44 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
+        let diff = body.diff || {}, corrections = [];
+        if (body.automatic) {
+          if (body.expectedContentVersion !== Number(ch.content_version || 1)) {
+            return sendJson(res,409,{error:'自动归档需与已保存的版本一致',code:'CONTENT_VERSION_CONFLICT'});
+          }
+          const config = getEditorBrainConfigForServer();
+          const provider = config.ready ? 'editor_api' : 'worker';
+          const model = config.ready ? config.model : (workerHub.pickInferenceWorker()?.baseModel || DEFAULT_BASE_MODEL);
+          let issues;
+          if (body.provider !== provider || body.model !== model) {
+            issues = ['提炼后编辑模型已切换，未向新模型发送内容。'];
+          } else if (String(ch.content || '').length > 12000) {
+            issues = ['正文超出当前单次归档范围，未自动写入节选的记忆。'];
+          } else {
+            try {
+              const raw = await memoryCompletion(memoryReviewMessages(ch,diff),config);
+              ({diff,issues,corrections}=verifyMemoryReview(ch,diff,JSON.parse(stripJsonFenceServer(raw))));
+            } catch {
+              issues = ['未获得完整的逐项复核结果。'];
+            }
+          }
+          // While the model was reading, this or another chapter could have
+          // changed. Check the chapter again and update the latest novel row.
+          const latest = db.prepare('SELECT content_version,archive_state,number FROM chapters WHERE id=? AND novel_id=? AND user_id=?')
+            .get(ch.id,novel.id,user.id);
+          if (!latest || latest.content_version !== ch.content_version || latest.number !== ch.number || latest.archive_state !== 'ready') {
+            return sendJson(res,409,{error:'归档期间章节已修改',code:'CONTENT_VERSION_CONFLICT'});
+          }
+          if (issues.length) {
+            return sendJson(res,200,{ok:true,held:true,diff,issues,corrections});
+          }
+          novel = db.prepare('SELECT * FROM novels WHERE id=? AND user_id=?').get(novel.id,user.id);
+        }
         const applied = applyMemoryDiffToNovel({
           novel,
           chapter: ch,
           userId: user.id,
-          diff: body.diff || {},
+          diff,
         });
         const charNames = (applied.characterCards || [])
           .map((c) => String(c?.name || '').trim())
@@ -1378,6 +1479,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           ok: true,
           chapter: mapChapterRow(updatedChapter),
+          corrections,
           characterCards: applied.characterCards,
           foreshadowingItems: applied.foreshadowingItems,
           roadmap: applied.roadmap,
@@ -1429,15 +1531,21 @@ const server = http.createServer(async (req, res) => {
           .get(chapMatch[1], user.id);
         if (!existing) return sendJson(res, 404, { error: '章节不存在' });
 
+        if (body.archiveState !== undefined && !['draft','review','ready'].includes(body.archiveState)) {
+          return sendJson(res, 400, {error:'章节归档状态无效'});
+        }
+        const nextArchiveState = body.archiveState ?? existing.archive_state;
         const nextContent = String(body.content ?? existing.content);
         const contentChanged = typeof body.content === 'string' && nextContent !== existing.content;
         const nextContentVersion = contentChanged
           ? Number(existing.content_version || 1) + 1
           : Number(existing.content_version || 1);
 
+        const archivedVersion = Number(existing.archived_version || 0) ||
+          (contentChanged && existing.archived_content_len ? Number(existing.content_version || 1) : 0);
         db.prepare(
           `UPDATE chapters
-           SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, archived_content_len = ?, thinking = ?,
+           SET title = ?, prompt = ?, content = ?, summary = ?, foreshadowing = ?, archive_state = ?, archived_version = ?, thinking = ?,
                model_id = ?, model_label = ?, style_id = ?, style_label = ?, target_words = ?,
                thinking_enabled = ?, tokens_per_sec = ?, duration_sec = ?, snapshots_json = ?, content_version = ?, updated_at = ?
            WHERE id = ? AND user_id = ?`
@@ -1447,9 +1555,8 @@ const server = http.createServer(async (req, res) => {
           nextContent,
           String(body.summary ?? existing.summary ?? ''),
           String(body.foreshadowing ?? existing.foreshadowing ?? ''),
-          body.archivedContentLen !== undefined
-            ? Number(body.archivedContentLen)
-            : Number(existing.archived_content_len || 0),
+          nextArchiveState,
+          archivedVersion,
           String(body.thinking ?? existing.thinking),
           String(body.modelId ?? existing.model_id),
           String(body.modelLabel ?? existing.model_label),
@@ -1470,7 +1577,7 @@ const server = http.createServer(async (req, res) => {
           user.id
         );
         // Keep L3 memory chunk index fresh in background whenever prose content changes (CAS-protected by contentVersion)
-        if (contentChanged) {
+        if (nextArchiveState === 'ready' && (contentChanged || existing.archive_state !== 'ready')) {
           const parentNovel = db
             .prepare('SELECT id, character_cards_json FROM novels WHERE id = ? AND user_id = ?')
             .get(existing.novel_id, user.id);
@@ -1492,7 +1599,7 @@ const server = http.createServer(async (req, res) => {
             }).catch(() => {});
           }
         }
-        return sendJson(res, 200, { ok: true, contentVersion: nextContentVersion });
+        return sendJson(res, 200, { ok: true, contentVersion: nextContentVersion, archivedVersion });
       }
 
       if (chapMatch && method === 'DELETE') {
@@ -1560,6 +1667,7 @@ const server = http.createServer(async (req, res) => {
           req,
           res,
           modelId: requestedModel,
+          seed: Number.isSafeInteger(body.seed) && body.seed >= 0 && body.seed <= 2147483647 ? body.seed : null,
           adapterInfo: adapterInfo || null,
           messages: Array.isArray(body.messages) ? body.messages : [],
           temperature: typeof body.temperature === 'number' ? body.temperature : 0.78,
@@ -1577,6 +1685,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       // ───────── Shared Team Datasets (Public Read/Train, Owner/Admin Delete) ─────────
+      if (pathname === '/api/book-jobs' || pathname.startsWith('/api/book-jobs/')) {
+        return await bookEndpoint({pathname,method,req,res,user,readJsonBody,sendJson,workerHub});
+      }
+
       if (pathname === '/api/datasets' && method === 'GET') {
         const rows = db
           .prepare(
@@ -1591,9 +1703,55 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      if (pathname === '/api/datasets/work-corpus' && method === 'POST') {
+        const {ids} = await readJsonBody(req, 64000);
+        if (!Array.isArray(ids) || ids.length < 2 || ids.length > 200 || !ids.every(id => typeof id === 'string')) {
+          return sendJson(res,400,{error:'请选择至少三部独立作品，最多 200 份数据集'});
+        }
+        const inputs = [...new Set(ids)].map(id =>
+          db.prepare('SELECT id,name,format,file_path,preview_json FROM datasets WHERE id=?').get(id));
+        if (inputs.some(row => !row || !['text_cpt','messages','dpo_preference'].includes(row.format) ||
+            safeParseJson(row.preview_json, [])[0]?.edda)) {
+          return sendJson(res,400,{error:'请选择未分组的原文和对应的 Messages 或偏好样本'});
+        }
+        if (buildingCorpus) return sendJson(res,409,{error:'已有作品正在分组，请在完成后重试'});
+        buildingCorpus = true;
+        try {
+          const result = await new Promise((resolve,reject) => {
+            const worker = new Worker(new URL('./workBuilder.mjs', import.meta.url), {
+              workerData:{userId:user.id,inputs:inputs.map(({preview_json,...r}) => r)},
+            });
+            worker.once('message', resolve);
+            worker.once('error', reject);
+            worker.once('exit', code => reject(new Error('作品分组进程未返回结果 ' + code)));
+          });
+          const now = Date.now();
+          const {saved, ...summary} = result;
+          try {
+            db.exec('BEGIN IMMEDIATE');
+            const insert = db.prepare('INSERT INTO datasets (id,user_id,name,filename,format,file_path,sample_count,total_chars,avg_chars,preview_json,tags_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
+            for (const d of saved) insert.run(d.id,user.id,d.name,d.filename,d.format,d.filePath,d.sampleCount,
+              d.totalChars,d.avgChars,JSON.stringify(d.preview),JSON.stringify(d.tags),now);
+            db.exec('COMMIT');
+          } catch (error) {
+            if (db.isTransaction) db.exec('ROLLBACK');
+            for (const d of saved) fs.rmSync(d.filePath,{force:true});
+            throw error;
+          }
+          const datasetIds = saved.map(d => d.id);
+          workerHub.broadcastToAll('datasets_changed', {action:'created',datasetIds,ownerName:user.displayName,ts:now});
+          return sendJson(res,200,{...summary,stages:saved.map(d => d.name),datasetIds});
+        } catch (err) {
+          return sendJson(res,400,{error:err.message});
+        } finally {
+          buildingCorpus = false;
+        }
+      }
+
       if (pathname === '/api/datasets' && method === 'POST') {
-        const body = await readJsonBody(req, 50 * 1024 * 1024);
+        const body = await readJsonBody(req, 125 * 1024 * 1024);
         const result = ingestDataset({
+          originals: body.originals,
           userId: user.id,
           name: body.name,
           filename: body.filename,
@@ -1640,11 +1798,51 @@ const server = http.createServer(async (req, res) => {
             totalChars: result.totalChars,
             avgChars: result.avgChars,
             preview: result.preview,
+            originals: result.originals,
             tags: result.tags || [],
             createdAt: now,
           },
           cleaningStats: result.cleaningStats || null,
         });
+      }
+
+      const original = pathname.match(/^\/api\/datasets\/([^/]+)\/original\/(\d+)$/);
+      if (original && method==='GET') {
+        const row=db.prepare('SELECT user_id,file_path FROM datasets WHERE id=?').get(original[1]);
+        if (!row || (row.user_id!==user.id && user.role!=='admin')) return sendJson(res,403,{error:'仅上传者和管理员可取回清洗前的原件'});
+        const index=Number(original[2]);
+        const item=originalFiles(row.file_path)[index];
+        if (!item) return sendJson(res,404,{error:'没有存档原件'});
+        const data=fs.readFileSync(row.file_path+'.originals/'+index);
+        if (crypto.createHash('sha256').update(data).digest('hex')!==item.sha256) throw Error('存档原件校验失败');
+        res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
+          'Content-Disposition':"attachment; filename=original.txt; filename*=UTF-8''"+encodeURIComponent(item.name)});
+        return res.end(data);
+      }
+
+      const proof=pathname.match(/^\/api\/datasets\/([^/]+)\/proof$/);
+      if (proof && method==='GET') {
+        const edition=getEdition(proof[1]);
+        if (!edition) return sendJson(res,404,{error:'该数据集没有校订记录'});
+        return sendJson(res,200,edition);
+      }
+      if (proof && method==='POST') {
+        const body=await readJsonBody(req,8*1024*1024);
+        if (scanningPlots || activeSynthJobs.has(proof[1]) || activeSynthJobs.has(body.sftId))
+          return sendJson(res,409,{error:'请等待当前校订或剧情任务完成'});
+        scanningPlots=true;
+        try {
+          if (body.preview===true) return sendJson(res,200,proofPreview(proof[1],body.sftId));
+          const report=await publishProof({...body,sourceId:proof[1]},{
+            userId:user.id, runWorkerCompletion:messages=>workerHub.runCompletionOnce({
+              messages,temperature:0.3,maxTokens:3072,enableThinking:false,
+            }),
+          });
+          if (!report.existing) workerHub.broadcastToAll('datasets_changed',{action:'created',
+            datasetIds:report.datasetIds,ownerName:user.displayName,ts:Date.now()});
+          return sendJson(res,200,report);
+        } catch (e) {return sendJson(res,400,{error:e.message});}
+        finally {scanningPlots=false;}
       }
 
       const dsContentMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/content$/);
@@ -1726,6 +1924,22 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      const scan = pathname.match(/^\/api\/datasets\/([^/]+)\/plot-scan$/);
+      if (scan && method==='POST') {
+        if (scanningPlots || activeSynthJobs.has(scan[1])) return sendJson(res,409,{error:'请等待当前剧情检查或提炼完成'});
+        scanningPlots=true;
+        try {
+          const [result] = await new Promise((resolve,reject)=>{
+            const worker = new Worker(new URL('./plotScanWorker.mjs',import.meta.url),{workerData:{ids:[scan[1]]}});
+            worker.once('error',reject);
+            worker.once('exit',()=>reject(new Error('剧情检查未返回结果')));
+            worker.once('message',resolve);
+          });
+          if (!result) return sendJson(res,400,{error:'请从未分组的 Messages 数据集迁移'});
+          return sendJson(res,200,result);
+        } finally {scanningPlots=false;}
+      }
+
       const dsSynthStopMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-stop$/);
       if (dsSynthStopMatch && method === 'POST') {
         const job = activeSynthJobs.get(dsSynthStopMatch[1]);
@@ -1740,11 +1954,19 @@ const server = http.createServer(async (req, res) => {
       if (dsSynthMatch && method === 'POST') {
         const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(dsSynthMatch[1]);
         if (!row) return sendJson(res, 404, { error: '源数据集不存在' });
+        if (safeParseJson(row.preview_json, [])[0]?.edda) {
+          return sendJson(res,400,{error:'请从未分组的原始作品提炼，再与原文一起按作品构建训练集'});
+        }
         if (activeSynthJobs.has(row.id)) {
           return sendJson(res, 409, { error: '该数据集正在后台提炼中，请等待完成或先手动停止' });
         }
         const body = await readJsonBody(req);
 
+        const migrate = body.migrate === true;
+        const repair = body.repair === true;
+        if (migrate !== (row.format==='messages') || !['messages','text_cpt'].includes(row.format)) {
+          return sendJson(res,400,{error:'原文用于提炼，Messages 用于迁移与重建'});
+        }
         const reqProvider =
           body.provider === 'external'
             ? 'external'
@@ -1752,7 +1974,7 @@ const server = http.createServer(async (req, res) => {
               ? 'editor_api'
               : 'worker';
         let effectiveExternal = body.externalConfig || null;
-        if (reqProvider === 'editor_api') {
+        if (reqProvider === 'editor_api' && (!migrate || repair)) {
           const brainCfg = getEditorBrainConfigForServer();
           if (!brainCfg.ready) {
             return sendJson(res, 400, {
@@ -1807,9 +2029,11 @@ const server = http.createServer(async (req, res) => {
         try {
           let lastBroadcastAt = 0;
           const result = await synthesizeMemoryAlignedSft({
-            datasetRow: row,
+            datasetRow: row, migrate, repair,
             userId: user.id,
             outputName: body.outputName,
+            targetModel: body.targetModel || DEFAULT_BASE_MODEL,
+            cutoffLen: body.cutoffLen ?? 1800,
             bookTheme: body.bookTheme,
             styleHint: body.styleHint,
             synthMode: body.synthMode === 'outline_prose' ? 'outline_prose' : 'style_rewrite',
@@ -1959,6 +2183,7 @@ const server = http.createServer(async (req, res) => {
           if (existing.file_path && fs.existsSync(existing.file_path)) {
             try {
               fs.unlinkSync(existing.file_path);
+              fs.rmSync(existing.file_path+'.originals',{recursive:true,force:true});
             } catch {
               // ignore unlink error
             }
@@ -2045,6 +2270,7 @@ const server = http.createServer(async (req, res) => {
         if (existing.file_path && fs.existsSync(existing.file_path)) {
           try {
             fs.unlinkSync(existing.file_path);
+            fs.rmSync(existing.file_path+'.originals',{recursive:true,force:true});
           } catch {
             // ignore unlink error
           }
@@ -2298,7 +2524,7 @@ const server = http.createServer(async (req, res) => {
           )
           .all(row.id);
         const samples = db
-          .prepare('SELECT step, prompt, output, created_at FROM training_samples WHERE run_id = ? ORDER BY step ASC, id ASC')
+          .prepare('SELECT step, prompt, output, variant, created_at FROM training_samples WHERE run_id = ? ORDER BY step ASC, id ASC')
           .all(row.id);
         const logs = db
           .prepare('SELECT line, created_at FROM training_logs WHERE run_id = ? ORDER BY id DESC LIMIT 500')
@@ -2327,6 +2553,7 @@ const server = http.createServer(async (req, res) => {
             step: s.step,
             prompt: s.prompt,
             output: s.output,
+            variant: s.variant,
             ts: s.created_at,
           })),
           logs: logs.map((l) => ({ line: l.line, ts: l.created_at })),

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { PageLoading } from './Brand';
 import {
   ArrowsClockwise,
   Brain,
@@ -282,11 +283,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, show
   };
 
   if (loading || !overview) {
-    return (
-      <div className="page-loading">
-        <span>正在加载节点与权限配置…</span>
-      </div>
-    );
+    return <PageLoading label="正在加载节点与权限配置…" />;
   }
 
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

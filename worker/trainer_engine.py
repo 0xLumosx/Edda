@@ -2,7 +2,7 @@
 Edda Pluggable Post-Training Engine — Strategy-based training framework supporting:
 - sft_lora (default): Supervised Fine-Tuning with LoRA / QLoRA
 - cpt_lora: Continual Pretraining on raw novel prose with LoRA / QLoRA
-- dpo_lora: Direct Preference Optimization (DPO) LoRA using adapter-disabled reference pass (zero duplicate model VRAM)
+- dpo_lora: Direct Preference Optimization (DPO) LoRA using the frozen initial policy as reference
 - full_ft: Full-parameter SFT or CPT fine-tuning exporting a complete HF checkpoint
 
 Extensible via @register_training_strategy("name") for future methods (e.g., GRPO / ORPO).
@@ -378,7 +378,7 @@ class DpoCollator:
             [f["rejected_attention_mask"] for f in features],
             [f["rejected_labels"] for f in features],
         )
-        return {
+        batch = {
             "chosen_input_ids": c_ids,
             "chosen_attention_mask": c_mask,
             "chosen_labels": c_lbl,
@@ -386,6 +386,9 @@ class DpoCollator:
             "rejected_attention_mask": r_mask,
             "rejected_labels": r_lbl,
         }
+        if "reference_margin" in features[0]:
+            batch["reference_margin"] = torch.tensor([r["reference_margin"] for r in features], dtype=torch.float32)
+        return batch
 
 
 def _resolve_causal_backbone_and_head(model):
@@ -562,9 +565,42 @@ def _chunked_sequence_logps(
     return total_lp
 
 
+def _cache_reference_margins(model, datasets, collator, should_stop, log):
+    """Cache two initial-policy scores per pair as a single FP32 margin before the first update."""
+    was_training = model.training
+    model.eval()
+    count = 0
+    try:
+        with torch.no_grad():
+            for ds in datasets:
+                if ds is None:
+                    continue
+                for item in ds.items:
+                    if should_stop():
+                        return False
+                    batch = collator([item])
+                    scores = []
+                    for side in ("chosen", "rejected"):
+                        scores.append(_chunked_sequence_logps(
+                            model, *[batch[side + "_" + k].to(model.device)
+                                     for k in ("input_ids", "attention_mask", "labels")]
+                        ).item())
+                    margin = scores[0] - scores[1]
+                    if not math.isfinite(margin):
+                        raise ValueError("偏好参考分数异常，请检查权重和训练精度")
+                    item["reference_margin"] = margin
+                    count += 1
+                    if count % 50 == 0:
+                        log(f"[DPO] 已计算 {count} 对初始策略分差")
+    finally:
+        model.train(was_training)
+    log(f"[DPO] 已冻结实际初始权重的参考分差，共 {count} 对。使用长度归一化 logp 和 chosen NLL。")
+    return True
+
+
 class DpoLoraTrainer(Trainer):
     """
-    Lightweight native DPO Trainer reusing frozen base weights via disable_adapter().
+    Length-normalized preference loss against the cached initial policy (including parent LoRA).
     Fixes transformers 4.46+/5.x gradient-accumulation scaling by disabling model_accepts_loss_kwargs,
     uses chunked length-normalized logps (safe for long Chinese novel paragraphs), and adds a light
     RPO/NLL anchor on chosen responses to prevent fluency collapse.
@@ -574,9 +610,20 @@ class DpoLoraTrainer(Trainer):
         super().__init__(*args, **kwargs)
         self.dpo_beta = float(dpo_beta)
         self.rpo_alpha = float(rpo_alpha)
+        self._preference_deltas = []
         # Critical: Trainer must divide loss by gradient_accumulation_steps instead of assuming
         # compute_loss normalized over num_items_in_batch across the full accumulation window.
         self.model_accepts_loss_kwargs = False
+
+    def evaluate(self, *args, **kwargs):
+        self._preference_deltas.clear()
+        metrics = super().evaluate(*args, **kwargs)
+        gains = self._preference_deltas
+        if gains:
+            metrics["eval_preference_delta"] = sum(gains) / len(gains)
+            metrics["eval_preference_improved"] = sum(x > 0 for x in gains) / len(gains)
+            self.log({k: v for k, v in metrics.items() if k.startswith("eval_preference_")})
+        return metrics
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         pi_chosen = _chunked_sequence_logps(
@@ -594,28 +641,13 @@ class DpoLoraTrainer(Trainer):
             average_log_prob=True,
         )
 
-        unwrapped = model.module if hasattr(model, "module") else model
-        with torch.no_grad(), unwrapped.disable_adapter():
-            ref_chosen = _chunked_sequence_logps(
-                unwrapped,
-                inputs["chosen_input_ids"],
-                inputs["chosen_attention_mask"],
-                inputs["chosen_labels"],
-                average_log_prob=True,
-            )
-            ref_rejected = _chunked_sequence_logps(
-                unwrapped,
-                inputs["rejected_input_ids"],
-                inputs["rejected_attention_mask"],
-                inputs["rejected_labels"],
-                average_log_prob=True,
-            )
-
-        logits_diff = (pi_chosen - pi_rejected) - (ref_chosen - ref_rejected)
+        logits_diff = (pi_chosen - pi_rejected) - inputs["reference_margin"].to(pi_chosen.device)
         dpo_loss = -F.logsigmoid(self.dpo_beta * logits_diff).mean()
         # Light NLL anchor on chosen keeps literary fluency intact while pushing down rejected loops
         nll_loss = -pi_chosen.mean()
         loss = dpo_loss + self.rpo_alpha * nll_loss
+        if not model.training:
+            self._preference_deltas.extend(logits_diff.detach().float().cpu().reshape(-1).tolist())
         return (loss, {"loss": loss}) if return_outputs else loss
 
 
@@ -782,6 +814,9 @@ def _compute_io_4gram_overlap(user_text: str, assistant_text: str) -> Optional[f
 
 
 def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[str], None]) -> None:
+    for key in ("budget_verified", "dropped_incomplete", "dropped_pairs", "task_tokens"):
+        if stats.get(key):
+            log(f"[Dataset] {key}={stats[key]}")
     if stats.get("mode") == "cpt_packed":
         log(
             f"[Dataset] CPT Packing 统计 (cutoff_len={cutoff_len}): "
@@ -928,7 +963,21 @@ def _build_causal_datasets(
         if packing:
             all_ids: List[int] = []
             raw_docs = 0
+            total_tokens = 0
+
+            def flush_block():
+                nonlocal total_tokens
+                total_tokens += len(all_ids)
+                for i in range(0, len(all_ids), cutoff_len):
+                    chunk = all_ids[i : i + cutoff_len]
+                    if len(chunk) >= 16:
+                        encoded.append({"input_ids": chunk, "attention_mask": [1] * len(chunk), "labels": list(chunk)})
+                all_ids.clear()
+
             for rec in records:
+                # An EOS does not block causal attention across a removed sentence.
+                if rec.get("gapBefore"):
+                    flush_block()
                 txt = _extract_cpt_text(rec)
                 if not txt:
                     continue
@@ -938,15 +987,12 @@ def _build_causal_datasets(
                     all_ids.extend(ids)
                     if primary_eos is not None:
                         all_ids.append(primary_eos)
-            for i in range(0, len(all_ids), cutoff_len):
-                chunk = all_ids[i : i + cutoff_len]
-                if len(chunk) >= 16:
-                    encoded.append({"input_ids": chunk, "attention_mask": [1] * len(chunk), "labels": list(chunk)})
+            flush_block()
             stats = {
                 "mode": "cpt_packed",
                 "raw_docs": raw_docs,
                 "packed_blocks": len(encoded),
-                "total_tokens": len(all_ids),
+                "total_tokens": total_tokens,
                 "total_checked": raw_docs,
                 "truncated_count": 0,
                 "eos_preserved_on_trunc": 0,
@@ -1050,6 +1096,16 @@ def _build_causal_datasets(
                 if shifted:
                     stats["prefix_realigned_count"] += 1
 
+            measured = rec.get("sftBudget")
+            if measured:
+                digest = hashlib.sha256(",".join(map(str, raw_ids)).encode()).hexdigest()
+                if (not prompt_msgs or shifted or measured.get("tokenHash") != digest
+                        or measured.get("promptTokens") != prompt_len or measured.get("tokens") != len(raw_ids)
+                        or measured.get("thinking") != effective_sample_thinking):
+                    raise ValueError("提炼与训练的模板、前缀或分词结果不同，请使用当前底座重新提炼")
+                if len(raw_ids) > cutoff_len:
+                    raise ValueError(f"完整提炼样本为 {len(raw_ids)} tokens，超过训练 cutoff_len={cutoff_len}。请重新提炼或提高上限，禁止截断正文")
+                stats["budget_verified"] = stats.get("budget_verified", 0) + 1
             stats["total_checked"] += 1
             stats["raw_lengths"].append(len(raw_ids))
 
@@ -1070,6 +1126,11 @@ def _build_causal_datasets(
             # Check retained assistant token ratio AFTER sentence-boundary rollback (_snap_truncated_body)
             # so samples losing >15% of their target prose never teach premature EOS.
             kept_asst_tokens = max(0, len(full_ids) - prompt_len)
+            if was_trunc and measured:
+                raise ValueError("提炼样本缺少完整结束标记，已拒绝截断")
+            if was_trunc and rec.get("edda"):
+                stats["dropped_incomplete"] = stats.get("dropped_incomplete", 0) + 1
+                continue
             if was_trunc and prompt_msgs and kept_asst_tokens < int(orig_asst_tokens * 0.85):
                 stats["dropped_severe_truncation"] += 1
                 continue
@@ -1078,6 +1139,9 @@ def _build_causal_datasets(
                 if eos_ok and full_ids:
                     stats["eos_preserved_on_trunc"] += 1
 
+            task = (rec.get("edda") or {}).get("task", "legacy")
+            totals = stats.setdefault("task_tokens", {})
+            totals[task] = totals.get(task, 0) + len(full_ids) - prompt_len
             labels = [-100] * prompt_len + full_ids[prompt_len:] if prompt_msgs else list(full_ids)
             encoded.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
 
@@ -1147,7 +1211,7 @@ def _build_dpo_datasets(
         stats["total_checked"] += 1
         stats["raw_lengths"].append(max(len(c_raw_ids), len(r_raw_ids)))
 
-        c_ids, c_trunc, c_eos = _fit_sequence_with_eos(
+        c_ids, c_trunc, _ = _fit_sequence_with_eos(
             raw_ids=c_raw_ids,
             cutoff_len=cutoff_len,
             min_body_len=prompt_len + 4,
@@ -1156,7 +1220,7 @@ def _build_dpo_datasets(
             stop_ids=stop_ids,
             preserve_chat_suffix=True,
         )
-        r_ids, r_trunc, r_eos = _fit_sequence_with_eos(
+        r_ids, r_trunc, _ = _fit_sequence_with_eos(
             raw_ids=r_raw_ids,
             cutoff_len=cutoff_len,
             min_body_len=prompt_len + 4,
@@ -1165,10 +1229,10 @@ def _build_dpo_datasets(
             stop_ids=stop_ids,
             preserve_chat_suffix=True,
         )
-        if c_trunc or r_trunc:
-            stats["truncated_count"] += 1
-            if c_ids and r_ids and (not c_trunc or c_eos) and (not r_trunc or r_eos):
-                stats["eos_preserved_on_trunc"] += 1
+        if c_trunc or r_trunc or c_ids == r_ids:
+            # A pair may differ only in its ending. Never train on a clipped preference.
+            stats["dropped_pairs"] = stats.get("dropped_pairs", 0) + 1
+            continue
 
         if not c_ids or not r_ids or len(c_ids) < 8 or len(r_ids) < 8 or prompt_len >= min(len(c_ids), len(r_ids)) - 2:
             stats["dropped_prompt_too_long"] += 1
@@ -1358,6 +1422,32 @@ def _budget_probe_user_prompt(tokenizer, system_text: str, user_text: str, max_p
     )
 
 
+def _probe_loop(text):
+    """Require a run, not a single repeated expression or an isolated quoted term."""
+    last, end, run = "", 0, 0
+    for match in re.finditer(r'[“「"]([^”」"\n]{1,100})[”」"]', text):
+        value = re.sub(r"\W", "", match[1])
+        run = run + 1 if value and value == last and len(re.sub(r"\W", "", text[end:match.start()])) <= 12 else 1
+        if run >= 4:
+            return "相同引语连续重复"
+        last, end = value, match.end()
+    last, run = "", 0
+    for line in re.split(r'[。！？!?；;\n]+', text):
+        words = re.sub(r"\W", "", line)
+        if words:
+            start = words[:6] if len(words) >= 10 else ""
+            run = run + 1 if start and start == last else 1
+            if run >= 5:
+                return "相同句式连续重复"
+            last = start
+    clean = re.sub(r"\W", "", text)
+    # Windows at stride 8 catch any two non-overlapping passages of >= 72 characters.
+    for i in range(0, len(clean)-127, 8):
+        if clean.find(clean[i:i+64], i+64) >= 0:
+            return "长段重复"
+    return ""
+
+
 class EddaTrainerCallback(TrainerCallback):
     def __init__(
         self,
@@ -1370,6 +1460,7 @@ class EddaTrainerCallback(TrainerCallback):
         method_label: str,
         sample_system_prompt: Optional[str] = None,
         discard_event: Optional[threading.Event] = None,
+        probe: Optional[Dict[str, Any]] = None,
     ):
         self.run_id = run_id
         self.emit = emit
@@ -1379,9 +1470,37 @@ class EddaTrainerCallback(TrainerCallback):
         self.sample_prompt = sample_prompt.strip()
         self.sample_steps = int(sample_steps or 0)
         self.method_label = method_label
-        self.sample_system_prompt, self.sample_protocol_mode = _resolve_probe_system_prompt(
-            self.sample_prompt, sample_system_prompt
-        )
+        self.paired_probe = False
+        self.probe_seed = 42
+        self.suite = (probe or {}).get("suite")
+        self.snapshot_dir = None
+        self.snapshot_interval = 0
+        self.fixed_seed = False
+        self.sample_max_tokens = 640
+        if probe and probe["mode"] == "rewrite":
+            # Controller freezes the exact WriteView request. Never vote over replay prompts.
+            system, user = probe["messages"]
+            if system["role"] != "system" or user["role"] != "user":
+                raise ValueError("改写试写需要完整的 system 和 user 消息")
+            self.sample_system_prompt = system["content"]
+            self.sample_prompt = user["content"]
+            self.sample_protocol_mode = "scheme_a_rewrite"
+            self.sample_max_tokens = int(probe["maxTokens"])
+        elif probe and probe["mode"] == "creative":
+            self.sample_system_prompt = DEFAULT_CREATIVE_PROBE_SYSTEM
+            self.sample_protocol_mode = "free_creative_override"
+        elif method_label in ("sft_lora", "full_ft") and any(
+            marker in self.sample_prompt for marker in _SCHEME_A_PROMPT_MARKERS
+        ):
+            # Legacy jobs cannot reconstruct the current TS template locally.
+            self.sample_prompt = ""
+            self.sample_system_prompt = ""
+            self.sample_protocol_mode = "missing_rewrite_template"
+            self._log("[Sample] 缺少写作页的改写模板，已跳过试写。请使用新版控制端重新保存任务。")
+        else:
+            self.sample_system_prompt, self.sample_protocol_mode = _resolve_probe_system_prompt(
+                self.sample_prompt, sample_system_prompt
+            )
         self.started_at = time.time()
         self.last_loss: Optional[float] = None
         self.stopped_by_user = False
@@ -1416,6 +1535,8 @@ class EddaTrainerCallback(TrainerCallback):
         total = int(state.max_steps or 0)
         train_loss = logs.get("loss")
         eval_loss = logs.get("eval_loss")
+        if "eval_preference_delta" in logs:
+            self._log(f"[DPO] 验证集较训练前的平均偏好分差变化 {logs['eval_preference_delta']:+.6f}，改善比例 {logs['eval_preference_improved']:.1%}")
         lr = logs.get("learning_rate")
         grad_norm = logs.get("grad_norm")
         epoch = logs.get("epoch")
@@ -1486,6 +1607,17 @@ class EddaTrainerCallback(TrainerCallback):
             return control
 
         step = int(state.global_step or 0)
+        if (model is not None and self.snapshot_dir and self.snapshot_interval and step > 0
+                and step % self.snapshot_interval == 0 and getattr(state, "is_world_process_zero", True)):
+            import shutil
+            dest = self.snapshot_dir / f"step-{step}"
+            dest.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(dest), safe_serialization=True)
+            self._log(f"[Save] 阶段 LoRA step={step} 保存到 {dest}")
+            checkpoints = sorted((v for v in self.snapshot_dir.glob("step-*") if v.name[5:].isdigit()),
+                                 key=lambda v: int(v.name[5:]))
+            for old in checkpoints[:-3]:
+                shutil.rmtree(old)
         if (
             self.sample_prompt
             and self.sample_steps > 0
@@ -1497,10 +1629,41 @@ class EddaTrainerCallback(TrainerCallback):
         return control
 
     def _generate_sample(self, model, step: int, tag: str = "") -> Optional[Dict[str, Any]]:
+        result = self._sample_once(model, step, tag, False)
+        if self.paired_probe and result is not None:
+            self._sample_once(model, step, tag, True)
+        return result
+
+    def run_suite(self, model, step, main_sampled):
+        if not self.suite or self.sample_protocol_mode != "scheme_a_rewrite":
+            return
+        saved = (self.sample_system_prompt, self.sample_prompt, self.sample_max_tokens, self.probe_seed)
+        try:
+            self.fixed_seed = True
+            for case in [None, *self.suite["cases"]]:
+                if case:
+                    system, user = case["messages"]
+                    self.sample_system_prompt, self.sample_prompt = system["content"], user["content"]
+                    self.sample_max_tokens = int(case["maxTokens"])
+                for seed in self.suite["seeds"]:
+                    if not case and main_sampled and self.paired_probe and seed == saved[3]:
+                        continue
+                    if self.stop_event.is_set() or self._is_discarding():
+                        return
+                    self.probe_seed = seed
+                    title = case["name"] if case else "主试写"
+                    self._sample_once(model, step, f"{title} · 种子 {seed}", True)
+        finally:
+            self.fixed_seed = False
+            self.sample_system_prompt, self.sample_prompt, self.sample_max_tokens, self.probe_seed = saved
+
+    def _sample_once(self, model, step, tag, production):
         if self.stop_event.is_set() or self._is_discarding():
             self._log(f"[Sample] Skipped probe generation at step {step} because stop was requested.")
             return None
-        label_suffix = f" ({tag})" if tag else ""
+        variant = ("写作参数" if production else "原始采样") + (f" · {tag}" if tag else "")
+        label_suffix = f" ({variant})"
+        scales = []
         self._log(f"[Sample] Generating probe novel excerpt at step {step}{label_suffix}...")
         was_training = model.training
         prev_cache = getattr(model.config, "use_cache", False)
@@ -1520,12 +1683,24 @@ class EddaTrainerCallback(TrainerCallback):
         try:
             model.eval()
             model.config.use_cache = True
-            prompt_text = _budget_probe_user_prompt(
-                self.tokenizer, self.sample_system_prompt, self.sample_prompt, max_prompt_tokens=2048
-            )
-            inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=False)
+            if self.sample_protocol_mode == "scheme_a_rewrite":
+                messages = [{"role": "system", "content": self.sample_system_prompt},
+                            {"role": "user", "content": self.sample_prompt}]
+                prompt_text = _apply_chat(self.tokenizer, messages, add_generation_prompt=True, enable_thinking=False)
+                inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=False, add_special_tokens=False)
+                if inputs["input_ids"].shape[1] > 2048:
+                    self._log("[Sample] 改写试写输入超过 2048 tokens，已跳过。请只填写一个写作分段。")
+                    return None
+            else:
+                prompt_text = _budget_probe_user_prompt(
+                    self.tokenizer, self.sample_system_prompt, self.sample_prompt, max_prompt_tokens=2048
+                )
+                inputs = self.tokenizer([prompt_text], return_tensors="pt", truncation=False)
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
-            max_new = 640
+            max_new = self.sample_max_tokens
+            loop = ""
+            prefix_length = inputs["input_ids"].shape[1]
+            tokenizer = self.tokenizer
             gen_kwargs: Dict[str, Any] = {
                 "max_new_tokens": max_new,
                 "do_sample": True,
@@ -1542,11 +1717,32 @@ class EddaTrainerCallback(TrainerCallback):
 
                 class _ProbeStopCriteria(StoppingCriteria):
                     def __call__(self, input_ids, scores, **kwargs) -> bool:
-                        return bool(stop_ev.is_set() or (disc_ev is not None and disc_ev.is_set()))
+                        nonlocal loop
+                        n = input_ids.shape[1] - prefix_length if input_ids is not None else 0
+                        if n >= 32 and n % 16 == 0:
+                            loop = _probe_loop(tokenizer.decode(input_ids[0, prefix_length:], skip_special_tokens=True))
+                        return bool(loop or stop_ev.is_set() or (disc_ev is not None and disc_ev.is_set()))
 
                 gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_ProbeStopCriteria()])
             except Exception:
                 pass
+            if self.paired_probe or self.fixed_seed:
+                torch.manual_seed(self.probe_seed)
+            if production:
+                from inference_engine import EddaInferenceEngine, CreativeDecodingProcessor
+                from transformers import LogitsProcessorList
+                engine = EddaInferenceEngine()
+                engine.tokenizer = self.tokenizer
+                gen_kwargs["logits_processor"] = LogitsProcessorList([CreativeDecodingProcessor(
+                    inputs["input_ids"].shape[1], 0.15, 1.0, 0.8, 0.06,
+                    engine._collect_presence_exempt_ids(), engine._collect_hard_exempt_ids(),
+                    engine._collect_dry_breaker_ids(),
+                )])
+                for mod in model.modules():
+                    sc = getattr(mod, "scaling", None)
+                    if isinstance(sc, dict) and "default" in sc:
+                        scales.append((sc, sc["default"]))
+                        sc["default"] = sc["default"] * 0.65
             with torch.inference_mode():
                 out_ids = model.generate(**inputs, **gen_kwargs)
             if self.stop_event.is_set() or self._is_discarding():
@@ -1555,10 +1751,17 @@ class EddaTrainerCallback(TrainerCallback):
             gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
             finish_reason = "length" if len(gen_ids) >= max_new else "stop"
             text = self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+            if loop:
+                variant += " · 循环中止"
+                finish_reason = "loop"
+                self._log(f"[Sample][WARN] {loop}，已停止本次试写，训练继续")
+            elif finish_reason == "length":
+                variant += " · 长度上限"
             copy_metrics = _measure_probe_copy_metrics(self.sample_prompt, text)
             self.emit(
                 {
                     "type": "train_sample",
+                    "variant": variant,
                     "runId": self.run_id,
                     "step": step,
                     "prompt": self.sample_prompt,
@@ -1582,6 +1785,8 @@ class EddaTrainerCallback(TrainerCallback):
             self._log(f"[Sample] Probe generation skipped due to error: {exc}")
             return None
         finally:
+            for sc, scale in scales:
+                sc["default"] = scale
             random.setstate(py_rng_state)
             if torch_cpu_state is not None:
                 try:
@@ -1793,6 +1998,29 @@ def _build_training_args(
     return ta, want_best_ckpt
 
 
+def _work_partitions(records, plan):
+    if not plan:
+        if any(isinstance(r, dict) and r.get("edda") for r in records):
+            raise ValueError("缺少作品分组信息，不能退回普通切分")
+        return None
+    parts = {"train": [], "validation": []}
+    assignments = {w["key"]: w["split"] for w in (plan.get("works") or [])}
+    for r in records:
+        meta = r.get("edda") or {}
+        work, split = meta.get("work"), meta.get("split")
+        if (not work or split not in parts or not plan.get("plan")
+                or plan["plan"] != meta.get("plan") or plan["stage"] != meta.get("stage")):
+            raise ValueError("工作集不一致或混入测试集，已停止训练")
+        if plan.get("works") and work != "general" and work not in assignments:
+            raise ValueError("训练样本不在分组清单中")
+        if assignments.setdefault(work, split) != split or (work == "general" and split != "train"):
+            raise ValueError("同一作品进入多个分区，已停止训练")
+        parts[split].append(r)
+    if not all(parts.values()):
+        raise ValueError("作品划分缺少训练或验证样本")
+    return parts
+
+
 def _load_records(dataset_path: Path) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     with open(dataset_path, "r", encoding="utf-8") as f:
@@ -1874,35 +2102,32 @@ def _execute_strategy_core(
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    if is_dpo:
-        train_ds, val_ds, ds_stats = _build_dpo_datasets(
-            records=records,
-            tokenizer=tokenizer,
-            cutoff_len=cutoff_len,
-            qwen3_thinking=qwen3_thinking,
-            val_size=val_size,
-            seed=seed,
-        )
-    else:
-        raw_mode = str(config.get("trainMode", "auto"))
-        if train_method == "cpt_lora":
-            effective_mode = "cpt"
-        elif train_method == "sft_lora":
-            effective_mode = "sft"
-        else:
-            effective_mode = "cpt" if (raw_mode == "cpt" or (raw_mode == "auto" and dataset_format == "text_cpt")) else "sft"
+    raw_mode = str(config.get("trainMode", "auto"))
+    effective_mode = "cpt" if train_method == "cpt_lora" or (
+        is_full_ft and (raw_mode == "cpt" or (raw_mode == "auto" and dataset_format == "text_cpt"))
+    ) else "sft"
 
-        train_ds, val_ds, ds_stats = _build_causal_datasets(
-            records=records,
-            dataset_format=dataset_format,
-            effective_mode=effective_mode,
-            tokenizer=tokenizer,
-            cutoff_len=cutoff_len,
-            packing=packing,
-            qwen3_thinking=qwen3_thinking,
-            val_size=val_size,
-            seed=seed,
-        )
+    measured_models = {r["sftBudget"].get("targetModel") for r in records if r.get("sftBudget")}
+    if measured_models and (measured_models != {base_model} or effective_mode != "sft" or is_dpo):
+        raise ValueError("提炼数据的目标底座或训练任务不匹配，不能切换底座后直接续训")
+
+    def encode_split(rows, proportion):
+        if is_dpo:
+            return _build_dpo_datasets(rows, tokenizer, cutoff_len, qwen3_thinking, proportion, seed)
+        return _build_causal_datasets(rows, dataset_format, effective_mode, tokenizer, cutoff_len,
+                                      packing, qwen3_thinking, proportion, seed)
+
+    partitions = _work_partitions(records, config.get("_workPlan"))
+    if partitions:
+        # Split before packing or shuffling. No token from a validation work can enter a training block.
+        train_ds, _, ds_stats = encode_split(partitions["train"], 0)
+        val_ds, _, val_stats = encode_split(partitions["validation"], 0)
+        log("[Dataset] 按作品分区，忽略行级 valSize。验证区统计")
+        _log_dataset_stats(val_stats, cutoff_len, log)
+        log("[Dataset] 训练区统计")
+    else:
+        log("[Dataset] 普通数据按行或打包块切分，未验证跨阶段作品隔离。")
+        train_ds, val_ds, ds_stats = encode_split(records, val_size)
 
     _log_dataset_stats(ds_stats, cutoff_len, log)
     log(
@@ -2052,7 +2277,13 @@ def _execute_strategy_core(
             sample_steps=sample_steps,
             method_label=train_method,
             sample_system_prompt=ds_stats.get("primary_system_prompt"),
+            probe=config.get("_probe") if effective_mode == "sft" and not is_dpo else None,
         )
+        callback.paired_probe = bool(config.get("pairedProbe", False))
+        callback.probe_seed = seed
+        if config.get("retainSnapshots") and not is_full_ft:
+            callback.snapshot_interval = max(1, int(config.get("saveSteps", 10)))
+            callback.snapshot_dir = output_dir.parent / "_snapshots" / output_dir.name
         callbacks_list: List[TrainerCallback] = [callback]
         early_stop_patience = int(config.get("earlyStoppingPatience", 3 if using_best_ckpt else 0) or 0)
         if using_best_ckpt and early_stop_patience > 0 and int(config.get("maxSteps", -1)) <= 0:
@@ -2067,6 +2298,10 @@ def _execute_strategy_core(
         trainer_sig = inspect.signature(Trainer.__init__).parameters
         collator = DpoCollator(pad_token_id=tokenizer.pad_token_id) if is_dpo else CausalLMCollator(pad_token_id=tokenizer.pad_token_id)
 
+        if is_dpo and not _cache_reference_margins(
+                model, (train_ds, val_ds), collator, lambda: stop_event.is_set() or _should_discard(), log):
+            return {"stopped": True, "discarded": True, "finalLoss": None, "totalSteps": 0,
+                    "artifactType": default_artifact_type, "trainMethod": train_method}
         trainer_kwargs: Dict[str, Any] = {
             "model": model,
             "args": training_args,
@@ -2116,13 +2351,15 @@ def _execute_strategy_core(
         # Always probe the actual exported weights when rollback changed steps or final step wasn't probed
         rolled_back_to_earlier = bool(best_ckpt_name and exported_weight_step != final_step)
         if (
-            sample_prompt.strip()
+            callback.sample_prompt
             and final_step > 0
             and not stopped_now
             and (rolled_back_to_earlier or sample_steps <= 0 or final_step % sample_steps != 0)
         ):
             probe_tag = f"exported_best@{exported_weight_step}" if rolled_back_to_earlier else f"exported_final@{exported_weight_step}"
             callback._generate_sample(model, exported_weight_step, tag=probe_tag)
+        if callback.suite and callback.sample_prompt and not stopped_now and final_step > 0:
+            callback.run_suite(model, exported_weight_step, main_sampled=True)
 
         if _should_discard():
             log("[Save] Force-discard received before export; releasing GPU immediately.")
@@ -2184,6 +2421,7 @@ def _execute_strategy_core(
                 "artifactType": artifact_type,
                 "parentAdapterName": resume_adapter_name or None,
                 "resumedFromFullFt": bool(resume_adapter_dir is not None and not resume_from_lora),
+                "workPlan": config.get("_workPlan"),
                 "finalStep": final_step,
                 "exportedWeightStep": exported_weight_step,
                 "bestCheckpoint": best_ckpt_name,

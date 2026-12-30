@@ -708,6 +708,25 @@ test('P3 E2E: apply-memory-diff 409 CAS, idempotent upload-status/finalize, and 
       }),
     });
     assert.equal(freshApply.status, 200);
+    assert.equal(freshApply.body.chapter.archivedVersion,2);
+    for (const state of ['draft','review']) {
+      const changed = await apiFetch('/api/chapters/'+chap.id,{method:'PUT',body:JSON.stringify({archiveState:state})});
+      assert.equal(changed.status,200);
+      const saved = await apiFetch('/api/workspace');
+      assert.equal(saved.body.chapters[0].archiveState,state);
+      for (const route of ['extract-memory-diff','apply-memory-diff']) {
+        const held = await apiFetch('/api/novels/'+novelId+'/'+route,{method:'POST',
+          body:JSON.stringify({chapterId:chap.id,automatic:true,diff:{summary:'不应写入'}})});
+        assert.equal(held.body.code,'ARCHIVE_HELD');
+      }
+    }
+    const staleExtract=await apiFetch('/api/novels/'+novelId+'/extract-memory-diff',{
+      method:'POST',body:JSON.stringify({chapterId:chap.id,content:'未持久化的正文版本'})});
+    assert.equal(staleExtract.body.code,'CONTENT_VERSION_CONFLICT');
+    const reviewed=await apiFetch('/api/novels/'+novelId+'/apply-memory-diff',{method:'POST',
+      body:JSON.stringify({chapterId:chap.id,expectedContentVersion:2,diff:{summary:'手工核准'}})});
+    assert.equal(reviewed.body.chapter.archiveState,'ready');
+    assert.equal(reviewed.body.chapter.summary,'手工核准');
 
     // 3. Create dataset & training run first (so isAdapterUploadAborted recognizes the active run!)
     const dsRes = await apiFetch('/api/datasets', {

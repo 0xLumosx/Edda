@@ -1,6 +1,7 @@
 export interface StreamChatParams {
   model: string;
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  seed?: number;
   temperature: number;
   topP: number;
   topK?: number;
@@ -21,7 +22,7 @@ export interface StreamChatParams {
  */
 export type StreamFinishReason = 'stop' | 'length' | 'abort' | 'incomplete' | string;
 
-export async function streamNovelCompletion(params: StreamChatParams): Promise<{
+export async function streamNovelCompletion(params: StreamChatParams, request: typeof fetch = fetch): Promise<{
   content: string;
   thinking: string;
   tokenCount: number;
@@ -32,13 +33,14 @@ export async function streamNovelCompletion(params: StreamChatParams): Promise<{
 }> {
   const startedAt = performance.now();
 
-  const response = await fetch('/api/chat/stream', {
+  const response = await request('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: params.model,
       messages: params.messages,
       temperature: params.temperature,
+      seed: params.seed,
       top_p: params.topP,
       top_k: params.topK ?? 0,
       min_p: params.minP ?? 0.06,

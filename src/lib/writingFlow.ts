@@ -9,6 +9,7 @@ export interface SceneBeat {
   targetChars: number;
   summary: string;
   mustNotReveal: string;
+  opening?: string;
   endHook: string;
 }
 
@@ -24,11 +25,8 @@ export function countProseCharsFlow(text: string): number {
 
 export function recommendBeatCount(targetWords: number): number {
   const n = Number(targetWords) || 0;
-  if (n < 2500) return 1;
-  if (n <= 3500) return 2;
-  if (n <= 5200) return 3;
-  if (n <= 7000) return 4;
-  return 5;
+  // Leave room for roughly two independent, 640-character passages per scene.
+  return n < 2500 ? 1 : Math.ceil(n / 1280);
 }
 
 /**
@@ -73,7 +71,7 @@ export function stripSeamOverlap(existingText: string, continuationText: string)
   if (!prev || !next) return next;
 
   const tailWindow = prev.slice(-160);
-  const maxCheck = Math.min(tailWindow.length, next.length, 120);
+  const maxCheck = Math.min(tailWindow.length, next.length);
   for (let len = maxCheck; len >= 8; len--) {
     const suffix = tailWindow.slice(-len);
     if (next.startsWith(suffix)) {
@@ -184,9 +182,9 @@ export function buildBeatPlannerMessages(opts: {
         '你是中文小说结构总编。请把用户给的故事梗概/细纲严格拆分为若干连续、互不重叠的写作场次（幕），供正文写作模型逐幕无缝接写，以稳稳达到目标字数。\n' +
         '要求：\n' +
         '1. 严格只输出一个合法 JSON 对象，不要附加任何解释或 Markdown 外壳。\n' +
-        '2. 必须精准识别叙事人称（默认第三人称；仅当原文明确要求第一人称时才写第一人称），全篇锁死绝不切换。\n' +
-        '3. 各幕在时间线上严格衔接、互不重复：前几幕的 mustNotReveal 必须明确禁止提前写到后续幕的核心揭晓或提前结局；最后一幕必须完成自然收束。\n' +
-        '4. 每幕 summary 要给出具体的场景动作、人物交锋和物理细节落点，确保写作模型有足够内容写满对应字数，不注水、不概括跳步。\n' +
+        '2. 识别要求中的叙事人称并保持一致。未指定时延续前文，没有前文则默认第三人称。第一人称提纲用我指代叙述者，不得另起姓名将其写成两人。第二人称同理。\n' +
+        '3. 先按作者给定的次序列出动作和告知关系，再将它们按原顺序分给各幕。不得为凑字数把同一发现、通知、决定或结尾提前预演或安排两遍。各幕在时间线上严格衔接、互不重复：前几幕的 mustNotReveal 必须明确禁止提前写到后续幕的核心揭晓或提前结局；最后一幕必须完成自然收束。若题目指定停笔动作，只能在最后一幕写到该动作，禁止在前面写决定、在末幕重复决定或继续执行。逐幕检查 endHook 不得与 mustNotReveal 相冲突。\n' +
+        '4. 每幕 summary 要给出具体的场景动作、人物交锋和物理细节落点，确保写作模型有足够内容写满对应字数，不注水、不概括跳步。先核算时间、距离、单位与事件发生顺序。不要生造无关数字或人物，给人物获知每条信息安排可见的来源。\n' +
         'JSON 格式：\n' +
         '{\n' +
         '  "narrativePov": "第三人称（以XX视角切入，严禁切换第一人称）",\n' +
@@ -219,7 +217,7 @@ export function buildFallbackScenePlan(
   beatCount: number,
   targetWords: number
 ): ScenePlan {
-  const count = Math.max(1, Math.min(6, Math.round(beatCount)));
+  const count = Math.max(1, Math.min(12, Math.round(beatCount)));
   const perBeat = Math.round(targetWords / count);
   const cleanPrompt = String(promptText || '').trim();
   const wantsFirstPerson = /第一人称/.test(cleanPrompt) && !/禁止.*第一人称|严禁.*第一人称/.test(cleanPrompt);
@@ -378,6 +376,7 @@ export function buildSceneBeatMessages(opts: {
   const beatDirective =
     `【当前只写第 ${beat.index}/${totalBeats} 幕：${beat.title}（本幕目标约 ${beat.targetChars} 字、${paraMin}–${paraMax} 个自然段）】\n` +
     `- 本幕核心内容：${beat.summary}\n` +
+    (beat.opening ? '- 本幕开始前的状态（以已写正文为准）　'+beat.opening+'\n' : '') +
     (beat.mustNotReveal ? `- 本幕禁区：${beat.mustNotReveal}\n` : '') +
     (beat.endHook ? `- 本幕停笔衔接点：${beat.endHook}\n` : '') +
     `- 格式要求：直接输出小说正文，不要写“第${beat.index}幕”或小标题，段落之间用空行清晰分段。`;
@@ -450,7 +449,14 @@ export function inferNarrativePovFromText(text: string): string {
   return '第三人称';
 }
 
+export function narrativeRule(pov: string) {
+  if (pov === '第一人称') return '全程第一人称。提纲、正文、状态记录都用“我”指代叙述者，姓名如有只是“我”的名字，不得当成另一个人物。只写我当时可知的事。';
+  if (pov === '第二人称') return '全程第二人称。提纲、正文、状态记录都用“你”指代视角人物，其姓名不得另作一人。';
+  return '保持第三人称，叙述者不以“我”入场。不要把某人的猜测写成全体都知道的事实。';
+}
+
 export function buildLogicDraftMessages(opts: {
+  narrativePov?: string;
   compiledMemoryText: string;
   userPrompt: string;
   targetWords: number;
@@ -463,12 +469,13 @@ export function buildLogicDraftMessages(opts: {
 }): ChatMsg[] {
   const compactDraftTarget = Math.max(300, Math.min(1800, Math.round(opts.targetWords * 0.48)));
   const sysParts = [
-    '你是资深中文小说剧作编剧与硬设定逻辑架构师。你的任务不是写平淡的值班工作日志，而是依据给定记忆锚点、物理/世界观公理、人物性格底线与信息差矩阵，写出有戏剧冲突、潜台词与思想张力的「单场戏剧分镜草稿」（随后将由文风模型直接展开为约 2 倍篇幅的完整小说正文）。',
+    narrativeRule(opts.narrativePov || inferNarrativePovFromText(opts.userPrompt)),
+    '你负责给小说写手准备本场的事件梗概。用客观、简明的间接叙述交代谁为什么作出什么选择、遇到什么障碍、实际引起什么变化。每个动作只发生一次。写手将按梗概扩写为约两倍篇幅的完整小说正文。',
     '核心创作准则：\n' +
       '1. 聚焦高密度单场戏：每次只写 1–2 个连续紧绷的现场，严禁写「上午八点→中午→下午」跨时段流水账或走流程式汇报。\n' +
-      '2. 必须立住内涵与张力：明确写出本场的认知冲击/核心困境、人物真实动机与未说出口的潜台词反差、至少一个不可逆的抉择或代价，以及能承载主题的硬核物理/器物落点。\n' +
+      '2. 只用间接引语概述对话意图。禁止逐字对白、引号、比喻、感官铺陈、心理独白、章名和创作说明。原要求没有的反转、伏笔或不可逆动作不要擅自添加。\n' +
       '3. 严格区分信息边界：明确标注谁看见了什么、谁只是猜测、谁尚不知情，严禁把某个角色的推断写成全知事实；保留全部关键数字、单位、参照系与因果链。\n' +
-      '4. 用紧凑平实的剧作叙述写清每步动作变化与对话真实意图（字数控制在约最终正文的 45%–55%），不堆空洞套话，不写章节标题或说明，在明确的戏剧停笔画面收束。',
+      '4. 确定动作与结果的先后关系，按事件自然分段。每段概述一组新的行动，写清人物、条件、证据、判断、后果。保留指定停笔动作。梗概约为最终正文的 45%～55%。',
     opts.compiledMemoryText ? `\n【本场精准编译记忆锚点】\n${opts.compiledMemoryText}` : '',
   ].filter(Boolean);
 
@@ -557,6 +564,8 @@ export function buildStyleRewriteMessages(opts: {
   prevStyledTail?: string;
   narrativePov?: string;
   styleNote?: string;
+  targetChars?: number;
+  sceneEnd?: boolean;
 }): ChatMsg[] {
   const pov = opts.narrativePov?.trim() || inferNarrativePovFromText(opts.plainDraft);
   const sysContent = [
@@ -567,15 +576,26 @@ export function buildStyleRewriteMessages(opts: {
     .filter(Boolean)
     .join('\n\n');
 
+  const goal = opts.targetChars
+    ? `\n只展开当前段约 ${Math.max(1, Math.round(opts.targetChars))} 字。${opts.sceneEnd ? '停在本幕指定动作。' : '不要替下一段收尾。'}`
+    : '';
   const userParts: string[] = [];
   if (opts.prevStyledTail?.trim()) {
-    userParts.push(`【上一段已定稿末尾（仅用于衔接语气与节奏，严禁复述或照抄）】\n${opts.prevStyledTail.trim().slice(-240)}`);
+    userParts.push(`【上一段已定稿末尾（仅用于衔接语气与节奏，严禁复述或照抄）】\n${opts.prevStyledTail.trim().slice(-160)}`);
   }
   userParts.push(`【叙事人称】${pov}`);
   userParts.push(`【待文风改写的剧情逻辑初稿】\n${opts.plainDraft.trim()}`);
 
   return [
-    { role: 'system', content: sysContent },
+    { role: 'system', content: sysContent + goal },
     { role: 'user', content: userParts.join('\n\n') },
   ];
+}
+
+// First pass of a single writing segment. Probes use this exact request before any retries.
+export function styleRewriteRequest(opts: Parameters<typeof buildStyleRewriteMessages>[0] & {targetChars: number}) {
+  return {
+    messages: buildStyleRewriteMessages(opts),
+    maxTokens: Math.min(3200, Math.max(512, Math.ceil(opts.targetChars * 1.5 + 240))),
+  };
 }

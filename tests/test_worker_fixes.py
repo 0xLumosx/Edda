@@ -356,6 +356,25 @@ class TestIssue2WarmupAndProbeProtocol(unittest.TestCase):
         self.assertEqual(mode_plain, "dataset_system")
         self.assertEqual(resolved_plain, plain_sys)
 
+    def test_probe_frozen_by_controller_overrides_replay_plurality(self):
+        opts = dict(run_id="mixed", emit=lambda event: None, stop_event=threading.Event(),
+                    tokenizer=None, sample_prompt="旧版输入", sample_steps=10, method_label="sft_lora",
+                    sample_system_prompt="你是一个严谨清晰的中文助手。")
+        messages = [{"role": "system", "content": "指定人称、目标文风和停笔点"},
+                    {"role": "user", "content": "【待文风改写的剧情逻辑初稿】\n林启封存。"}]
+        cb = trainer_engine.EddaTrainerCallback(**opts, probe=dict(mode="rewrite", messages=messages, maxTokens=915))
+        self.assertEqual(cb.sample_protocol_mode, "scheme_a_rewrite")
+        self.assertEqual(cb.sample_prompt, messages[1]["content"])
+        self.assertEqual(cb.sample_system_prompt, messages[0]["content"])
+        self.assertEqual(cb.sample_max_tokens, 915)
+        free = trainer_engine.EddaTrainerCallback(**opts, probe=dict(mode="creative"))
+        self.assertEqual(free.sample_system_prompt, trainer_engine.DEFAULT_CREATIVE_PROBE_SYSTEM)
+        self.assertEqual(free.sample_prompt, opts["sample_prompt"])
+        self.assertEqual(free.sample_max_tokens, 640)
+        legacy = trainer_engine.EddaTrainerCallback(**dict(opts, sample_prompt=messages[1]["content"]))
+        self.assertFalse(legacy.sample_prompt)
+        self.assertEqual(legacy.sample_protocol_mode, "missing_rewrite_template")
+
     def test_callback_stop_and_discard_flags(self):
         events = []
         stop_ev = threading.Event()

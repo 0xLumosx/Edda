@@ -348,6 +348,58 @@ def load_pretrained_text_model(model_source: str, load_kwargs: Dict[str, Any]):
             raise
 
 
+class CreativeDecodingProcessor:
+    def __init__(
+        self,
+        prompt_len: int,
+        presence_pen: float,
+        rep_pen: float,
+        dry_mult: float,
+        min_p_val: float,
+        exempt_ids: set,
+        hard_exempt_ids: set,
+        breaker_ids: set,
+    ):
+        self.prompt_len = max(0, int(prompt_len))
+        self.presence_pen = float(presence_pen)
+        self.rep_pen = float(rep_pen)
+        self.dry_mult = float(dry_mult)
+        self.min_p_val = float(min_p_val)
+        self.exempt_ids = exempt_ids
+        self.hard_exempt_ids = hard_exempt_ids
+        self.breaker_ids = breaker_ids
+
+    def __call__(self, input_ids, scores):
+        if self.rep_pen > 1.0:
+            scores = _apply_generated_repetition_penalty(
+                input_ids, scores, self.rep_pen, self.prompt_len, exempt_ids=self.exempt_ids
+            )
+        if self.presence_pen > 0.0:
+            # Decouple hard 12-gram blocking when DRY is already active so repeated
+            # sci-fi formulas/proper names are not unexpectedly killed by presence penalty.
+            scores = _apply_anti_repetition_scores(
+                input_ids,
+                scores,
+                self.presence_pen,
+                self.prompt_len,
+                exempt_ids=self.exempt_ids,
+                hard_exempt_ids=self.hard_exempt_ids,
+                ngram_size=0 if self.dry_mult > 0.0 else DEFAULT_NGRAM_SIZE,
+            )
+        if self.dry_mult > 0.0:
+            scores = _apply_dry_repetition_scores(
+                input_ids,
+                scores,
+                self.prompt_len,
+                multiplier=self.dry_mult,
+                breaker_ids=self.breaker_ids,
+                hard_exempt_ids=self.hard_exempt_ids,
+            )
+        if self.min_p_val > 0.0:
+            scores = _apply_min_p_scores(scores, self.min_p_val)
+        return scores
+
+
 class EddaInferenceEngine:
     """Native Transformers + PEFT + bitsandbytes engine (default)."""
 
@@ -595,9 +647,9 @@ class EddaInferenceEngine:
         presence_penalty: float = 0.15,
         dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         from transformers import (
-            LogitsProcessor,
             LogitsProcessorList,
             StoppingCriteria,
             StoppingCriteriaList,
@@ -607,57 +659,6 @@ class EddaInferenceEngine:
         class _EventStop(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs) -> bool:
                 return stop_event.is_set()
-
-        class _CreativeDecodingProcessor(LogitsProcessor):
-            def __init__(
-                self,
-                prompt_len: int,
-                presence_pen: float,
-                rep_pen: float,
-                dry_mult: float,
-                min_p_val: float,
-                exempt_ids: set,
-                hard_exempt_ids: set,
-                breaker_ids: set,
-            ):
-                self.prompt_len = max(0, int(prompt_len))
-                self.presence_pen = float(presence_pen)
-                self.rep_pen = float(rep_pen)
-                self.dry_mult = float(dry_mult)
-                self.min_p_val = float(min_p_val)
-                self.exempt_ids = exempt_ids
-                self.hard_exempt_ids = hard_exempt_ids
-                self.breaker_ids = breaker_ids
-
-            def __call__(self, input_ids, scores):
-                if self.rep_pen > 1.0:
-                    scores = _apply_generated_repetition_penalty(
-                        input_ids, scores, self.rep_pen, self.prompt_len, exempt_ids=self.exempt_ids
-                    )
-                if self.presence_pen > 0.0:
-                    # Decouple hard 12-gram blocking when DRY is already active so repeated
-                    # sci-fi formulas/proper names are not unexpectedly killed by presence penalty.
-                    scores = _apply_anti_repetition_scores(
-                        input_ids,
-                        scores,
-                        self.presence_pen,
-                        self.prompt_len,
-                        exempt_ids=self.exempt_ids,
-                        hard_exempt_ids=self.hard_exempt_ids,
-                        ngram_size=0 if self.dry_mult > 0.0 else DEFAULT_NGRAM_SIZE,
-                    )
-                if self.dry_mult > 0.0:
-                    scores = _apply_dry_repetition_scores(
-                        input_ids,
-                        scores,
-                        self.prompt_len,
-                        multiplier=self.dry_mult,
-                        breaker_ids=self.breaker_ids,
-                        hard_exempt_ids=self.hard_exempt_ids,
-                    )
-                if self.min_p_val > 0.0:
-                    scores = _apply_min_p_scores(scores, self.min_p_val)
-                return scores
 
         with self.gpu_lock:
             if self.model is None or self.tokenizer is None:
@@ -714,7 +715,7 @@ class EddaInferenceEngine:
                 breaker_ids = self._collect_dry_breaker_ids()
                 gen_kwargs["logits_processor"] = LogitsProcessorList(
                     [
-                        _CreativeDecodingProcessor(
+                        CreativeDecodingProcessor(
                             prompt_len=prompt_len,
                             presence_pen=eff_presence,
                             rep_pen=eff_rep,
@@ -736,6 +737,14 @@ class EddaInferenceEngine:
             }
 
             def run_gen():
+                if seed is None:
+                    generate()
+                    return
+                with torch.random.fork_rng():
+                    torch.manual_seed(seed)
+                    generate()
+
+            def generate():
                 scaled_adapter = None
                 try:
                     if self.has_peft_wrapper:
@@ -1032,6 +1041,7 @@ class VllmInferenceEngine:
         presence_penalty: float = 0.15,
         dry_multiplier: float = 0.8,
         lora_scale: float = 1.0,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         del dry_multiplier  # vLLM OpenAI API does not expose DRY; guarded via min_p + gentle presence_penalty
         if not self.is_loaded():
@@ -1064,6 +1074,8 @@ class VllmInferenceEngine:
             body["top_k"] = max(1, min(int(top_k), 200))
         else:
             body["top_k"] = -1
+        if seed is not None:
+            body["seed"] = seed
         if min_p and float(min_p) > 0.0:
             body["min_p"] = round(max(0.0, min(0.5, float(min_p))), 4)
         # Never inject unbounded frequency_penalty in vLLM (it destroys Chinese punctuation/names in 2K+ chapters)

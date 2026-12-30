@@ -342,6 +342,9 @@ class WorkerHub {
 
         const worker = {
           id: workerId,
+          workCorpus: msg.workCorpus === 1,
+          rewriteProbe: msg.rewriteProbe === 1,
+          sceneTraining: msg.sceneTraining === 1,
           bootId: msg.bootId ? String(msg.bootId) : prev?.bootId || null,
           ws,
           name: String(msg.name || workerId),
@@ -731,14 +734,15 @@ class WorkerHub {
         const step = Number(msg.step || 0);
         const prompt = String(msg.prompt || '');
         const output = String(msg.output || '');
+        const variant = String(msg.variant || "").slice(0, 64);
         const dupSample = db
-          .prepare('SELECT id FROM training_samples WHERE run_id = ? AND step = ? AND output = ? LIMIT 1')
-          .get(run.id, step, output);
+          .prepare('SELECT id FROM training_samples WHERE run_id = ? AND step = ? AND output = ? AND variant = ? LIMIT 1')
+          .get(run.id, step, output, variant);
         if (!dupSample) {
           db.prepare(
-            'INSERT INTO training_samples (run_id, step, prompt, output, created_at) VALUES (?, ?, ?, ?, ?)'
-          ).run(run.id, step, prompt, output, eventTs);
-          this.broadcastToAll('run_sample', { runId: run.id, step, prompt, output, ts: eventTs });
+            'INSERT INTO training_samples (run_id, step, prompt, output, variant, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+          ).run(run.id, step, prompt, output, variant, eventTs);
+          this.broadcastToAll('run_sample', { runId: run.id, step, prompt, output, variant, ts: eventTs });
         }
         ackEvent();
         return;
@@ -1024,6 +1028,9 @@ class WorkerHub {
       id: w.id,
       name: w.name,
       role: w.role,
+      workCorpus: w.workCorpus,
+      rewriteProbe: w.rewriteProbe,
+      sceneTraining: w.sceneTraining,
       engine: w.engine,
       gpuName: w.gpuName,
       vramTotalMb: w.vramTotalMb,
@@ -1088,9 +1095,12 @@ class WorkerHub {
     return pool[0] || null;
   }
 
-  pickTrainingWorker() {
+  pickTrainingWorker(requireCorpus = false, requireProbe = false, requireScenes = false) {
     const candidates = [...this.workers.values()].filter(
       (w) =>
+        (!requireCorpus || w.workCorpus) &&
+        (!requireProbe || w.rewriteProbe) &&
+        (!requireScenes || w.sceneTraining) &&
         (w.role === 'train' || w.role === 'both') &&
         !w.activeRunId &&
         !w.stoppingRunId &&
@@ -1130,18 +1140,28 @@ class WorkerHub {
     if (this.isQueuePaused()) return;
 
     while (true) {
-      const worker = this.pickTrainingWorker();
-      if (!worker) return;
 
-      const nextRun = db
-        .prepare(
-          `SELECT * FROM training_runs
-           WHERE status = 'queued'
-           ORDER BY CASE WHEN queue_order > 0 THEN queue_order ELSE created_at END ASC, created_at ASC
-           LIMIT 1`
-        )
-        .get();
-      if (!nextRun) return;
+      const available = this.pickTrainingWorker();
+      if (!available) return;
+      const compatible = available.workCorpus ? available : this.pickTrainingWorker(true);
+      // Preserve queue order among compatible jobs without blocking legacy workers.
+      const queuedRuns = db.prepare(
+        `SELECT * FROM training_runs WHERE status = 'queued'
+         ORDER BY CASE WHEN queue_order > 0 THEN queue_order ELSE created_at END ASC, created_at ASC`
+      ).iterate();
+      let job = null;
+      for (const run of queuedRuns) {
+        const config = JSON.parse(run.config_json || '{}');
+        const needsUpgrade = config._workPlan || config._budgetCheck || config.pairedProbe ||
+          (run.train_method === 'dpo_lora' && run.resume_adapter_id);
+        const worker = config._probe?.suite || config.retainSnapshots || config._workPlan?.works?.some(w=>w.sceneVersion)
+          ? this.pickTrainingWorker(!!needsUpgrade, !!config._probe, true)
+          : config._probe ? this.pickTrainingWorker(!!needsUpgrade, true)
+          : needsUpgrade ? compatible : available;
+        if (worker) { job = {run,config,worker}; break; }
+      }
+      if (!job) return;
+      const {run: nextRun,config,worker} = job;
 
       let dataset = null;
       if (nextRun.dataset_file_path && fs.existsSync(nextRun.dataset_file_path)) {
@@ -1168,7 +1188,7 @@ class WorkerHub {
         continue;
       }
 
-      const parsedConfig = JSON.parse(nextRun.config_json || '{}');
+      const parsedConfig = config;
 
       let resumeAdapter = null;
       if (nextRun.resume_adapter_id) {
@@ -1456,6 +1476,7 @@ class WorkerHub {
     minP = 0.06,
     repetitionPenalty = 1.0,
     presencePenalty = 0.15,
+    seed = null,
     dryMultiplier = 0.8,
     loraScale = 1.0,
     maxTokens,
@@ -1507,6 +1528,11 @@ class WorkerHub {
       return;
     }
 
+    if (seed !== null && !worker.workCorpus) {
+      res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({error:'固定种子对照需要更新推理 Worker'}));
+      return;
+    }
     const requestId = `inf_${crypto.randomBytes(8).toString('hex')}`;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1552,6 +1578,7 @@ class WorkerHub {
         repetitionPenalty,
         presencePenalty,
         dryMultiplier,
+        seed,
         loraScale,
         maxTokens,
         enableThinking,

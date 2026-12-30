@@ -1,3 +1,4 @@
+import { checkProbe } from '../lib/trainingProbe';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -103,6 +104,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   showToast,
 }) => {
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
+  const sampleChecks = useMemo(
+    () => detail?.samples.map(s => checkProbe(s.prompt, s.output, s.variant)) ?? [], [detail?.samples]
+  );
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [clearingQueue, setClearingQueue] = useState(false);
@@ -111,7 +115,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingSaving, setRenamingSaving] = useState(false);
-  const logsEndRef = useRef<HTMLDivElement | null>(null);
+  const logViewport = useRef<HTMLDivElement | null>(null);
+  const followLogs = useRef(true);
   const fetchSeqRef = useRef(0);
   const isAdmin = currentUser.role === 'admin';
 
@@ -158,7 +163,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         const mergedSamples = [...res.samples];
         for (const s of prev.samples) {
           const exists = mergedSamples.some(
-            (x) => x.step === s.step && (x.ts === s.ts || x.output === s.output)
+            (x) => x.step === s.step && x.variant === s.variant && (x.ts === s.ts || x.output === s.output)
           );
           if (!exists) mergedSamples.push(s);
         }
@@ -237,7 +242,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         if (ev.type === 'sample') {
           const item = ev.item;
           const dup = prev.samples.some(
-            (x) => x.step === item.step && (x.ts === item.ts || x.output === item.output)
+            (x) => x.step === item.step && x.variant === item.variant && (x.ts === item.ts || x.output === item.output)
           );
           if (dup) return prev;
           return {
@@ -250,9 +255,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     });
   }, [subscribeLiveEvent]);
 
+  useEffect(() => { followLogs.current = true; }, [detail?.run.id]);
   useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [detail?.logs.length]);
+    const el = logViewport.current;
+    if (el && followLogs.current) el.scrollTop = el.scrollHeight;
+  }, [detail?.logs]);
 
   const handleStopRun = async () => {
     const targetRunId = detail?.run.id || activeRunId;
@@ -1285,16 +1292,28 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                       <span className="panel-meta tabular">{detail.samples.length} 次采样</span>
                     </div>
                     <p className="sample-prompt-line">
-                      <strong>固定题干：</strong>
-                      {detail.samples[0].prompt}
+                      待复核 {sampleChecks.filter(q => q.alerts.length).length} / {sampleChecks.length} 篇。重合字数为本篇题干与正文去掉标点和空白后，最长连续相同片段的长度。提示不影响训练。
                     </p>
                     <div className="sample-list">
-                      {detail.samples.map((s, idx) => (
-                        <div key={idx} className="sample-item">
-                          <div className="sample-item-head mono">Step {s.step}</div>
-                          <div className="sample-item-prose">{s.output}</div>
-                        </div>
-                      ))}
+                      {detail.samples.map((s, idx) => {
+                        const q = sampleChecks[idx];
+                        return (
+                          <div key={idx} className="sample-item">
+                            <div className="sample-item-head mono">
+                              Step {s.step} · {s.variant || '历史试写'} · {q.chars} 字 · 内部重复 {q.repeat} 字 · 输入重合 {q.copy} 字 · 对白相似 {q.dialogue}%
+                            </div>
+                            {q.alerts.length > 0 && (
+                              <p className="sample-prompt-line" style={{ color: 'var(--status-warn)' }}>
+                                待复核　{q.alerts.join('，')}
+                              </p>
+                            )}
+                            <details className="probe-preview"><summary>本篇题干与重合片段</summary><pre>{s.prompt}</pre>
+                              {q.overlap && <p>最长连续重合　{q.overlap}</p>}
+                            </details>
+                            <div className="sample-item-prose">{s.output}</div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1311,7 +1330,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                       <span style={{ marginLeft: 4 }}>{copiedLogs ? '已复制' : '复制'}</span>
                     </button>
                   </div>
-                  <div className="log-viewport mono">
+                  <div className="log-viewport mono" ref={logViewport} onScroll={e => {
+                    const el = e.currentTarget;
+                    followLogs.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 16;
+                  }}>
                     {!detail || detail.logs.length === 0 ? (
                       <div style={{ color: 'var(--text-muted)' }}>等待 GPU 节点回传日志…</div>
                     ) : (
@@ -1321,7 +1343,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         </div>
                       ))
                     )}
-                    <div ref={logsEndRef} />
                   </div>
                 </div>
               </>

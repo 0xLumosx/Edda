@@ -1,3 +1,8 @@
+import { buildStyleRewriteMessages } from '../src/lib/writingFlow.ts';
+export { STYLE_REWRITE_SYSTEM_BASE } from '../src/lib/writingFlow.ts';
+import { missingQuantities } from '../src/lib/proseQuality.ts';
+import { findPlot, getPlot, getImport, rememberPlot } from './plotStore.mjs';
+import { createBudget, fitMessages, REWRITE_VERSION, splitNatural } from './sftBudget.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,7 +32,7 @@ export function listSynthCheckpoints() {
     const metaPath = path.join(SYNTH_CKPT_DIR, name);
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-      if (!meta?.datasetId) continue;
+      if (!meta?.datasetId || meta.wholeBook) continue;
       const { jsonlPath } = getCkptPaths(meta.datasetId);
       if (!fs.existsSync(jsonlPath)) continue;
       const lines = fs
@@ -213,7 +218,7 @@ export function retrieveHistoricalContext({
   return picked;
 }
 
-function stripJsonFence(raw) {
+export function stripJsonFence(raw) {
   const trimmed = String(raw || '').trim();
   const thinkEnd = trimmed.lastIndexOf('</think>');
   const cleaned = thinkEnd !== -1 ? trimmed.slice(thinkEnd + '</think>'.length).trim() : trimmed;
@@ -546,6 +551,43 @@ export function detectNarrativePovFallback(prose) {
   return '第三人称';
 }
 
+export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',bookTheme=''}) {
+  return [
+    {
+      role: 'system',
+      content:
+        '你是中文小说语料工程专家，正在为「文风迁移微调（压缩剧情逻辑草稿 → 目标作家原著）」构造高质量训练对。\n' +
+        '请阅读给定的原著小说片段，完成两件事，并严格只输出一个合法 JSON 对象（不要任何 Markdown 解释文字）：\n' +
+        '1. 质量把关：判断该片段是否具有清晰的情节/场景/描写/推演价值且值得用于文风训练。如果全是过场废话、乱码、目录、单纯碎片对话且无文风价值，设 "keep": false。\n' +
+        '2. 信息瓶颈压缩去风格改写（plainDraft）：将原著改写并压缩成一份【干瘪、紧凑、平实客观的剧情事实骨架草稿】，刻意拉开与原著的表达差距，防止微调模型学成照抄输入。\n' +
+        '   - 篇幅硬要求：plainDraft 字数必须压缩在原著的 35%～60% 之间（严禁写成与原著等长！）。\n' +
+        '   - 彻底打碎句式（严禁照抄开头与逐句同义替换）：先通读全段，保持事件先后，改用不同句式重述，严禁沿用原著开头十余字或连续照抄任意20字以上片段。\n' +
+        '   - 保留戏剧张力与信息边界、删光文学修辞：剥离原著的比喻、意象渲染与作者节奏，但必须清楚写明人物真实意图、谁对谁隐瞒/撒谎、谁知道/不知道什么、否定与条件关系、以及本场核心冲突落点。\n' +
+        '   - 直接对话改间接转述：将引号原话改为包含说话人、对象与潜台词意图的间接转述（仅专有名词、关键数字和决定结局的短语可保留），严禁整句照搬原台词。\n' +
+        '   - 100% 保留硬事实：全部人名、地名、装备/科技/物理专有名词、精确数值与单位、因果推演链与情节转折顺序必须完整保留，不可遗漏或瞎编。\n' +
+        '   - 仅保留本段可见事实。明确最后一个动作及执行者、说话人和各人当时所知，按原时序停笔，不外推后续事件或把推测写成事实。\n' +
+        'JSON 字段定义：\n' +
+        '{\n' +
+        '  "keep": true或false,\n' +
+        '  "qualityScore": 1到5的整数（5=极具代表性的高质量场景/推演/描写，3=合格正常情节，1-2=水文/碎片/噪声）,\n' +
+        '  "skipReason": "若 keep 为 false 或分数低于 3，简述原因；否则留空",\n' +
+        '  "narrativePov": "仅看引号外叙述正文，以「第一人称」「第三人称」或「第二人称」开头",\n' +
+        '  "sceneGoal": "仅凭本段概括场景目标与停笔动作，不添加后文",\n' +
+        '  "plainDraft": "压缩去风格后的剧情分镜逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
+        '}\n' +
+        '注意：不要保留或生成任何 [1]、[2]、注： 等脚注标记，不要在 plainDraft 中输出章节标题。',
+    },
+    {
+      role: 'user',
+      content:
+        (styleHint ? `【目标作家文风参考】${styleHint}\n` : '') +
+        (bookTheme ? `【作品主题参考】${bookTheme}\n` : '') +
+        (sceneEnd ? "此处为章末，明确停笔动作。\n" : "此处在章中，只写本段，禁止替后文收束。\n") +
+        `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字；plainDraft 目标约 ${Math.max(80, Math.round(prose.length * 0.45))} 字）】\n${buildProseExcerptForExtraction(prose)}`,
+    },
+  ];
+}
+
 export function normalizeNarrativePov(rawPov, prose) {
   const cleaned = stripInlineFootnoteMarkers(String(rawPov || '')).trim();
   if (cleaned) {
@@ -557,78 +599,6 @@ export function normalizeNarrativePov(rawPov, prose) {
     if (/(?:第三视角|3rd|限知视角|全知视角|上帝视角)/i.test(cleaned)) return '第三人称';
   }
   return detectNarrativePovFallback(prose);
-}
-
-export const STYLE_REWRITE_SYSTEM_BASE =
-  '从现场动作、环境或人物对白直接起笔，写成目标文风的中文小说正文。\n' +
-  '不要先概述或复述草稿，不要照抄草稿原句，不要写标题或解释。\n' +
-  '保持草稿中的人物、事件顺序、关键数值与因果关系，把潜台词与情绪张力融进具体细节与对白里，写到本场终点即停，自然段之间用空行分隔。';
-
-export const CREATIVE_SCENE_SYSTEM_BASE =
-  '你是资深中文小说作家。请依据给定的单场冲突目标直接落笔创作完整的小说正文片段，不要写标题、开场白或解释，自然段之间用空行分隔，严禁复述提示词。';
-
-export function buildStyleRewriteSystemPrompt({ narrativePov = '第三人称', styleNote = '' } = {}) {
-  const cleanStyle = String(styleNote || '').trim();
-  return [
-    STYLE_REWRITE_SYSTEM_BASE,
-    `叙事人称锁定：${narrativePov}`,
-    cleanStyle ? `目标文风：${cleanStyle}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-}
-
-export function buildStyleRewriteUserPrompt({ plainDraft, prevStyledTail = '', narrativePov = '第三人称' } = {}) {
-  const parts = [];
-  if (prevStyledTail) {
-    parts.push(`【上一段已定稿末尾（仅用于衔接语气与节奏，严禁复述或照抄）】\n${prevStyledTail}`);
-  }
-  parts.push(`【叙事人称】${narrativePov}`);
-  parts.push(`【待文风改写的剧情逻辑初稿】\n${String(plainDraft || '').trim()}`);
-  return parts.join('\n\n');
-}
-
-function splitSingleLongParagraph(para, targetChars = 950) {
-  const clean = String(para || '').trim();
-  if (clean.length <= targetChars * 1.35) return clean ? [clean] : [];
-  const sentences = clean.match(/[^。！？!?]+[。！？!?]+[”’」』）)]*|[^。！？!?]+$/g) || [clean];
-  const parts = [];
-  let buf = '';
-  for (const s of sentences) {
-    if (buf && buf.length + s.length > targetChars) {
-      parts.push(buf.trim());
-      buf = s;
-    } else {
-      buf += s;
-    }
-  }
-  if (buf.trim()) parts.push(buf.trim());
-  return parts;
-}
-
-function splitOverlongChunkForRewrite(text, targetChars = 950, maxChars = 1350) {
-  const clean = String(text || '').trim();
-  if (clean.length <= maxChars) return [clean];
-  const rawParas = clean.split(/\n+/).map((p) => p.trim()).filter(Boolean);
-  const paras = rawParas.flatMap((p) => (p.length > maxChars ? splitSingleLongParagraph(p, targetChars) : [p]));
-  const out = [];
-  let buf = '';
-  for (const p of paras) {
-    if (buf && buf.length + p.length + 2 > targetChars) {
-      out.push(buf.trim());
-      buf = p;
-    } else {
-      buf = buf ? `${buf}\n\n${p}` : p;
-    }
-  }
-  if (buf.trim()) {
-    if (out.length > 0 && buf.trim().length < 220 && out[out.length - 1].length + buf.trim().length + 2 <= maxChars) {
-      out[out.length - 1] = `${out[out.length - 1]}\n\n${buf.trim()}`;
-    } else if (buf.trim().length >= 80) {
-      out.push(buf.trim());
-    }
-  }
-  return out.length > 0 ? out : [clean];
 }
 
 const PUNCT_AND_SPACE_RE =
@@ -739,7 +709,19 @@ function seedFromString(str) {
  *   priority, chapter-boundary resets, foreshadowing dedup, and strict JSON validation (no silent fallback).
  * Supports per-chunk disk persistence, checkpoint resume, and optional general Chinese replay mixing.
  */
-export async function synthesizeMemoryAlignedSft({
+export async function synthesizeMemoryAlignedSft(options) {
+  const budget = await createBudget(options);
+  try {
+    return await synthesizeWithBudget({...options,budget});
+  } finally {
+    budget.close();
+  }
+}
+
+async function synthesizeWithBudget({
+  budget,
+  migrate = false,
+  repair = false,
   datasetRow,
   userId,
   outputName,
@@ -750,6 +732,8 @@ export async function synthesizeMemoryAlignedSft({
   mixGeneralReplay = true,
   replayRatio = 0.2,
   maxSamples = 100,
+  wholeBook = false,
+  prepareRecords,
   provider = 'worker', // 'editor_api' | 'external' | 'worker'
   externalConfig = null,
   resume = true,
@@ -760,6 +744,9 @@ export async function synthesizeMemoryAlignedSft({
   if (!datasetRow?.file_path || !fs.existsSync(datasetRow.file_path)) {
     throw new Error('源数据集文件不存在');
   }
+  const migration = migrate ? getImport(datasetRow.id) : null;
+  if (migrate && (!migration || datasetRow.format !== 'messages')) throw new Error('请先检查旧数据集的原文和剧情匹配情况');
+  if (migrate) { synthMode='style_rewrite'; mixGeneralReplay=false; }
   const effectiveMode = synthMode === 'outline_prose' ? 'outline_prose' : 'style_rewrite';
   const qualityFloor = Math.max(1, Math.min(5, Number(minQualityScore) || 3));
 
@@ -771,7 +758,7 @@ export async function synthesizeMemoryAlignedSft({
 
   /** @type {Array<{ text: string, chapterStart: boolean, chapterTitle: string }>} */
   const rawEntries = [];
-  for (const line of lines) {
+  for (const line of migrate ? [] : lines) {
     try {
       const obj = JSON.parse(line);
       const txt =
@@ -780,9 +767,10 @@ export async function synthesizeMemoryAlignedSft({
           : typeof obj.output === 'string' && obj.output.trim()
             ? obj.output.trim()
             : '';
-      if (txt.length >= 60) {
+      if (txt.length >= 60 || obj.bookSpan) {
         rawEntries.push({
           text: txt,
+          prepared: Boolean(obj.bookSpan),
           chapterStart: Boolean(obj.chapterStart),
           chapterTitle: String(obj.chapterTitle || '').trim(),
         });
@@ -797,46 +785,49 @@ export async function synthesizeMemoryAlignedSft({
   /** @type {Array<{ origIndex: number, prose: string, chunkHash: string, chapterStart: boolean, chapterTitle: string }>} */
   const chunks = [];
   let prevRawChunk = '';
-  for (const entry of rawEntries) {
-    const deduped = prevRawChunk ? stripOverlapPrefix(prevRawChunk, entry.text) : entry.text;
+  let pendingBoundary = false;
+  for (const [sourceIndex,entry] of rawEntries.entries()) {
+    const deduped = prevRawChunk && !entry.chapterStart ? stripOverlapPrefix(prevRawChunk, entry.text) : entry.text;
     prevRawChunk = entry.text;
 
     const { chapterTitle: detectedHeading, body: headingStripped } = stripLeadingChapterHeading(deduped);
-    const cleaned = stripFootnoteAnnotations(headingStripped || deduped);
-    if (cleaned.length < 100) continue;
+    // Reviewed spans have zero overlap and already went through the chapter cleaner.
+    // Never strip math/coordinates or lose a gap when a short fragment is CPT-only.
+    const cleaned = entry.prepared ? entry.text : stripFootnoteAnnotations(headingStripped || deduped);
+    if (cleaned.length < 100) { pendingBoundary = true; continue; }
 
-    const isChapStart = Boolean(entry.chapterStart || detectedHeading);
+    const isChapStart = Boolean(pendingBoundary || entry.chapterStart || (!entry.prepared && detectedHeading));
+    pendingBoundary = false;
     const chapTitle = entry.chapterTitle || detectedHeading;
 
-    if (effectiveMode === 'style_rewrite') {
-      const subParts = splitOverlongChunkForRewrite(cleaned, 950, 1350);
-      subParts.forEach((sub, idx) => {
-        if (sub.length >= 100) {
-          chunks.push({
-            origIndex: chunks.length,
-            prose: sub,
-            chunkHash: hashShort(sub),
-            chapterStart: isChapStart && idx === 0,
-            chapterTitle: chapTitle,
-          });
-        }
-      });
-    } else {
-      chunks.push({
-        origIndex: chunks.length,
-        prose: cleaned,
-        chunkHash: hashShort(cleaned),
-        chapterStart: isChapStart,
-        chapterTitle: chapTitle,
-      });
+    // Input rows are authorial units. Final subdivision depends on the actual encoded pair.
+    chunks.push({origIndex:chunks.length, sourceIndex, prose:cleaned, chunkHash:hashShort(cleaned),
+      chapterStart:isChapStart, chapterTitle:chapTitle});
+  }
+  chunks.forEach((c,i) => {
+    c.sceneEnd = i === chunks.length-1 || chunks[i+1].chapterStart;
+    c.prev = i > 0 && !c.chapterStart ? chunks[i-1].prose.slice(-160) : '';
+  });
+
+  if (migration) {
+    for (const entry of migration.entries) {
+      if (['unmatched','invalid'].includes(entry.status)) continue;
+      const original = JSON.parse(lines[entry.index]);
+      const plot = getPlot(entry.plotId);
+      const prose = original.messages.at(-1).content.trim();
+      if (entry.status !== 'replay' && !plot) throw new Error('历史剧情记录缺失，请重新检查');
+      const task = ['creative','outline','replay'].includes(entry.status) ? entry.status : null;
+      chunks.push({origIndex:entry.index,chunkHash:hashShort(prose),prose,
+        sourceId:plot?.source.id,sourceIndex:plot?.source.index,offset:plot?.source.offset,
+        sceneEnd:plot?.source.sceneEnd,prev:plot?.source.prev || '',plotId:entry.plotId,
+        plotStyle:plot?.fields.styleNote,auxiliary:task?{task,messages:original.messages}:null});
     }
   }
-
   if (chunks.length === 0) {
     throw new Error('源数据集中没有可用于反向提炼的纯文本正文片段（单段需不少于 100 字）');
   }
 
-  const limit = Math.max(1, Math.min(2000, Number(maxSamples) || 100));
+  const limit = migrate || wholeBook ? chunks.length : Math.max(1, Math.min(2000, Number(maxSamples) || 100));
   const targetChunks =
     effectiveMode === 'style_rewrite' ? selectStratifiedChunks(chunks, limit) : chunks.slice(0, limit);
   const defaultSuffix = effectiveMode === 'style_rewrite' ? '-StyleRewrite-SFT' : '-Outline-SFT';
@@ -849,11 +840,12 @@ export async function synthesizeMemoryAlignedSft({
   }
 
   // Restore persisted per-chunk progress ONLY when mode, prompt version, style/theme config, AND chunk hash match
-  const STYLE_REWRITE_PROMPT_VERSION = 3;
+  const splits = [];
+  const inputHash = hashShort(lines.join("\n"));
   const synthConfigHash = hashShort(
     JSON.stringify({
-      effectiveMode,
-      promptVersion: effectiveMode === 'style_rewrite' ? STYLE_REWRITE_PROMPT_VERSION : 1,
+      effectiveMode, inputHash, migration:migration?.revision, repair, budget:budget.config, provider, editor:externalConfig?.model, mixGeneralReplay, replayRatio,
+      promptVersion: REWRITE_VERSION,
       styleHint: String(styleHint || '').trim(),
       bookTheme: String(bookTheme || '').trim(),
       qualityFloor,
@@ -861,23 +853,31 @@ export async function synthesizeMemoryAlignedSft({
     })
   );
   const byIndex = new Map();
-  let ckptModeMatches = true;
+  const divide = (index, expectedHash) => {
+    const source = targetChunks[index];
+    if (!source || source.chunkHash !== expectedHash) return false;
+    const pieces = splitNatural(source.prose);
+    if (!pieces) return false;
+    targetChunks.splice(index,1,...pieces.map((prose,n)=>({
+      ...source,prose,plotId:null,chunkHash:hashShort(prose), chapterStart:!n && source.chapterStart,
+      offset:(source.offset || 0)+(n?source.prose.lastIndexOf(prose):0),
+      prev:n ? pieces[0].slice(-160) : source.prev, sceneEnd:Boolean(n && source.sceneEnd),
+    })));
+    splits.push({index,hash:expectedHash});
+    return true;
+  };
+  let ckptModeMatches = false;
   if (resume && fs.existsSync(metaPath)) {
-    try {
-      const prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-      if (
-        (prevMeta?.synthMode && prevMeta.synthMode !== effectiveMode) ||
-        (effectiveMode === 'style_rewrite' && prevMeta?.synthPromptVersion !== STYLE_REWRITE_PROMPT_VERSION) ||
-        (prevMeta?.configHash && prevMeta.configHash !== synthConfigHash)
-      ) {
-        ckptModeMatches = false;
-        clearSynthCheckpoint(datasetRow.id);
+    let prevMeta;
+    try { prevMeta = JSON.parse(fs.readFileSync(metaPath,'utf8')); } catch { /* discard invalid metadata */ }
+    if (prevMeta?.configHash === synthConfigHash && prevMeta?.synthPromptVersion === REWRITE_VERSION) {
+      for (const step of prevMeta.splits || []) {
+        if (!divide(step.index,step.hash)) throw new Error('断点分段与原文不符，请关闭续传重新提炼');
       }
-    } catch {
-      // ignore corrupted meta
+      ckptModeMatches = true;
     }
   }
-
+  if (!ckptModeMatches && resume) clearSynthCheckpoint(datasetRow.id);
   if (resume && ckptModeMatches && fs.existsSync(jsonlPath)) {
     const rawCkpt = fs.readFileSync(jsonlPath, 'utf8').split(/\r?\n/);
     for (const line of rawCkpt) {
@@ -887,7 +887,7 @@ export async function synthesizeMemoryAlignedSft({
         const entry = JSON.parse(trimmed);
         if (typeof entry.index === 'number' && entry.index >= 0 && entry.index < targetChunks.length) {
           const expectedHash = targetChunks[entry.index]?.chunkHash;
-          if (entry.chunkHash && expectedHash && entry.chunkHash !== expectedHash) {
+          if (entry.chunkHash !== expectedHash) {
             continue;
           }
           if (entry.record || entry.skipped) {
@@ -914,6 +914,7 @@ export async function synthesizeMemoryAlignedSft({
   };
 
   let keptCount = 0;
+  let reused = 0, extracted = 0, apiCalls = 0;
   let skippedLowQuality = 0;
   let skippedFailed = 0;
 
@@ -925,6 +926,7 @@ export async function synthesizeMemoryAlignedSft({
       else skippedFailed += 1;
     } else if (entry.record) {
       keptCount += 1;
+      reused++;
     }
     if (effectiveMode === 'outline_prose') {
       if (targetChunks[idx]?.chapterStart) {
@@ -941,14 +943,15 @@ export async function synthesizeMemoryAlignedSft({
       JSON.stringify({
         datasetId: datasetRow.id,
         datasetName: datasetRow.name,
+        wholeBook,
         outputName: finalName,
         synthMode: effectiveMode,
-        synthPromptVersion: effectiveMode === 'style_rewrite' ? STYLE_REWRITE_PROMPT_VERSION : 1,
-        configHash: synthConfigHash,
+        synthPromptVersion: REWRITE_VERSION,
+        configHash: synthConfigHash, splits, budget: budget.config,
         totalTarget: targetChunks.length,
         maxSamples: limit,
         completedCount: byIndex.size,
-        keptCount,
+        keptCount,reused,extracted,apiCalls,
         skippedLowQuality,
         skippedFailed,
         updatedAt: Date.now(),
@@ -973,6 +976,8 @@ export async function synthesizeMemoryAlignedSft({
   }
 
   const runLlmCall = async (messages, { temperature = 0.25, maxTokens = 2000 } = {}) => {
+    if (migrate && !repair) throw new Error('仅复用模式禁止调用编辑脑');
+    apiCalls++;
     if (provider === 'external' || provider === 'editor_api') {
       if (!externalConfig?.baseUrl || !externalConfig?.model) {
         throw new Error('请先在「节点与权限」配置强模型编辑脑 API（如 DeepSeek），或手动填写外部 API 参数');
@@ -992,6 +997,22 @@ export async function synthesizeMemoryAlignedSft({
 
   const cleanField = (val, fallback = '') => stripInlineFootnoteMarkers(String(val || fallback)).trim();
 
+  const skip = (index,skipType,skipReason) => {
+    const entry = {index,chunkHash:targetChunks[index].chunkHash,skipped:true,skipType,skipReason};
+    fs.appendFileSync(jsonlPath, JSON.stringify(entry)+'\n','utf8');
+    byIndex.set(index,entry);
+    skippedFailed++;
+    writeMeta();
+    onProgress?.({stage:'saved_chunk',completed:byIndex.size,current:byIndex.size,total:targetChunks.length,
+      keptCount,skippedLowQuality,skippedFailed,reused,extracted,apiCalls});
+  };
+  const splitOrSkip = (index, reason) => {
+    const chunkHash = targetChunks[index].chunkHash;
+    if (divide(index,chunkHash)) { writeMeta(); return true; }
+    skip(index,'over_budget',reason+'，没有足够长的自然分界，已跳过完整原段');
+    return false;
+  };
+
   for (let i = 0; i < targetChunks.length; i++) {
     if (byIndex.has(i)) continue;
     if (signal?.aborted) {
@@ -1005,6 +1026,55 @@ export async function synthesizeMemoryAlignedSft({
 
     const chunkItem = targetChunks[i];
     const prose = chunkItem.prose;
+    const source = {id:chunkItem.sourceId || datasetRow.id,index:chunkItem.sourceIndex ?? chunkItem.origIndex,
+      offset:chunkItem.offset || 0,prev:chunkItem.prev,sceneEnd:chunkItem.sceneEnd,prose};
+    const origin = {datasetId:datasetRow.id,index:chunkItem.origIndex,provider,model:externalConfig?.model || ''};
+    if (chunkItem.auxiliary) {
+      const {task,messages} = chunkItem.auxiliary;
+      const variants = [messages];
+      const marker = task==='creative'?'【叙事人称】':task==='outline'?'【叙事人称要求】':'';
+      const at = marker ? messages.at(-2).content.indexOf(marker) : -1;
+      if (at>0) variants.push([...messages.slice(0,-2),{role:'user',content:messages.at(-2).content.slice(at)},messages.at(-1)]);
+      const record=await fitMessages(budget,variants,{task,plotId:chunkItem.plotId});
+      if (record.overflow) { skip(i,'over_budget',task+' 独立任务超限，保留原样本供复核'); continue; }
+      const entry={index:i,chunkHash:chunkItem.chunkHash,record};
+      fs.appendFileSync(jsonlPath,JSON.stringify(entry)+'\n','utf8');
+      byIndex.set(i,entry);
+      keptCount++; reused++;
+      writeMeta();
+      onProgress?.({stage:'saved_chunk',completed:byIndex.size,current:byIndex.size,total:targetChunks.length,
+        keptCount,skippedLowQuality,skippedFailed,reused,extracted,apiCalls});
+      continue;
+    }
+    const task = effectiveMode==='style_rewrite'?'rewrite':'outline';
+    const linked = getPlot(chunkItem.plotId);
+    const cached = linked?.kind===task ? linked : findPlot(source.id,prose,task);
+    // A previous small-budget job may already cover the full source with independently
+    // extracted children. Reuse those boundaries if no whole-scene plot exists.
+    if (!cached && task==='rewrite') {
+      const pieces=splitNatural(prose);
+      if (pieces && pieces.some(piece=>findPlot(source.id,piece,task))) {
+        if (divide(i,chunkItem.chunkHash)) { writeMeta(); i--; continue; }
+      }
+    }
+    if (!cached && migrate && !repair) {
+      skip(i,'needs_repair',linked?.origin.reason || '拆分后需单独提炼');
+      continue;
+    }
+    if (!cached && resume) {
+      const failed = findPlot(source.id,prose,'failed_'+task);
+      if (failed) {skip(i,'failed_validation',failed.fields.reason);continue;}
+    }
+    if (prose.length > PROSE_EXTRACT_MAX_CHARS) {
+      if (splitOrSkip(i,'原段超过编辑脑提炼窗口')) i--;
+      continue;
+    }
+    // Avoid asking the editor for an unusable full draft when the answer alone exceeds the budget.
+    const minimum = await budget.measure([{role:'user',content:'续写'},{role:'assistant',content:prose}]);
+    if (minimum.tokens > budget.config.cutoffLen) {
+      if (splitOrSkip(i,'仅正文与最短模板已有 '+minimum.tokens+' tokens，超过 '+budget.config.cutoffLen)) i--;
+      continue;
+    }
     onProgress?.({
       stage: 'running',
       current: byIndex.size + 1,
@@ -1017,45 +1087,13 @@ export async function synthesizeMemoryAlignedSft({
 
     if (effectiveMode === 'style_rewrite') {
       const targetMaxTokens = Math.min(3072, Math.max(1200, Math.round(prose.length * 1.4) + 400));
-      const extractMessages = [
-        {
-          role: 'system',
-          content:
-            '你是中文小说语料工程专家，正在为「文风迁移微调（压缩剧情逻辑草稿 → 目标作家原著）」构造高质量训练对。\n' +
-            '请阅读给定的原著小说片段，完成两件事，并严格只输出一个合法 JSON 对象（不要任何 Markdown 解释文字）：\n' +
-            '1. 质量把关：判断该片段是否具有清晰的情节/场景/描写/推演价值且值得用于文风训练。如果全是过场废话、乱码、目录、单纯碎片对话且无文风价值，设 "keep": false。\n' +
-            '2. 信息瓶颈压缩去风格改写（plainDraft）：将原著改写并压缩成一份【干瘪、紧凑、平实客观的剧情事实骨架草稿】，刻意拉开与原著的表达差距，防止微调模型学成照抄输入。\n' +
-            '   - 篇幅硬要求：plainDraft 字数必须压缩在原著的 35%～60% 之间（严禁写成与原著等长！）。\n' +
-            '   - 彻底打碎句式（严禁照抄开头与逐句同义替换）：先通读全段，换全新切入顺序和句式结构重述，严禁沿用原著开头十余字或连续照抄任意20字以上片段。\n' +
-            '   - 保留戏剧张力与信息边界、删光文学修辞：剥离原著的比喻、意象渲染与作者节奏，但必须清楚写明人物真实意图、谁对谁隐瞒/撒谎、谁知道/不知道什么、否定与条件关系、以及本场核心冲突落点。\n' +
-            '   - 直接对话改间接转述：将引号原话改为包含说话人、对象与潜台词意图的间接转述（仅专有名词、关键数字和决定结局的短语可保留），严禁整句照搬原台词。\n' +
-            '   - 100% 保留硬事实：全部人名、地名、装备/科技/物理专有名词、精确数值与单位、因果推演链与情节转折顺序必须完整保留，不可遗漏或瞎编。\n' +
-            'JSON 字段定义：\n' +
-            '{\n' +
-            '  "keep": true或false,\n' +
-            '  "qualityScore": 1到5的整数（5=极具代表性的高质量场景/推演/描写，3=合格正常情节，1-2=水文/碎片/噪声）,\n' +
-            '  "skipReason": "若 keep 为 false 或分数低于 3，简述原因；否则留空",\n' +
-            '  "narrativePov": "仅看引号外叙述正文，以「第一人称」「第三人称」或「第二人称」开头",\n' +
-            '  "styleNote": "用15-30字精准概括这段原著最突出的文风与节奏特征",\n' +
-            '  "sceneGoal": "用35-70字写出本场的核心冲突、人物处境与需要达成的戏剧落点（不剧透后续，用于混合自由创作样本）",\n' +
-            '  "plainDraft": "压缩去风格后的剧情分镜逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
-            '}\n' +
-            '注意：不要保留或生成任何 [1]、[2]、注： 等脚注标记，不要在 plainDraft 中输出章节标题。',
-        },
-        {
-          role: 'user',
-          content:
-            (styleHint ? `【目标作家文风参考】${styleHint}\n` : '') +
-            (bookTheme ? `【作品主题参考】${bookTheme}\n` : '') +
-            `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字；plainDraft 目标约 ${Math.max(80, Math.round(prose.length * 0.45))} 字）】\n${buildProseExcerptForExtraction(prose)}`,
-        },
-      ];
+      const extractMessages = buildDraftExtractionMessages({prose,i,sceneEnd:chunkItem.sceneEnd,styleHint,bookTheme});
 
-      let parsed = null;
-      let validRewrite = false;
+      let parsed = cached ? {...cached.fields,_cleanPlainDraft:cached.fields.plainDraft} : null;
+      let validRewrite = Boolean(cached);
       let lastRejectReason = '';
 
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; !cached && attempt < 3; attempt++) {
         let rawReply = '';
         try {
           const retryMessages =
@@ -1126,14 +1164,21 @@ export async function synthesizeMemoryAlignedSft({
           continue;
         }
 
+        const missing = missingQuantities(prose,draftText);
+        const invented = missingQuantities(draftText,prose);
+        if (missing.length || invented.length) {
+          lastRejectReason = '量值不一致，缺少 ' + missing.join('、') + '，多出 ' + invented.join('、');
+          continue;
+        }
         parsed._cleanPlainDraft = draftText;
         validRewrite = true;
         break;
       }
 
       if (!validRewrite || !parsed) {
+        rememberPlot(source,'failed_rewrite',{reason:lastRejectReason || '提炼质检失败'},origin);
         const skipEntry = {
-          index: i,
+          index: i, chunkHash: chunkItem.chunkHash,
           skipped: true,
           skipType: 'failed_validation',
           skipReason: lastRejectReason || '反推质检失败已跳过',
@@ -1154,11 +1199,16 @@ export async function synthesizeMemoryAlignedSft({
         continue;
       }
 
+      const plotId = cached?.id || rememberPlot(source,'rewrite',{
+        ...parsed,plainDraft:parsed._cleanPlainDraft || '',_cleanPlainDraft:undefined,
+        styleNote:cleanField(styleHint || chunkItem.plotStyle),sceneGoal:cleanField(parsed.sceneGoal),
+      },origin);
+      if (cached) reused++; else extracted++;
       const keepFlag = parsed.keep !== false;
       const score = Number(parsed.qualityScore ?? 3);
       if (!keepFlag || (Number.isFinite(score) && score < qualityFloor)) {
         const skipEntry = {
-          index: i,
+          index: i, chunkHash: chunkItem.chunkHash,
           skipped: true,
           skipType: 'low_quality',
           qualityScore: score,
@@ -1181,67 +1231,19 @@ export async function synthesizeMemoryAlignedSft({
       }
 
       const narrativePov = normalizeNarrativePov(parsed.narrativePov, prose);
-      // Conditioning dropout (~15%): when user specifies a styleHint (e.g. "刘慈欣硬科幻"), keep it
-      // verbatim on ~85% of samples for precise trigger/multi-style switching, and omit it on ~15%
-      // so leaving style blank at inference also preserves the trained voice. When styleHint is empty,
-      // stay purely unconditional (never inject noisy per-chunk LLM-guessed style sentences).
-      const explicitStyle = cleanField(styleHint);
-      const dropStyleCondition = explicitStyle && keptCount % 7 === 6;
-      const sampleStyleTag = explicitStyle && !dropStyleCondition ? explicitStyle : '';
-      const plainDraft = parsed._cleanPlainDraft;
-
-      // Only pass previous styled tail when truly adjacent in the original corpus inside the same chapter!
-      // Drop tail on ~25% of samples so standalone rewrites (first scene / probe) stay equally strong.
-      const prevTargetChunk = i > 0 ? targetChunks[i - 1] : null;
-      const isTrulyAdjacent = Boolean(
-        prevTargetChunk &&
-          chunkItem.origIndex === prevTargetChunk.origIndex + 1 &&
-          !chunkItem.chapterStart
-      );
-      const prevStyledTail =
-        isTrulyAdjacent && keptCount % 4 !== 0
-          ? extractCleanTailForPrompt(prevTargetChunk.prose, 160)
-          : '';
-
-      // Mix ~14% direct creative-scene samples (using extracted sceneGoal) so the LoRA does not
-      // over-specialize 98%+ of its tokens to draft-copying and retains free scene-writing fluency.
-      const sceneGoal = stripFootnoteAnnotations(cleanField(parsed.sceneGoal));
-      const makeCreativeVariant = Boolean(sceneGoal.length >= 18 && keptCount % 7 === 3);
-
-      const record = makeCreativeVariant
-        ? {
-            messages: [
-              {
-                role: 'system',
-                content: [
-                  CREATIVE_SCENE_SYSTEM_BASE,
-                  `叙事人称锁定：${narrativePov}`,
-                  sampleStyleTag ? `目标文风：${sampleStyleTag}` : '',
-                ]
-                  .filter(Boolean)
-                  .join('\n\n'),
-              },
-              {
-                role: 'user',
-                content: [
-                  prevStyledTail ? `【前文衔接末尾（紧接往下写，严禁重复）】\n${prevStyledTail}` : '',
-                  `【叙事人称】${narrativePov}`,
-                  `【本场创作指令】\n${sceneGoal}`,
-                ]
-                  .filter(Boolean)
-                  .join('\n\n'),
-              },
-              { role: 'assistant', content: prose },
-            ],
-          }
-        : {
-            messages: [
-              { role: 'system', content: buildStyleRewriteSystemPrompt({ narrativePov, styleNote: sampleStyleTag }) },
-              { role: 'user', content: buildStyleRewriteUserPrompt({ plainDraft, prevStyledTail, narrativePov }) },
-              { role: 'assistant', content: prose },
-            ],
-          };
-
+      const targetChars = prose.replace(/\s+/gu,'').length;
+      const sceneEnd = Boolean(chunkItem.sceneEnd);
+      const tail = chunkItem.prev?.trim() || '';
+      const variants = [...new Set([tail,tail.slice(-80),''])].map(prevStyledTail => [
+        ...buildStyleRewriteMessages({plainDraft:parsed._cleanPlainDraft,prevStyledTail,
+          narrativePov,styleNote:cleanField(styleHint || chunkItem.plotStyle || cached?.fields.styleNote),targetChars,sceneEnd}),
+        {role:'assistant',content:prose},
+      ]);
+      const record = await fitMessages(budget,variants,{task:'rewrite',plotId,sceneEnd,targetChars});
+      if (record.overflow) {
+        if (splitOrSkip(i,record.overflow+' tokens 超过 '+budget.config.cutoffLen)) i--;
+        continue;
+      }
       const ckptEntry = { index: i, chunkHash: chunkItem.chunkHash, record, qualityScore: score };
       fs.appendFileSync(jsonlPath, JSON.stringify(ckptEntry) + '\n', 'utf8');
       byIndex.set(i, ckptEntry);
@@ -1253,7 +1255,7 @@ export async function synthesizeMemoryAlignedSft({
         current: byIndex.size,
         total: targetChunks.length,
         completed: byIndex.size,
-        keptCount,
+        keptCount,reused,extracted,apiCalls,
         skippedLowQuality,
         skippedFailed,
       });
@@ -1298,8 +1300,8 @@ export async function synthesizeMemoryAlignedSft({
       },
     ];
 
-    let parsed = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let parsed = cached?.fields || null;
+    for (let attempt = 0; !cached && attempt < 3; attempt++) {
       let rawReply = '';
       try {
         rawReply = await runLlmCall(extractMessages, { temperature: 0.25, maxTokens: 2000 });
@@ -1331,7 +1333,7 @@ export async function synthesizeMemoryAlignedSft({
 
     if (!parsed) {
       const skipEntry = {
-        index: i,
+        index: i, chunkHash: chunkItem.chunkHash,
         skipped: true,
         skipType: 'failed_validation',
         skipReason: 'JSON 解析或细纲校验失败已跳过（避免污染训练集）',
@@ -1346,7 +1348,7 @@ export async function synthesizeMemoryAlignedSft({
     const score = Number(parsed.qualityScore ?? 3);
     if (parsed.keep === false || (Number.isFinite(score) && score < qualityFloor)) {
       const skipEntry = {
-        index: i,
+        index: i, chunkHash: chunkItem.chunkHash,
         skipped: true,
         skipType: 'low_quality',
         qualityScore: score,
@@ -1402,15 +1404,17 @@ export async function synthesizeMemoryAlignedSft({
       `【叙事人称要求】${narrativePov}\n\n` +
       `【本场剧情细纲与指令】\n${sceneOutline}`;
 
-    const record = {
-      messages: [
-        { role: 'system', content: sysParts.join('\n\n') },
-        { role: 'user', content: userPrompt },
-        { role: 'assistant', content: prose },
-      ],
-    };
-
-    const ckptEntry = { index: i, record, sceneSummary, foreshadowingNote, qualityScore: score };
+    const variants = [userPrompt,userPrompt.slice(userPrompt.indexOf('【叙事人称要求】'))].map(content=>[
+      {role:'system',content:sysParts.join('\n\n')},{role:'user',content},{role:'assistant',content:prose},
+    ]);
+    const plotId = cached?.id || rememberPlot(source,'outline',parsed,origin);
+    if (cached) reused++; else extracted++;
+    const record = await fitMessages(budget,variants,{task:'outline',plotId});
+    if (record.overflow) {
+      if (splitOrSkip(i,record.overflow+' tokens 超过 '+budget.config.cutoffLen)) i--;
+      continue;
+    }
+    const ckptEntry = { index: i, chunkHash:chunkItem.chunkHash, record, sceneSummary, foreshadowingNote, qualityScore: score };
     fs.appendFileSync(jsonlPath, JSON.stringify(ckptEntry) + '\n', 'utf8');
     byIndex.set(i, ckptEntry);
     keptCount += 1;
@@ -1437,9 +1441,10 @@ export async function synthesizeMemoryAlignedSft({
     .filter((entry) => entry && !entry.skipped && entry.record)
     .map((entry) => entry.record);
 
+  const budgetSkips = [...byIndex.values()].filter(e=>e.skipType==='over_budget');
   if (orderedRecords.length === 0) {
     clearSynthCheckpoint(datasetRow.id);
-    throw new Error('所有片段均未通过质量或格式校验，请检查源文本内容或调低质量阈值后重试。');
+    throw new Error('没有通过校验的样本。' + (budgetSkips[0]?.skipReason || [...byIndex.values()][0]?.skipReason || '请检查原文和提炼质量'));
   }
 
   let finalRecords = orderedRecords;
@@ -1457,6 +1462,15 @@ export async function synthesizeMemoryAlignedSft({
     mixedReplayCount = mixed.mixedReplayCount;
   }
 
+  const complete = [];
+  let skippedReplay = 0;
+  for (const row of finalRecords) {
+    if (row.sftBudget) { complete.push(row); continue; }
+    const replay = await fitMessages(budget,[row.messages],{task:'replay'});
+    if (replay.overflow) { skippedReplay++; mixedReplayCount--; }
+    else complete.push(replay);
+  }
+  finalRecords = prepareRecords ? prepareRecords(complete) : complete;
   const saved = saveDatasetRecords({
     userId,
     name: finalName,
@@ -1470,6 +1484,12 @@ export async function synthesizeMemoryAlignedSft({
   const synthStats = {
     synthMode: effectiveMode,
     totalProcessed: targetChunks.length,
+    reused,extracted,apiCalls,unmatched:migration?.summary.unmatched || 0,invalid:migration?.summary.invalid || 0,
+    needsRepair:[...byIndex.values()].filter(e=>e.skipType==='needs_repair').length,
+    failures:[...byIndex.values()].filter(e=>e.skipped).slice(0,30).map(e=>({index:e.index,reason:e.skipReason})),
+    budget: budget.config, splitCount:splits.length, overBudget:budgetSkips.length, skippedReplay,
+    maxTokens:Math.max(...finalRecords.map(r=>r.sftBudget.tokens)),
+    budgetErrors:budgetSkips.slice(0,20).map(e=>({index:e.index,reason:e.skipReason})),
     keptNovelSamples: orderedRecords.length,
     skippedLowQuality,
     skippedFailed,
