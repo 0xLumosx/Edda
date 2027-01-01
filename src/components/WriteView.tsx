@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageLoading } from './Brand';
+import { focusReview, ReviewList, useReviewJump } from './ReviewLocations';
+import { chapterReview, proseParagraphs, quoteLocations } from '../lib/reviewLocations';
 import {
   ArrowUp,
   ArrowsClockwise,
@@ -28,6 +30,7 @@ import {
   TARGET_WORD_OPTIONS,
 } from '../data/presets';
 import { api } from '../lib/api';
+import { gpuDisplayName, liveEngine } from '../lib/gpuLabels';
 import { basicChapterMemory, usableLedger } from '../lib/writingMemory';
 import { writeSegment } from '../lib/proseGuard';
 import { inspectProse } from '../lib/proseQuality';
@@ -248,6 +251,25 @@ export const WriteView: React.FC<WriteViewProps> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorNode, setInspectorNode] = useState<ModelsResponse['activeWorker']>();
+  useEffect(() => {
+    if (!isActive || !inspectorOpen) return;
+    let disposed = false;
+    let timer: number;
+    async function refreshNode() {
+      try {
+        if (document.visibilityState !== 'visible') return;
+        const { activeWorker } = await api.models();
+        if (!disposed) setInspectorNode(activeWorker);
+      } catch {
+        if (!disposed) setInspectorNode(undefined);
+      } finally {
+        if (!disposed) timer = window.setTimeout(refreshNode, 5000);
+      }
+    }
+    void refreshNode();
+    return () => { disposed = true; window.clearTimeout(timer); setInspectorNode(undefined); };
+  }, [isActive, inspectorOpen]);
   const [memoryTab, setMemoryTab] = useState<'theme' | 'roadmap' | 'chars' | 'foreshadow' | 'ledger'>('theme');
   const [expandedRoadmapNum, setExpandedRoadmapNum] = useState<number | null>(1);
   const [thinkingOpen, setThinkingOpen] = useState(true);
@@ -428,6 +450,14 @@ export const WriteView: React.FC<WriteViewProps> = ({
   );
 
   const pendingMemoryDiff = activeChapter && pendingArchives[activeChapter.id];
+  const reviewPanel = useRef<HTMLElement>(null);
+  const memoryPanel = useRef<HTMLElement>(null);
+  const criticPanel = useRef<HTMLElement>(null);
+  const review = useReviewJump(activeChapter?.content || '',activeChapter?.id || '');
+  const reviewItems = useMemo(()=>!isStreaming && activeChapter?.archiveState === 'review'
+    ? chapterReview(activeChapter.content,activeChapter.thinking,activeChapter.prompt) : [],
+    [isStreaming,activeChapter?.archiveState,activeChapter?.content,activeChapter?.thinking,activeChapter?.prompt]);
+  const criticCount = criticResult?.chapterId === activeChapter?.id ? criticResult?.issues.length : 0;
   const activeChapterIndex = useMemo(
     () => chapters.findIndex((c) => c.id === activeChapter?.id),
     [chapters, activeChapter]
@@ -1024,6 +1054,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
     setMobileSidebarOpen(false);
   };
 
+  const openChapterReview = (id:string) => {
+    handleSelectChapter(id);
+    requestAnimationFrame(()=>focusReview(reviewPanel.current));
+  };
+
   const handleCreateNovel = async (targetMode?: NovelWorkMode) => {
     if (novelActionBusy) return;
     if (isStreaming) {
@@ -1338,7 +1373,9 @@ export const WriteView: React.FC<WriteViewProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
     await flushPendingSaves();
-    if (prior && !prevChapter && !isShort) showToast('上一章未完成或待复核，暂不带入本章记忆');
+    if (prior && !prevChapter && !isShort) showToast(prior.archiveState==='review'
+      ? '上一章暂未带入本章记忆。点章节目录里的「待复核」查看。'
+      : '上一章未完成，暂不带入本章记忆');
     if (prevChapter && !isShort && novel.injectIntoPrompt) await archiving.current.get(prevChapter.id);
     // Compile scene-scoped, budget-enforced 50K-word 4-layer memory context (L0 Canon/Physics + L1 Arc/Roadmap + L2 Cast/Epistemic/Foreshadow + L3 Ledger/Hybrid-RAG)
     let compiledMemoryText = '';
@@ -1688,7 +1725,8 @@ export const WriteView: React.FC<WriteViewProps> = ({
         }
         if (alerts.length) {
           reviewNeeded = true;
-          finalThinking = [finalThinking, '【待复核】\n' + alerts.join('\n')].filter(Boolean).join('\n\n');
+          const scope = baseContent && '【续写范围】前文 '+countProseChars(baseContent)+' 字，新增 '+quality.chars+' 字';
+          finalThinking = [finalThinking, scope, '【待复核】\n' + alerts.join('\n')].filter(Boolean).join('\n\n');
         }
       }
       const finalPatch: Partial<Chapter> = {
@@ -1733,7 +1771,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             : '本次生成触及长度上限，文末可能未写完；已跳过自动记忆归档，可点「继续」顺接'
         );
       } else if (reviewNeeded) {
-        showToast('正文已保存，构思过程里有待复核项，暂未自动归档');
+        showToast('正文已保存，暂未自动归档。点输入框上方的「待复核」查看原因和位置。');
       } else if (!isActiveRef.current) {
         showToast(`写作后台生成已完成（${countProseChars(finishedCh.content)} 字），切回「写作」即可查看`);
       }
@@ -2179,10 +2217,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
   const isShortStory = novel.workMode === 'short';
   const charCount = countProseChars(activeChapter.content);
-  const paragraphs = activeChapter.content
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const paragraphs = proseParagraphs(activeChapter.content);
   const hasDraft = paragraphs.length > 0;
   const primaryMode: 'write' | 'continue' = hasDraft ? 'continue' : 'write';
   const currentStyleLabel = params.customStyle.trim();
@@ -2392,6 +2427,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       className={`chapter-item ${isAct ? 'is-active' : ''}`}
                       onClick={() => handleSelectChapter(ch.id)}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           handleSelectChapter(ch.id);
@@ -2403,6 +2439,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
                         <span className="chapter-label">{ch.title}</span>
                       </div>
                       <div className="chapter-item-right">
+                        {ch.archiveState==='review' && (
+                          <button type="button" className="chapter-review-link" disabled={isStreaming}
+                            aria-label={'第 '+ch.number+' 章待复核，查看位置'}
+                            onClick={e=>{e.stopPropagation();openChapterReview(ch.id);}}>待复核</button>
+                        )}
                         {words > 0 && <span className="chapter-words">{words}</span>}
                         {chapters.length > 1 && (
                           <button
@@ -3081,7 +3122,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
                       <p className="field-hint">正文已修改，后续章节暂不引用旧版记忆。确认后请重新提炼并写入。</p>
                   )}
                   {activeChapter.archiveState && activeChapter.archiveState !== 'ready' && (
-                    <p className="field-hint">{activeChapter.archiveState === 'draft' ? '章节未完成' : '章节待复核'}，暂不自动归档或用于后续章节。确认正文后可手动提炼并写入记忆。</p>
+                    <p className="field-hint">{activeChapter.archiveState === 'draft' ? '章节未完成' : '章节待复核'}，暂不自动归档或用于后续章节。确认正文后可手动提炼并写入记忆。
+                      {reviewItems.length>0 && <button className="link-btn" type="button"
+                        onClick={()=>openChapterReview(activeChapter.id)}>查看复核清单</button>}
+                    </p>
                   )}
                   <textarea
                     className="minimal-textarea"
@@ -3449,7 +3493,6 @@ export const WriteView: React.FC<WriteViewProps> = ({
                     {thinkingOpen ? <CaretDown size={13} /> : <CaretRight size={13} />}
                     <Brain size={14} />
                     <span>
-                      {activeChapter.thinking.includes('【待复核】') && '待复核 · '}
                       {isStreaming && !hasDraft
                         ? '正在规划剧情…'
                         : `构思过程（${countProseChars(activeChapter.thinking)} 字）`}
@@ -3460,11 +3503,17 @@ export const WriteView: React.FC<WriteViewProps> = ({
               </div>
             )}
 
+            {reviewItems.length>0 && (
+              <section ref={reviewPanel} className="review-panel" aria-label="正文复核清单" tabIndex={-1}>
+                <ReviewList items={reviewItems} review={review}/>
+              </section>
+            )}
+
             {hasDraft ? (
               <article className="prose" aria-live="polite">
                 {paragraphs.map((para, idx) => (
                   <p key={idx}>
-                    {para}
+                    {review.highlight(para.text,para.start)}
                     {isStreaming && idx === paragraphs.length - 1 && (
                       <span className="stream-caret" aria-hidden="true" />
                     )}
@@ -3550,7 +3599,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             )}
 
             {pendingMemoryDiff && pendingMemoryDiff.chapterId === activeChapter.id && (
-              <section className="critic-panel" aria-label="写后四层记忆增量审核">
+              <section ref={memoryPanel} tabIndex={-1} className="critic-panel" aria-label="写后四层记忆增量审核">
                 <div className="critic-head">
                   <div className="toolbar-group" style={{ gap: 7 }}>
                     <BookOpenText size={15} style={{ color: 'var(--accent)' }} />
@@ -3675,7 +3724,7 @@ export const WriteView: React.FC<WriteViewProps> = ({
             )}
 
             {criticResult && criticResult.chapterId === activeChapter.id && (
-              <section className="critic-panel" aria-label="写后防穿帮审校结果">
+              <section ref={criticPanel} tabIndex={-1} className="critic-panel" aria-label="写后防穿帮审校结果">
                 <div className="critic-head">
                   <div className="toolbar-group" style={{ gap: 7 }}>
                     <ShieldCheck
@@ -3722,6 +3771,10 @@ export const WriteView: React.FC<WriteViewProps> = ({
                           </button>
                         </div>
                         {iss.quote && <blockquote className="critic-quote">「{iss.quote}」</blockquote>}
+                        {iss.quote && <div className="review-links">
+                          {quoteLocations(activeChapter.content,[iss.quote]).map(spot=>
+                            <button type="button" key={spot.start} onClick={()=>review.jump(spot)}>{spot.label}</button>)}
+                        </div>}
                         <p className="critic-reason">{iss.reason}</p>
                         {iss.suggestion && <p className="critic-suggest">建议：{iss.suggestion}</p>}
                       </div>
@@ -3735,6 +3788,16 @@ export const WriteView: React.FC<WriteViewProps> = ({
 
         {/* Floating Minimalist Bottom Composer */}
         <section className="composer-dock" aria-label="章节写作指令">
+          {!isStreaming && (reviewItems.length>0 || pendingMemoryDiff || !!criticCount) && (
+            <div className="review-shortcuts">
+              {reviewItems.length>0 && <button type="button" onClick={()=>focusReview(reviewPanel.current)}>
+                <WarningCircle size={15} aria-hidden="true"/>待复核 {reviewItems.length} 项 · 查看位置
+              </button>}
+              {pendingMemoryDiff && <button type="button" onClick={()=>focusReview(memoryPanel.current)}>记忆待确认</button>}
+              {!!criticCount && <button type="button" onClick={()=>focusReview(criticPanel.current)}>查看审校意见 {criticCount} 条</button>}
+              {review.current && <button type="button" onClick={review.clear}>取消高亮</button>}
+            </div>
+          )}
           <div className="composer-card">
             <label className="sr-only" htmlFor="chapter-prompt">
               剧情细纲与指令
@@ -4127,11 +4190,11 @@ export const WriteView: React.FC<WriteViewProps> = ({
                   <span className="stat-val mono">{currentModelDisplay.baseModel}</span>
                 </div>
                 <div className="stat-row">
-                  <span className="stat-key">推理节点</span>
+                  <span className="stat-key">当前默认推理节点</span>
                   <span className="stat-val mono">
-                    {modelsData?.activeWorker
-                      ? `${modelsData.activeWorker.gpuName} (${modelsData.activeWorker.engine || 'transformers'})`
-                      : '离线 / 训练占用'}
+                    {inspectorNode
+                      ? [gpuDisplayName(inspectorNode.id, inspectorNode.gpuName, inspectorNode.gpuName), liveEngine(inspectorNode)].filter(Boolean).join(' · ')
+                      : inspectorNode === null ? '暂无可用节点' : '待确认'}
                   </span>
                 </div>
                 <div className="stat-row">

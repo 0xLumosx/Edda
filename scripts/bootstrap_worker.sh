@@ -31,7 +31,7 @@ echo "[Edda Worker Bootstrap] Uploading worker/*.py to Colab session '${SESSION_
 import os
 os.makedirs('/content/edda_worker', exist_ok=True)
 EOF
-for f in storage_client.py inference_engine.py trainer_engine.py trainer_subprocess.py edda_worker.py; do
+for f in storage_client.py inference_engine.py plot_batch.py trainer_engine.py trainer_subprocess.py edda_worker.py; do
   "${COLAB_BIN}" upload -s "${SESSION_NAME}" "${PROJECT_DIR}/worker/${f}" "/content/edda_worker/${f}"
 done
 

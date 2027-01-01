@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {buildStyleRewriteMessages} from '../src/lib/writingFlow.ts';
+import {trainingVariants} from '../src/lib/writingFlow.ts';
 import {inspectProse} from '../src/lib/proseQuality.ts';
 import {fitMessages} from './sftBudget.mjs';
 import {draftIssue} from './plotMigration.mjs';
@@ -67,9 +67,8 @@ export function collectWorks(raw, manifest) {
 
 export async function renderScene(budget,{draft,tail,answer,pov,style,ending,plotId},allowOverflow=false) {
   const targetChars=length(answer);
-  const variants=[...new Set([tail,tail.slice(-80),''])].map(prevStyledTail=>[
-    ...buildStyleRewriteMessages({plainDraft:draft,prevStyledTail,narrativePov:pov,
-      styleNote:style,targetChars,sceneEnd:ending}),{role:'assistant',content:answer}]);
+  const variants=trainingVariants({plainDraft:draft,prevStyledTail:tail,narrativePov:pov,
+      styleNote:style,targetChars,sceneEnd:ending},answer);
   const result=await fitMessages(budget,variants,{task:'rewrite',targetChars,sceneEnd:ending,...(plotId?{plotId}:{})});
   if (!allowOverflow && result.overflow) throw Error('样本需重新对齐切分，完整长度 '+result.overflow);
   return result;

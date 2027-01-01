@@ -3,13 +3,34 @@ import {partitionWorks} from './workCorpus.mjs';
 import {getPlot,norm,hash} from './plotStore.mjs';
 
 const chapter=/^(?:第[零一二三四五六七八九十百千万两〇\d]+[章节卷部回集]|chapter\s*\d+|序章|序幕|楔子|引子|尾声|终章|前言|后记|正文|附录|目\s*录|[一二三四五六七八九十百\d]+[、.．\s]|[一二三四五六七八九十百\d]+$)/iu;
-const first=/^(?:第[一1]章|chapter\s*1\b)/iu;
+const first=/^(?:第[一1１][章回节]|chapter\s*(?:1|I)\b|[一1１](?:[、.．\s]|$))/iu;
+const numbered=/^(?:第[零一二三四五六七八九十百千万两〇\d０-９]+[章回节]|chapter\s*(?:\d+|[IVX]+)\b|[一二三四五六七八九十百\d０-９]+(?:[、.．\s]|$))/iu;
+const startsBook=s=>first.test(s) || /^(?:序章|序幕|楔子|引子|第一[部卷篇])/u.test(s);
 const separator=/^(?:[-—=*＊_·◆◇★☆]{3,}|[（(【]?(?:全书完|全文完|完)[)）】]?)$/u;
 const bookTitle=/^(?:《[^》]{1,48}》|【[^】]{1,48}】|第[一二三四五六七八九十百\d]+篇[：:、\s]+.{1,40}|篇名[：:].{1,40})$/u;
 const title=s=>s.replace(/^(?:[《【]|#{1,3}\s*|第[一二三四五六七八九十百\d]+篇[：:、\s]+|篇名[：:]\s*)|[》】]$/gu,'').trim();
-const short=s=>s.length>0 && s.length<=26 && !chapter.test(title(s)) && !separator.test(s) &&
+// Dates signed at the end of a preface often sit on a line by themselves
+// immediately before chapter one. Explicitly marked titles remain eligible.
+const dateline=/^[一二三四五六七八九〇○零ＯO\d０-９]{2,4}\s*年(?:\s*[一二三四五六七八九十\d０-９]{1,3}\s*月(?:\s*[一二三四五六七八九十廿\d０-９]{1,3}\s*[日号])?|[春夏秋冬])?$/u;
+const short=s=>s.length>0 && !dateline.test(s) && s.length<=26 && !chapter.test(title(s)) && !numbered.test(title(s)) && !separator.test(s) &&
   !/[。？！…，、：“”‘’；!?；]/u.test(s) && !/^(?:作者|著者|译者|版权|编者|出版|序言|内容简介)/u.test(s);
 export const paragraphs=text=>text.trim().split(/\n+/u).map(t=>t.trim()).filter(Boolean);
+
+// Use the distant chapter order as a structural signal without forwarding
+// text or names from outside the disclosed review window.
+export function chapterCues(lines) {
+  const cues=new Map();
+  let previous='未见编号';
+  for(const [i,s] of lines.entries()) {
+    if(separator.test(s) || bookTitle.test(s)) previous='分隔或篇名';
+    else if(/^(?:序章|序幕|楔子|引子)(?:\s|$)/u.test(s)) previous='序章';
+    else if(numbered.test(s)) {
+      if(first.test(s)) cues.set(i+1,previous);
+      previous='已有编号章节';
+    }
+  }
+  return cues;
+}
 
 // Guesses only. Numbered chapters stay together unless numbering restarts.
 export function detectWorks(lines,original,name) {
@@ -23,29 +44,32 @@ export function detectWorks(lines,original,name) {
   }
   const strong=s=>!chapter.test(title(s)) && (bookTitle.test(s)||toc.has(title(s)));
   const starts=[];
-  let seenChapter=false, prose=0;
+  let seenChapter=false, seenNumber=false, prose=0;
   const add=(i,label,heading,reason)=>{
     starts.push({line:i+1,name:label.slice(0,100),heading,reason});
-    seenChapter=false;prose=0;
+    seenChapter=false;seenNumber=false;prose=0;
   };
   const firstTitle=lines[0]||'';
-  const head=strong(firstTitle) || short(firstTitle) && (lines[1]?.length>=32 || first.test(lines[1]||''));
-  const fallback=[...toc][0]||name;
+  const head=strong(firstTitle) || short(firstTitle) && (lines[1]?.length>=32 || startsBook(lines[1]||''));
+  // A clean-up pass may have stripped the title but retained the prologue.
+  const originalTitle=raw.length>1 && raw[1]===firstTitle && short(raw[0]) && startsBook(firstTitle) ? title(raw[0]) : '';
+  const fallback=originalTitle||[...toc][0]||name;
   add(0,head?title(firstTitle):fallback,head,head?'篇首短标题':'正文起点');
   for (let i=0;i<lines.length;i++) {
     const s=lines[i];
     if (i===0 && head) continue;
     const sep=separator.test(lines[i-1]||'');
-    const numbered=first.test(s);
-    const reset=seenChapter && numbered;
-    const heading=short(s) && (strong(s)||sep||first.test(lines[i+1]||'')||
+    // A prologue followed by chapter one is not a numbering restart.
+    const reset=seenNumber && first.test(s);
+    const heading=short(s) && (strong(s)||sep||startsBook(lines[i+1]||'')||
       (lines[i-1]?.length>=40 && lines[i+1]?.length>=40 && !seenChapter));
     if (i && prose>=80 && (heading||reset||sep && s.length>=40)) {
       add(i,heading?title(s):'作品 '+(starts.length+1),heading,
         reset?'存疑 · 章节编号重新开始':sep?'存疑 · 分隔符后':toc.has(title(s))?'与目录篇名相符':
         bookTitle.test(s)?'独立篇名':'存疑 · 独立短行');
     }
-    if (chapter.test(s)) seenChapter=true;
+    if (numbered.test(s)) seenNumber=true;
+    if (chapter.test(s) || numbered.test(s)) seenChapter=true;
     else if (!separator.test(s)&&!heading) prose+=s.length;
   }
   return starts;

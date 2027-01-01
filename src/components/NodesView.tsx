@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { PageLoading } from './Brand';
+import { gpuRows, OfflineGpuNodes, type KnownGpu } from './OfflineGpuNodes';
 import {
   ArrowsClockwise,
   Brain,
@@ -13,15 +14,22 @@ import {
 } from '@phosphor-icons/react';
 import { DEFAULT_BASE_MODEL } from '../data/presets';
 import { api } from '../lib/api';
+import { liveEngine } from '../lib/gpuLabels';
 import type { AdminOverview, AuthUser, GpuWorker } from '../types';
+
+const nodeStatus: Record<string, string> = {
+  idle: '空闲就绪', loading_model: '加载模型中', switching_model: '切换模型中',
+  inferring: '推理中', training: '训练中', error: '节点异常',
+};
 
 interface NodesViewProps {
   currentUser: AuthUser;
   workers: GpuWorker[];
+  offlineGpus: KnownGpu[];
   showToast: (msg: string) => void;
 }
 
-export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, showToast }) => {
+export const NodesView: React.FC<NodesViewProps> = ({ currentUser, workers, offlineGpus, showToast }) => {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [joinTab, setJoinTab] = useState<'linux' | 'direct'>('linux');
@@ -326,9 +334,24 @@ python3 -u worker/edda_worker.py \\
               <HardDrives size={16} />
               <span>接入 GPU 算力节点</span>
             </h2>
-            <span className="panel-meta tabular">{workers.length} 台在线</span>
+            <span className="panel-meta tabular">
+              {workers.length} 台在线{offlineGpus.length > 0 && ` · ${offlineGpus.length} 台离线`}
+            </span>
           </div>
 
+          {gpuRows(workers, offlineGpus).map((worker) => 'telemetryHistory' in worker ? (
+            <div className="worker-name-line" key={worker.id}>
+              <strong className="worker-name" style={{ overflowWrap: 'anywhere' }}>{worker.name}</strong>
+              <span className="model-tag">{worker.role === 'infer' ? '推理' : worker.role === 'train' ? '训练' : '训练和推理'}</span>
+              <span className="model-tag">{nodeStatus[worker.status] || worker.status}</span>
+              {liveEngine(worker) && <span className="model-tag mono">{liveEngine(worker)}</span>}
+              <span className="panel-meta tabular" style={{ overflowWrap: 'anywhere' }}>
+                {worker.gpuName}
+                {worker.vramTotalMb > 0 && ` · ${(worker.vramTotalMb / 1024).toFixed(1)} GiB`}
+                {worker.baseModel && ` · ${worker.baseModel}`}
+              </span>
+            </div>
+          ) : <OfflineGpuNodes key={worker.id} nodes={[worker]} />)}
           <div className="token-row">
             <div className="token-label">
               <span>Worker Token</span>

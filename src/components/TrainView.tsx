@@ -1867,6 +1867,13 @@ export const TrainView: React.FC<TrainViewProps> = ({
               多题复测 · 导出时用两个种子复测主试写和两道附加题，增加约 5～6 次生成。需填写主试写初稿。
             </label>}
             {probe.mode === 'rewrite' && cfg.probeSuite && <>
+              <label className="field-group">
+                <span className="field-label">每隔几次固定试写复测一组（0 仅在导出时）</span>
+                <input type="number" min={0} max={10000} step={1} className="minimal-input"
+                  value={cfg.probeSuiteInterval??0}
+                  onChange={e=>patchCfg('probeSuiteInterval',Math.min(10000,Math.max(0,Math.trunc(Number(e.target.value)||0))))}/>
+              </label>
+              <p className="field-hint">每组用三个场景、两个随机种子，占用训练卡。监测页可按步数选择一组交给编辑脑核对，训练不会自动发起付费复核。</p>
               <div className="probe-settings">
                 {['水库续写','隔离舱对白'].map((example,i) => (
                   <label className="field-group" key={example}>

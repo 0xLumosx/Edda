@@ -1204,20 +1204,22 @@ export function chunkRawNovelText(rawText, options = {}) {
   return chunks;
 }
 
-export function saveDatasetRecords({ userId, name, filename, format, records, tags = [] }) {
+export const newDatasetId = () => `ds_${crypto.randomBytes(6).toString('hex')}`;
+
+export function saveDatasetRecords({ userId, name, filename, format, records, tags = [] }, datasetId = newDatasetId()) {
   const cleanRecords = records.filter(Boolean);
   if (cleanRecords.length === 0) {
     throw new Error('未解析出任何有效训练样本');
   }
 
   const normalizedTags = normalizeTags(tags);
-  const datasetId = `ds_${crypto.randomBytes(6).toString('hex')}`;
+  if (!/^ds_[0-9a-f]{12}$/.test(datasetId)) throw Error('训练副本 ID 无效');
   const userDir = path.join(DATASETS_DIR, userId);
   fs.mkdirSync(userDir, { recursive: true });
   const filePath = path.join(userDir, `${datasetId}.jsonl`);
 
   const jsonlBody = cleanRecords.map((r) => JSON.stringify(r)).join('\n') + '\n';
-  fs.writeFileSync(filePath, jsonlBody, 'utf8');
+  fs.writeFileSync(filePath, jsonlBody, {encoding:'utf8',flag:'wx'});
 
   const totalChars = cleanRecords.reduce((acc, r) => acc + recordCharLength(r), 0);
   const avgChars = Math.round(totalChars / cleanRecords.length);

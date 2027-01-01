@@ -28,7 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import websockets
 
 from inference_engine import create_inference_engine
-from storage_client import TransferAbortedError, download_adapter, download_dataset, upload_adapter
+from plot_batch import PlotBatcher
+from storage_client import TransferAbortedError, configure_bridge, download_adapter, download_dataset, upload_adapter
 
 SUBPROC_EVENT_PREFIX = "@@EDDA_EVENT@@"
 RELIABLE_EVENT_TYPES = frozenset(
@@ -121,6 +122,7 @@ class EddaWorkerAgent:
         self.base_model = base_model
         self.cache_root = Path(cache_dir).expanduser()
         self.cache_root.mkdir(parents=True, exist_ok=True)
+        self.bridge_ws_url = configure_bridge(self.cache_root, name, server_ws_url)
 
         self.infer_engine = create_inference_engine(
             engine_type=engine,
@@ -131,6 +133,7 @@ class EddaWorkerAgent:
 
         self.status = "loading_model" if role in ("both", "infer") else "idle"
         self.active_infer_stops: Dict[str, threading.Event] = {}
+        self.plots = PlotBatcher(self)
         self.active_train_stop_flag: Optional[Path] = None
         self.active_train_discard_flag: Optional[Path] = None
         self.active_run_id: Optional[str] = None
@@ -216,14 +219,15 @@ class EddaWorkerAgent:
             self.status = "error"
 
     def _build_telemetry_payload(self, stats: Dict[str, Any]) -> Dict[str, Any]:
+        engine, precision = self.plots.runtime()
         return {
             "type": "telemetry",
             "status": self.status,
             "activeRunId": self.active_run_id,
-            "engine": self.engine,
+            "engine": engine,
             "baseModel": self.infer_engine.base_model_id,
             "activeModelKey": self.infer_engine.active_model_key,
-            "precision": self.infer_engine.precision_mode,
+            "precision": precision,
             "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
             **stats,
         }
@@ -313,11 +317,22 @@ class EddaWorkerAgent:
         req_id = str(msg["requestId"])
         stop_event = threading.Event()
         self.active_infer_stops[req_id] = stop_event
+        if msg.get("purpose") == "sft_plot":
+            try:
+                if self.role == "train" or self.active_run_id:
+                    raise RuntimeError("当前节点不能提炼")
+                self.status = "inferring"
+                self.plots.submit(msg, stop_event)
+            except Exception as exc:
+                self.active_infer_stops.pop(req_id, None)
+                self.emit_threadsafe({"type": "infer_error", "requestId": req_id, "error": str(exc)})
+            return
+        self.plots.yield_to_writer("chat" if req_id.startswith("inf_") else "internal_inference")
 
         def worker_fn():
             try:
                 if not self.infer_engine.is_loaded():
-                    self.status = "loading_model"
+                    self.status = "inferring" if self.plots.sidecar else "loading_model"
                     self.infer_engine.load()
 
                 adapter_info = msg.get("adapterInfo")
@@ -370,7 +385,7 @@ class EddaWorkerAgent:
                 self.emit_threadsafe({"type": "infer_error", "requestId": req_id, "error": str(exc)})
             finally:
                 self.active_infer_stops.pop(req_id, None)
-                if self.active_run_id is None and self.infer_engine.is_loaded():
+                if not self.active_infer_stops and self.active_run_id is None and self.infer_engine.is_loaded():
                     self.status = "idle"
                 self._emit_telemetry_now()
 
@@ -379,6 +394,8 @@ class EddaWorkerAgent:
     def _handle_mount_lora(self, msg: Dict[str, Any]) -> None:
         def worker_fn():
             try:
+                if self.plots.sidecar and not self.infer_engine.is_loaded():
+                    self.infer_engine.load()
                 if not self.infer_engine.is_loaded():
                     return
                 key = str(msg["adapterKey"])
@@ -760,14 +777,17 @@ class EddaWorkerAgent:
         if self.role in ("both", "infer"):
             threading.Thread(target=self._preload_inference_bg, daemon=True).start()
 
-        sep = "&" if "?" in self.server_ws_url else "?"
-        connect_url = f"{self.server_ws_url}{sep}token={self.worker_token}"
         backoff = 2
+        use_public = False
 
         while True:
+            direct = bool(self.bridge_ws_url and not use_public)
+            target = self.bridge_ws_url if direct else self.server_ws_url
+            sep = "&" if "?" in target else "?"
+            connect_url = f"{target}{sep}token={self.worker_token}"
             try:
                 print(
-                    f"[Edda Worker] Connecting to {self.server_ws_url} as '{self.name}' "
+                    f"[Edda Worker] Connecting via {'SSH' if direct else 'configured endpoint'} as '{self.name}' "
                     f"(role={self.role}, engine={self.engine}, model={self.base_model})...",
                     flush=True,
                 )
@@ -778,6 +798,7 @@ class EddaWorkerAgent:
                     max_size=16 * 1024 * 1024,
                 ) as ws:
                     backoff = 2
+                    use_public = False
                     self.send_queue = asyncio.Queue()
                     self._outbox_wakeup = asyncio.Event()
                     self._outbox_wakeup.set()
@@ -788,23 +809,26 @@ class EddaWorkerAgent:
                         async with ws_send_lock:
                             await ws.send(data)
 
+                    live_engine, live_precision = self.plots.runtime()
                     await ws_send_json(
                         {
                             "type": "register",
                             "workCorpus": 1,
                             "rewriteProbe": 1,
                             "sceneTraining": 1,
+                            "plotBatch": self.plots.size if self.role != "train" else 0,
+                            "plotEngine": "vllm" if self.plots.python else self.engine,
                             "workerId": self.worker_id,
                             "bootId": self.boot_id,
                             "name": self.name,
                             "role": self.role,
-                            "engine": self.engine,
+                            "engine": live_engine,
                             "gpuName": self.hw["gpuName"],
                             "vramTotalMb": self.hw["vramTotalMb"],
                             "computeCap": self.hw["computeCap"],
                             "baseModel": self.infer_engine.base_model_id,
                             "activeModelKey": self.infer_engine.active_model_key,
-                            "precision": self.infer_engine.precision_mode,
+                            "precision": live_precision,
                             "status": self.status,
                             "activeRunId": self.active_run_id,
                             "loadedLoras": list(self.infer_engine.loaded_loras.keys()),
@@ -872,8 +896,10 @@ class EddaWorkerAgent:
                                 if ev:
                                     ev.set()
                             elif mtype == "mount_lora":
+                                self.plots.yield_to_writer("mount_lora")
                                 self._handle_mount_lora(msg)
                             elif mtype == "switch_model":
+                                self.plots.yield_to_writer("switch_model")
                                 self._handle_switch_model(msg)
                             elif mtype == "train_start":
                                 self._handle_train_start(msg)
@@ -894,8 +920,11 @@ class EddaWorkerAgent:
                             raise t.exception()
             except Exception as exc:
                 self.send_queue = None
+                for event in list(self.active_infer_stops.values()):
+                    event.set()
                 self._outbox_wakeup = None
-                print(f"[Edda Worker] Connection dropped ({exc}); retrying in {backoff}s...", flush=True)
+                use_public = direct
+                print(f"[Edda Worker] Connection dropped ({type(exc).__name__}); retrying in {backoff}s...", flush=True)
                 await asyncio.sleep(backoff)
                 backoff = min(15, backoff * 2)
 
@@ -922,7 +951,10 @@ def main():
         max_model_len=args.max_model_len,
         cache_dir=args.cache_dir,
     )
-    asyncio.run(agent.run_forever())
+    try:
+        asyncio.run(agent.run_forever())
+    finally:
+        agent.plots.close()
 
 
 if __name__ == "__main__":

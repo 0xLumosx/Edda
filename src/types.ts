@@ -441,6 +441,7 @@ export interface TrainingConfig {
   loggingSteps: number;
   pairedProbe?: boolean;
   probeSuite?: boolean;
+  probeSuiteInterval?: number;
   probeExtras?: string[];
   retainSnapshots?: boolean;
   probeMode?: 'auto' | 'rewrite' | 'creative';
@@ -545,6 +546,8 @@ export interface EditorBrainConfig {
 }
 
 export interface SynthCheckpointInfo {
+  owned?: boolean;
+  queued?: boolean;
   datasetId: string;
   datasetName: string;
   outputName: string;
@@ -553,6 +556,70 @@ export interface SynthCheckpointInfo {
   maxSamples: number;
   updatedAt: number;
   running?: boolean;
+}
+
+export interface SftQueueItem {
+  dual?:boolean;
+  plotLabels?:string[];
+  until?:number;
+  reviewBreaks?:[number,number][];
+  id:string;
+  other?:false;
+  migrate?:boolean;
+  reframe?:boolean;
+  kind:'book'|'dataset';
+  name:string;
+  outputName?:string;
+  provider?:'editor_api'|'external'|'worker';
+  position:number;
+  stage:'waiting'|'queued'|'scanning'|'reviewing'|'planning'|'extracting';
+  stopping:boolean;
+  progress:{current:number;total:number;kept?:number;reused?:number;extracted?:number;retries?:number;lanes?:import('./lib/bookReview').LaneStatus;draftWindow?:import('./lib/bookReview').DraftWindow};
+}
+
+export interface DatasetQueue {
+  total:number;
+  items:SftQueueItem[];
+  others?:Array<Pick<SftQueueItem,'kind'|'stage'|'position'|'stopping'|'progress'|'migrate'|'reframe'|'until'|'reviewBreaks'|'dual'|'plotLabels'> & {
+    other:true;
+    id?:string;
+    name?:string;
+  }>;
+}
+
+type PlotNode={id:string;name:string;model:string};
+export interface PlotRouting {
+  primary:PlotNode[];
+  partners:PlotNode[];
+  active?:{
+    batchId:string;workerId:string;partnerId:string|null;model?:string;count:number;
+    selected:{id:string;label:string}[];
+    ready:{id:string;inFlight:number;limit:number;completed:number}[];
+  };
+}
+export interface SftQueueSnapshot extends DatasetQueue {
+  plotRouting?:PlotRouting;
+  scans?:DatasetQueue;
+  parked?:{
+    total:number;
+    revision:string;
+    maintenance:boolean;
+    channel:{version:string;host:string;model:string;canonical?:string}|null;
+    items:Array<Pick<SftQueueItem,'id'|'kind'|'name'|'position'|'progress'|'other'|'reframe'>>;
+    others:Array<{position:number;other:true;kind:'book'|'dataset';name:string;progress:{current:number;total:number}}>;
+  };
+  recent:Array<{
+    id:string; name:string; outputName:string; count?:number; error?:string; reframe?:boolean;
+    status:'done'|'failed'|'paused'|'cancelled'|'interrupted';
+    current?:number; total?:number;
+    stats?:{
+      reused:number;extracted:number;apiCalls:number;needsRepair:number;unmatched:number;invalid:number;
+      omittedTails?:number;
+      maxTokens:number;cutoffLen:number;splitCount:number;overBudget:number;skippedReplay:number;skippedFailed:number;
+      keptNovelSamples:number;mixedReplayCount:number;
+      failures?:Array<{index:number;reason:string}>;
+    };
+  }>;
 }
 
 export interface AdminOverview {

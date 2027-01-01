@@ -1,3 +1,4 @@
+import {gpuDisplayName} from './lib/gpuLabels';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Brand, PageLoading } from './components/Brand';
 import {
@@ -16,6 +17,7 @@ import { DatasetsView } from './components/DatasetsView';
 import { MonitorView } from './components/MonitorView';
 import { UpdatesView } from './components/UpdatesView';
 import { NodesView } from './components/NodesView';
+import { trackGpuNodes, type KnownGpu } from './components/OfflineGpuNodes';
 import { TrainView } from './components/TrainView';
 import { WriteView } from './components/WriteView';
 import { DEFAULT_BASE_MODEL } from './data/presets';
@@ -47,6 +49,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>('write');
   const [workers, setWorkers] = useState<GpuWorker[]>([]);
+  const [offlineGpus, setOfflineGpus] = useState<KnownGpu[]>([]);
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [runs, setRuns] = useState<TrainingRun[]>([]);
   const [queuePaused, setQueuePaused] = useState(false);
@@ -141,12 +144,38 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Older controllers stream load and temperature only. Refresh engine fields
+  // from the same connection without overwriting newer SSE metrics or status.
+  useEffect(() => {
+    if (!user || (activeTab !== 'monitor' && activeTab !== 'nodes')) return;
+    let disposed = false;
+    let timer: number;
+    async function refreshEngines() {
+      try {
+        if (document.visibilityState !== 'visible') return;
+        const { workers: snapshot } = await api.workers();
+        if (disposed) return;
+        setWorkers(prev => prev.map(w => {
+          const next = snapshot.find(item => item.id === w.id && item.connectedAt === w.connectedAt);
+          return next ? { ...w, engine: next.engine, precision: next.precision } : w;
+        }));
+      } catch {
+        if (!disposed) setWorkers(prev => prev.map(w => ({ ...w, engine: undefined })));
+      } finally {
+        if (!disposed) timer = window.setTimeout(refreshEngines, 5000);
+      }
+    }
+    void refreshEngines();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [user, activeTab]);
+
   useEffect(() => {
     if (!user) return;
     refreshModels();
     refreshRuns();
 
     const es = new EventSource('/api/events', { withCredentials: true });
+    const offlineNodes = trackGpuNodes(user.id);
     let sseOpenedOnce = false;
     es.onopen = () => {
       if (sseOpenedOnce) {
@@ -160,7 +189,9 @@ export default function App() {
     es.addEventListener('workers', (e) => {
       try {
         const list = JSON.parse((e as MessageEvent).data) as GpuWorker[];
+        for (const w of list) w.name = gpuDisplayName(w.id, w.name, w.gpuName);
         setWorkers(list);
+        setOfflineGpus(offlineNodes(list));
         refreshModels();
       } catch {
         // ignore
@@ -318,6 +349,7 @@ export default function App() {
     await api.logout().catch(() => {});
     setUser(null);
     setWorkers([]);
+    setOfflineGpus([]);
     setRuns([]);
     setModelsData(null);
     setWriteActivity({ active: false, label: '' });
@@ -379,7 +411,7 @@ export default function App() {
       icon: <Database size={15} />,
       badgeDot: synthActivity.active,
       badgeTitle: synthActivity.active
-        ? `后台提炼 SFT 中 (${synthActivity.current}/${synthActivity.total}) ${synthActivity.fileName}`
+        ? synthActivity.total ? `后台提炼 SFT 中 (${synthActivity.current}/${synthActivity.total}) ${synthActivity.fileName}` : synthActivity.fileName
         : undefined,
     },
     { id: 'train', label: '训练', icon: <SlidersHorizontal size={15} /> },
@@ -513,6 +545,7 @@ export default function App() {
           <MonitorView
             currentUser={user}
             workers={workers}
+            offlineGpus={offlineGpus}
             runs={runs}
             queuePaused={queuePaused}
             onQueuePausedChange={setQueuePaused}
@@ -542,7 +575,7 @@ export default function App() {
 
         {activeTab === 'updates' && <UpdatesView />}
         {activeTab === 'nodes' && user.role === 'admin' && (
-          <NodesView currentUser={user} workers={workers} showToast={showToast} />
+          <NodesView currentUser={user} workers={workers} offlineGpus={offlineGpus} showToast={showToast} />
         )}
       </div>
 

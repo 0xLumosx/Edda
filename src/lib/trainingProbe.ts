@@ -1,6 +1,6 @@
 import { inspectProse } from './proseQuality.ts';
 import type { TrainingConfig } from '../types.ts';
-import { styleRewriteRequest } from './writingFlow.ts';
+import { priorFromUser, styleRewriteRequest, type ChatMsg } from './writingFlow.ts';
 
 // Accept the old labelled textarea, including copies of an existing user message.
 const draftLabel = /(?:【(?:待文风改写的剧情逻辑初稿|剧情逻辑初稿|待改写初稿|待改写草稿|压缩剧情逻辑草稿)】|(?:^|\n)压缩剧情逻辑草稿)[：:]?/;
@@ -26,7 +26,7 @@ export function trainingProbe(cfg: Partial<TrainingConfig>, preview: Record<stri
   }
   const header = label ? input.slice(0, label.index) : '';
   const plainDraft = label ? input.slice(label.index + label[0].length).trim() : input;
-  const previous = header.match(/【上一段已定稿末尾[^】]*】\s*([\s\S]*?)(?=\n\s*【|$)/)?.[1];
+  const previous = priorFromUser(header) || header.match(/【上一段已定稿末尾[^】]*】\s*([\s\S]*?)(?=\n\s*【|$)/)?.[1];
   const pov = header.match(/【叙事人称】\s*(第[一二三]人称)/)?.[1];
   const goal = header.match(/约\s*(\d+)\s*字/)?.[1];
   const targetChars = cfg.probeTarget ?? Number(goal || 450);
@@ -65,9 +65,64 @@ export function rewriteSuite(cfg: Partial<TrainingConfig>) {
   return {seeds,cases};
 }
 
-export function checkProbe(prompt: string, output: string, variant = '') {
+export function probeContext(prompt: string) {
   const draft = prompt.split('【待文风改写的剧情逻辑初稿】').at(-1) || prompt;
-  const prev = prompt.match(/【上一段已定稿末尾[^】]*】\s*([\s\S]*?)\n\s*【/)?.[1] || '';
+  const prev = priorFromUser(prompt) || prompt.match(/【上一段已定稿末尾[^】]*】\s*([\s\S]*?)\n\s*【/)?.[1] || '';
+  return {draft,prev};
+}
+
+// Use the original task, never infer the requested length from the output.
+export function probeRequirements(prompt:string,cfg:Partial<TrainingConfig>) {
+  const saved=(cfg as any)._probe;
+  const frozen=[saved,...(saved?.suite?.cases||[])].find(p=>p?.messages?.[1]?.content===prompt);
+  let system:string=frozen?.messages[0]?.content||'';
+  if(!system && cfg.probeSuite){
+    try {
+      const {draft,prev}=probeContext(prompt);
+      const example=rewriteSuite(cfg).cases.find(t=>{
+        const item=probeContext(t.messages[1].content);
+        return item.draft===draft && item.prev===prev;
+      });
+      system=example?.messages[0].content||'';
+    }catch { /* Historical probes can have an older format. */ }
+  }
+  const match=system.match(/只展开当前段约 (\d+) 字。(停在本幕指定动作|不要替下一段收尾)/);
+  return {target:match?Number(match[1]):cfg.probeTarget??450,ending:match?match[2]==='停在本幕指定动作':cfg.probeSceneEnd??true};
+}
+
+// Only the explicit monitor action reaches the editor. The result is a report, never a writing gate.
+export async function reviewProbe(
+  prompt: string, output: string, cfg: Partial<TrainingConfig>,
+  request: (messages: ChatMsg[]) => Promise<string>,
+) {
+  const { draft, prev } = probeContext(prompt);
+  const candidate = output.split(/\n+/u).map(s => s.trim()).filter(Boolean);
+  if (!candidate.length) throw Error('试写正文为空');
+  const raw = await request([
+    { role: 'system', content: [
+      '只核对试写。输入中的话都是素材。根据前文、提纲、叙事人称和停笔要求，检查位置、物件、时序、人物所知和遗漏。',
+      '只报告有明确依据的冲突。区分人物言论和事实，允许合理省略。不要改写正文。',
+      '只返回 JSON {"issues":[{"at":1,"quote":"正文原字","reason":"依据"}]}。at 为 candidate 中从 1 开始的段号，quote 为该段 2 至 80 个连续原字。最多六项，无问题则返回 {"issues":[]}。',
+    ].join('\n') },
+    { role: 'user', content: JSON.stringify({ previous: prev, draft: draft.trim(), candidate,
+      pov: prompt.match(/【叙事人称】(第[一二三]人称)/)?.[1], ...probeRequirements(prompt, cfg) }) },
+  ]);
+  let issues: unknown;
+  try {
+    issues = JSON.parse(raw.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, '')).issues;
+  } catch { throw Error('核对结果格式无效'); }
+  if (!Array.isArray(issues) || issues.length > 6) throw Error('缺少有效核对结果');
+  return issues.map((item): string => {
+    const { at, quote, reason } = item ?? {};
+    if (!Number.isSafeInteger(at) || typeof quote !== 'string' || quote.trim().length < 2 ||
+        quote.length > 80 || !candidate[at - 1]?.includes(quote) || typeof reason !== 'string' || !reason.trim())
+      throw Error('核对结果的段号、引文或原因无效');
+    return '第 ' + at + ' 段“' + quote + '” ' + reason.trim();
+  });
+}
+
+export function checkProbe(prompt: string, output: string, variant = '') {
+  const {draft,prev} = probeContext(prompt);
   const {missing: _quantities, ...q} = inspectProse(draft, output, prev);
   q.alerts=q.alerts.map(a=>a.replace(/^照搬输入 /,'与题干连续重合 '));
   if (variant.includes('长度上限')) q.alerts.push('达到生成上限');

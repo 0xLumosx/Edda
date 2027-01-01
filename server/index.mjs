@@ -1,4 +1,9 @@
 import { memoryReviewMessages, verifyMemoryReview } from './memoryReview.mjs';
+import { activeSynthJobs, queueView, submitSft } from './sftJobs.mjs';
+import {editTags} from '../src/lib/datasetTags.ts';
+import {restoreDatasetQueue,resumePausedQueue} from './restoreDatasetQueue.mjs';
+import {plotBatchSettings,changePlotPair} from './plotBatchSettings.mjs';
+import {clearHeldEntry} from './datasetQueueState.mjs';
 import {bookEndpoint} from './bookJobs.mjs';
 import { recoverInterruptedRuns } from './db.mjs';
 import { trainingProbe, rewriteSuite } from '../src/lib/trainingProbe.ts';
@@ -44,7 +49,6 @@ import {
   clearSynthCheckpoint,
   listSynthCheckpoints,
   retrieveHistoricalContext,
-  synthesizeMemoryAlignedSft,
 } from './memory.mjs';
 import {
   applyMemoryDiffToNovel,
@@ -63,7 +67,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const activeSynthJobs = new Map();
+
 const loraFileHashCache = new Map();
 
 function getCachedFileSha256(filePath) {
@@ -397,7 +401,11 @@ function resolveTrainingRunSubmission(body, runId) {
         return {errorStatus:400,error:'请提供至多两道复测题的剧情初稿'};
       }
       try {
+        if (cfg.probeSuite && cfg.probeSuiteInterval != null &&
+            (!Number.isSafeInteger(cfg.probeSuiteInterval) || cfg.probeSuiteInterval < 0 ||
+             cfg.probeSuiteInterval > 10000)) throw Error('复测间隔须为 0 至 10000 次固定试写');
         cfg._probe = {mode:'rewrite', ...probe.request, ...(cfg.probeSuite === true ? {suite:rewriteSuite(cfg)} : {})};
+        if (cfg._probe.suite && cfg.probeSuiteInterval) cfg._probe.suite.interval=cfg.probeSuiteInterval;
       } catch (err) {
         return {errorStatus:400,error:err.message};
       }
@@ -408,7 +416,7 @@ function resolveTrainingRunSubmission(body, runId) {
   const measured = preview.filter(r=>r.sftBudget);
   if (measured.length) {
     if (measured.some(r => r.sftBudget.targetModel !== baseModel)) {
-      return {errorStatus:400,error:'目标底座与提炼分词器不同，请按实际底座重新提炼'};
+      return {errorStatus:400,error:'目标底座与分词器不同，请按实际底座重建 SFT'};
     }
     if (trainMethod !== 'sft_lora' && !(trainMethod === 'full_ft' && cfg.trainMode !== 'cpt')) {
       return {errorStatus:400,error:'反向提炼的消息只能用于 SFT'};
@@ -423,7 +431,7 @@ function resolveTrainingRunSubmission(body, runId) {
     }
     const groupedBudget = metadata.map(m=>m.measured).filter(Boolean);
     if (groupedBudget.some(m=>m.targetModel!==baseModel || m.maxTokens>Number(cfg.cutoffLen || 4096))) {
-      return {errorStatus:400,error:'所选模型或序列上限与分组中的提炼样本不匹配，请按目标配置重新提炼或提高上限'};
+      return {errorStatus:400,error:'所选模型或序列上限与分组中的提炼样本不匹配，请按目标配置重建 SFT 或提高上限'};
     }
     const method = {cpt:'cpt_lora',sft:'sft_lora',long:'sft_lora',dpo:'dpo_lora'}[first.stage];
     if (trainMethod !== method) return {errorStatus:400,error:'该作品分组应选择 ' + method};
@@ -1624,6 +1632,8 @@ const server = http.createServer(async (req, res) => {
         const prefer = body.prefer === 'worker' ? 'worker' : 'editor_api';
 
         const brainCfg = getEditorBrainConfigForServer();
+        if (body.requireEditor === true && (prefer==='worker' || !brainCfg.ready))
+          return sendJson(res,409,{error:'核对需要已配置的编辑脑，未转发给其他节点'});
         if (prefer !== 'worker' && brainCfg.ready) {
           const content = await callExternalOpenAi({
             baseUrl: brainCfg.baseUrl,
@@ -1684,7 +1694,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // ───────── Shared Team Datasets (Public Read/Train, Owner/Admin Delete) ─────────
+      // ───────── Shared Team Datasets (Public Read/Train, Owner/Admin Edit/Delete) ─────────
       if (pathname === '/api/book-jobs' || pathname.startsWith('/api/book-jobs/')) {
         return await bookEndpoint({pathname,method,req,res,user,readJsonBody,sendJson,workerHub});
       }
@@ -1834,7 +1844,7 @@ const server = http.createServer(async (req, res) => {
         try {
           if (body.preview===true) return sendJson(res,200,proofPreview(proof[1],body.sftId));
           const report=await publishProof({...body,sourceId:proof[1]},{
-            userId:user.id, runWorkerCompletion:messages=>workerHub.runCompletionOnce({
+            userId:user.id, runWorkerCompletion:messages=>workerHub.runPlotCompletion({
               messages,temperature:0.3,maxTokens:3072,enableThinking:false,
             }),
           });
@@ -1890,6 +1900,25 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      if (pathname === '/api/datasets/plot-workers' && method === 'POST') {
+        const body=await readJsonBody(req,4096);
+        try {
+          return sendJson(res,200,changePlotPair(user,body,workerHub));
+        } catch(err) {
+          if(!err.status)throw err;
+          return sendJson(res,err.status,{error:err.message});
+        }
+      }
+      if (pathname === '/api/datasets/resume-paused' && method === 'POST') {
+        const body=await readJsonBody(req,4096);
+        try {
+          return sendJson(res,200,resumePausedQueue(user,body,workerHub));
+        } catch(err) {
+          if(!err.status) throw err;
+          return sendJson(res,err.status,{error:err.message});
+        }
+      }
+
       if (pathname === '/api/datasets/synth-checkpoints' && method === 'GET') {
         const checkpoints = listSynthCheckpoints();
         for (const [dsId, job] of activeSynthJobs.entries()) {
@@ -1897,23 +1926,29 @@ const server = http.createServer(async (req, res) => {
           checkpoints[dsId] = {
             datasetId: dsId,
             datasetName: job.datasetName || prev?.datasetName || '',
-            outputName: job.outputName || prev?.outputName || '',
+            outputName: job.userId===user.id ? job.outputName || prev?.outputName || '' : '',
             completedCount: Math.max(Number(job.current || 0), Number(prev?.completedCount || 0)),
             totalTarget: Number(job.total || prev?.totalTarget || 0),
             maxSamples: Number(job.maxSamples || prev?.maxSamples || 0),
             updatedAt: Date.now(),
             running: true,
+            owned:job.userId===user.id,
+            queued:job.queued(),
           };
         }
-        return sendJson(res, 200, { checkpoints });
+        const queue=queueView(user.id);
+        if(user.role==='admin')queue.plotRouting=plotBatchSettings(workerHub);
+        return sendJson(res, 200, { checkpoints,queue });
       }
 
       const dsCkptMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synth-checkpoint$/);
       if (dsCkptMatch && method === 'DELETE') {
         const activeJob = activeSynthJobs.get(dsCkptMatch[1]);
         if (activeJob) {
-          return sendJson(res, 409, { error: '该数据集正在后台提炼中，请先停止后再清空断点' });
+          return sendJson(res, 409, { error: '该数据集已在队列中，请先暂停或取消排队再清空断点' });
         }
+        try {clearHeldEntry('dataset:'+dsCkptMatch[1],user.id);}
+        catch(err) {return sendJson(res,409,{error:err.message});}
         clearSynthCheckpoint(dsCkptMatch[1]);
         workerHub.broadcastToAll('datasets_changed', {
           action: 'updated',
@@ -1943,6 +1978,7 @@ const server = http.createServer(async (req, res) => {
       const dsSynthStopMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-stop$/);
       if (dsSynthStopMatch && method === 'POST') {
         const job = activeSynthJobs.get(dsSynthStopMatch[1]);
+        if (job && job.userId!==user.id) return sendJson(res,403,{error:'只能取消或暂停自己提交的提炼任务'});
         if (job?.abortCtrl) {
           job.abortCtrl.abort();
           return sendJson(res, 200, { ok: true, stopped: true });
@@ -1951,215 +1987,32 @@ const server = http.createServer(async (req, res) => {
       }
 
       const dsSynthMatch = pathname.match(/^\/api\/datasets\/([^/]+)\/synthesize-sft$/);
-      if (dsSynthMatch && method === 'POST') {
-        const row = db.prepare('SELECT * FROM datasets WHERE id = ?').get(dsSynthMatch[1]);
-        if (!row) return sendJson(res, 404, { error: '源数据集不存在' });
-        if (safeParseJson(row.preview_json, [])[0]?.edda) {
-          return sendJson(res,400,{error:'请从未分组的原始作品提炼，再与原文一起按作品构建训练集'});
-        }
-        if (activeSynthJobs.has(row.id)) {
-          return sendJson(res, 409, { error: '该数据集正在后台提炼中，请等待完成或先手动停止' });
-        }
-        const body = await readJsonBody(req);
-
-        const migrate = body.migrate === true;
-        const repair = body.repair === true;
-        if (migrate !== (row.format==='messages') || !['messages','text_cpt'].includes(row.format)) {
-          return sendJson(res,400,{error:'原文用于提炼，Messages 用于迁移与重建'});
-        }
-        const reqProvider =
-          body.provider === 'external'
-            ? 'external'
-            : body.provider === 'editor_api'
-              ? 'editor_api'
-              : 'worker';
-        let effectiveExternal = body.externalConfig || null;
-        if (reqProvider === 'editor_api' && (!migrate || repair)) {
-          const brainCfg = getEditorBrainConfigForServer();
-          if (!brainCfg.ready) {
-            return sendJson(res, 400, {
-              error: '尚未配置或启用全局强模型编辑脑 API（请管理员在「节点与权限」填写 DeepSeek API Key）',
-            });
-          }
-          effectiveExternal = {
-            baseUrl: brainCfg.baseUrl,
-            apiKey: brainCfg.apiKey,
-            model: brainCfg.model,
-          };
-        }
-
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        });
-
-        const sendEvt = (payload) => {
-          if (!res.writableEnded && !res.destroyed) {
-            try {
-              res.write(`data: ${JSON.stringify(payload)}\n\n`);
-            } catch {
-              // Client detached; keep synthesizing in background until completion or explicit stop
-            }
-          }
-        };
-
-        // Decouple synthesis lifetime from transient client disconnect/refresh;
-        // only explicit POST /synthesize-stop cancels the server-side synthesis loop.
-        const abortCtrl = new AbortController();
-        const jobState = {
-          abortCtrl,
-          datasetId: row.id,
-          datasetName: row.name,
-          outputName: String(body.outputName || '').trim(),
-          maxSamples: Number(body.maxSamples) || 0,
-          current: 0,
-          total: 0,
-          startedAt: Date.now(),
-        };
-        activeSynthJobs.set(row.id, jobState);
-        workerHub.broadcastToAll('datasets_changed', {
-          action: 'updated',
-          datasetIds: [row.id],
-          ownerName: user.displayName,
-          ts: Date.now(),
-        });
-
+      if ((dsSynthMatch || pathname==='/api/datasets/synth-queue') && method==='POST') {
         try {
-          let lastBroadcastAt = 0;
-          const result = await synthesizeMemoryAlignedSft({
-            datasetRow: row, migrate, repair,
-            userId: user.id,
-            outputName: body.outputName,
-            targetModel: body.targetModel || DEFAULT_BASE_MODEL,
-            cutoffLen: body.cutoffLen ?? 1800,
-            bookTheme: body.bookTheme,
-            styleHint: body.styleHint,
-            synthMode: body.synthMode === 'outline_prose' ? 'outline_prose' : 'style_rewrite',
-            minQualityScore: body.minQualityScore !== undefined ? Number(body.minQualityScore) : 3,
-            mixGeneralReplay: body.mixGeneralReplay !== false,
-            replayRatio: body.replayRatio !== undefined ? Number(body.replayRatio) : 0.2,
-            maxSamples: body.maxSamples,
-            provider: reqProvider,
-            externalConfig: effectiveExternal,
-            resume: body.resume !== false,
-            signal: abortCtrl.signal,
-            runWorkerCompletion: (messages, opts = {}) =>
-              workerHub.runCompletionOnce({
-                messages,
-                temperature: opts.temperature ?? 0.3,
-                maxTokens: opts.maxTokens ?? 2200,
-                enableThinking: false,
-                signal: abortCtrl.signal,
-              }),
-            onProgress: (p) => {
-              jobState.current = Number(p.completed ?? p.current ?? jobState.current);
-              jobState.total = Number(p.total ?? jobState.total);
-              sendEvt({ type: 'progress', ...p });
-              const nowTs = Date.now();
-              if (nowTs - lastBroadcastAt >= 4000) {
-                lastBroadcastAt = nowTs;
-                workerHub.broadcastToAll('datasets_changed', {
-                  action: 'updated',
-                  datasetIds: [row.id],
-                  ownerName: user.displayName,
-                  ts: nowTs,
-                });
-              }
+          const body=await readJsonBody(req);
+          if (scanningPlots && (dsSynthMatch?body:body.params)?.migrate) return sendJson(res,409,{error:'正在检查剧情来源，请稍后提交'});
+          if (!dsSynthMatch) {
+            const result=submitSft({items:body.items,params:body.params,user,workerHub});
+            return sendJson(res,202,result);
+          }
+          // Already-open tabs can still receive the original stream. New
+          // clients submit the whole batch at once and follow the queue.
+          const stream={
+            open:()=>res.writeHead(200,{
+              'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform',
+              Connection:'keep-alive','X-Accel-Buffering':'no',
+            }),
+            send:event=>{
+              if (!res.writableEnded && !res.destroyed) res.write('data: '+JSON.stringify(event)+'\n\n');
             },
-          });
-
-          if (result.paused) {
-            workerHub.broadcastToAll('datasets_changed', {
-              action: 'updated',
-              datasetIds: [row.id],
-              ownerName: user.displayName,
-              ts: Date.now(),
-            });
-            sendEvt({
-              type: 'paused',
-              completedCount: result.completedCount,
-              totalTarget: result.totalTarget,
-            });
-            return;
-          }
-
-          const saved = result.saved;
-          const now = Date.now();
-          const inheritedTags = safeParseJson(row.tags_json || '[]', []);
-          const extraTags = Array.isArray(body.extraTags)
-            ? body.extraTags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean)
-            : [];
-          const mergedTags = [];
-          const seenTag = new Set();
-          for (const t of [...inheritedTags, ...extraTags]) {
-            const k = t.toLowerCase();
-            if (!seenTag.has(k)) {
-              seenTag.add(k);
-              mergedTags.push(t);
-            }
-          }
-          db.prepare(
-            `INSERT INTO datasets
-             (id, user_id, name, filename, format, file_path, sample_count, total_chars, avg_chars, preview_json, tags_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(
-            saved.id,
-            user.id,
-            saved.name,
-            saved.filename,
-            saved.format,
-            saved.filePath,
-            saved.sampleCount,
-            saved.totalChars,
-            saved.avgChars,
-            JSON.stringify(saved.preview),
-            JSON.stringify(mergedTags),
-            now
-          );
-
-          workerHub.broadcastToAll('datasets_changed', {
-            action: 'created',
-            datasetIds: [saved.id],
-            ownerName: user.displayName,
-            ts: now,
-          });
-
-          sendEvt({
-            type: 'done',
-            synthStats: result.synthStats || null,
-            dataset: {
-              id: saved.id,
-              ownerId: user.id,
-              ownerName: user.displayName,
-              isOwner: true,
-              name: saved.name,
-              filename: saved.filename,
-              format: saved.format,
-              sampleCount: saved.sampleCount,
-              totalChars: saved.totalChars,
-              avgChars: saved.avgChars,
-              preview: saved.preview,
-              tags: mergedTags,
-              createdAt: now,
-            },
-          });
-        } catch (err) {
-          workerHub.broadcastToAll('datasets_changed', {
-            action: 'updated',
-            datasetIds: [row.id],
-            ownerName: user.displayName,
-            ts: Date.now(),
-          });
-          sendEvt({ type: 'error', error: err?.message || '反向提炼失败（已完成片段已落盘保存，可随时断点续传）' });
-        } finally {
-          if (activeSynthJobs.get(row.id) === jobState) {
-            activeSynthJobs.delete(row.id);
-          }
-          if (!res.writableEnded && !res.destroyed) res.end();
+            close:()=>{if (!res.writableEnded && !res.destroyed) res.end();},
+          };
+          submitSft({items:[{id:dsSynthMatch[1],outputName:body.outputName}],params:body,user,workerHub,stream});
+          return;
+        } catch(err) {
+          if (res.headersSent) return res.end();
+          return sendJson(res,err.status||400,{error:err.message||'提交提炼任务失败'});
         }
-        return;
       }
 
       if (pathname === '/api/datasets/batch-delete' && method === 'POST') {
@@ -2178,6 +2031,7 @@ const server = http.createServer(async (req, res) => {
             skippedIds.push(id);
             continue;
           }
+          if (activeSynthJobs.has(existing.id)) { skippedIds.push(id);continue; }
           db.prepare('DELETE FROM datasets WHERE id = ?').run(existing.id);
           clearSynthCheckpoint(existing.id);
           if (existing.file_path && fs.existsSync(existing.file_path)) {
@@ -2192,6 +2046,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (deletedIds.length === 0 && skippedIds.length > 0) {
+          if (skippedIds.some(id=>activeSynthJobs.has(id))) return sendJson(res,409,{error:'源数据集仍在提炼队列中，请先暂停或取消排队'});
           return sendJson(res, 403, { error: '所选数据集均为其他协作者上传，仅上传者本人或管理员可删除' });
         }
 
@@ -2211,41 +2066,36 @@ const server = http.createServer(async (req, res) => {
         const ids = Array.isArray(body.ids)
           ? [...new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))]
           : [];
-        const mode = body.mode === 'replace' ? 'replace' : 'append';
-        const inputTags = Array.isArray(body.tags)
-          ? body.tags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean)
-          : [];
-        if (ids.length === 0) return sendJson(res, 400, { error: '请选择至少一个数据集' });
-        if (mode === 'append' && inputTags.length === 0) {
-          return sendJson(res, 400, { error: '请输入至少一个标签' });
+        const mode = body.mode ?? 'append';
+        if (!['append','replace','remove'].includes(mode) || !Array.isArray(body.tags) ||
+            body.tags.some(t=>typeof t!=='string')) return sendJson(res,400,{error:'请检查标签和操作类型'});
+        if (!ids.length) return sendJson(res,400,{error:'请选择至少一个数据集'});
+        if (mode!=='replace' && !body.tags.some(t=>t.replace(/^\s*#+/,'').trim())) {
+          return sendJson(res,400,{error:'请输入至少一个标签'});
         }
 
-        const updatedIds = [];
         const skippedIds = [];
+        const changes = [];
         for (const id of ids) {
-          const existing = db.prepare('SELECT id, user_id, tags_json FROM datasets WHERE id = ?').get(id);
-          if (!existing) continue;
-          if (existing.user_id !== user.id && user.role !== 'admin') {
+          const row = db.prepare('SELECT name,user_id,tags_json FROM datasets WHERE id = ?').get(id);
+          if (!row) continue;
+          if (row.user_id !== user.id && user.role !== 'admin') {
             skippedIds.push(id);
             continue;
           }
-          const prevTags = safeParseJson(existing.tags_json || '[]', []);
-          const rawNext = mode === 'replace' ? inputTags : [...prevTags, ...inputTags];
-          const deduped = [];
-          const seen = new Set();
-          for (const t of rawNext) {
-            const k = t.toLowerCase();
-            if (!seen.has(k)) {
-              seen.add(k);
-              deduped.push(t);
-            }
-          }
-          db.prepare('UPDATE datasets SET tags_json = ? WHERE id = ?').run(
-            JSON.stringify(deduped.slice(0, 12)),
-            existing.id
-          );
-          updatedIds.push(existing.id);
+          const current = safeParseJson(row.tags_json || '[]', []);
+          try {
+            const tags = editTags(current,body.tags,mode);
+            if (JSON.stringify(current)!==JSON.stringify(tags)) changes.push({id,tags});
+          } catch (err) {return sendJson(res,400,{error:'「'+row.name+'」'+err.message});}
         }
+        const updatedIds = changes.map(change=>change.id);
+        const update = db.prepare('UPDATE datasets SET tags_json = ? WHERE id = ?');
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const {id,tags} of changes) update.run(JSON.stringify(tags),id);
+          db.exec('COMMIT');
+        } catch (err) {db.exec('ROLLBACK');throw err;}
 
         if (updatedIds.length > 0) {
           workerHub.broadcastToAll('datasets_changed', {
@@ -2259,12 +2109,47 @@ const server = http.createServer(async (req, res) => {
       }
 
       const dsMatch = pathname.match(/^\/api\/datasets\/([^/]+)$/);
+      if (dsMatch && method === 'PATCH') {
+        const body = await readJsonBody(req, 64000);
+        const row = db.prepare('SELECT id,user_id,name,tags_json FROM datasets WHERE id=?').get(dsMatch[1]);
+        if (!row) return sendJson(res,404,{error:'数据集不存在'});
+        if (row.user_id!==user.id && user.role!=='admin') {
+          return sendJson(res,403,{error:'仅上传者本人或管理员可编辑该数据集'});
+        }
+        if (!body || (body.name===undefined && body.tags===undefined) ||
+            Object.keys(body).some(k=>!['name','tags','original'].includes(k))) {
+          return sendJson(res,400,{error:'只能编辑数据集名称和标签'});
+        }
+        const name = body.name===undefined ? row.name : typeof body.name==='string' ? body.name.trim() : '';
+        if (!name || /[\r\n]/.test(name)) return sendJson(res,400,{error:'请填写一行有效的数据集名称'});
+        const current = safeParseJson(row.tags_json || '[]',[]);
+        if (body.tags!==undefined && (!Array.isArray(body.tags) || body.tags.some(t=>typeof t!=='string'))) {
+          return sendJson(res,400,{error:'请检查标签格式'});
+        }
+        // Only compare the fields being edited. Renaming must preserve a teammate's concurrent tag changes.
+        if (body.original && ((body.name!==undefined && body.original.name!==row.name) ||
+            (body.tags!==undefined && JSON.stringify(body.original.tags)!==JSON.stringify(current)))) {
+          return sendJson(res,409,{error:'其他成员已修改这份数据集。请关闭编辑窗口，刷新列表后再试。'});
+        }
+        let tags = current;
+        if (body.tags!==undefined) {
+          try {tags=editTags(current,body.tags,'replace');}
+          catch (err) {return sendJson(res,400,{error:err.message});}
+        }
+        if (name!==row.name || JSON.stringify(tags)!==JSON.stringify(current)) {
+          db.prepare('UPDATE datasets SET name=?,tags_json=? WHERE id=?').run(name,JSON.stringify(tags),row.id);
+          workerHub.broadcastToAll('datasets_changed',{action:'updated',datasetIds:[row.id],ownerName:user.displayName,ts:Date.now()});
+        }
+        return sendJson(res,200,{dataset:{id:row.id,name,tags}});
+      }
+
       if (dsMatch && method === 'DELETE') {
         const existing = db.prepare('SELECT id, user_id, file_path FROM datasets WHERE id = ?').get(dsMatch[1]);
         if (!existing) return sendJson(res, 404, { error: '数据集不存在' });
         if (existing.user_id !== user.id && user.role !== 'admin') {
           return sendJson(res, 403, { error: '仅上传者本人或管理员可删除该数据集' });
         }
+        if (activeSynthJobs.has(existing.id)) return sendJson(res,409,{error:'该数据集已在提炼队列中，请先取消或暂停任务'});
         db.prepare('DELETE FROM datasets WHERE id = ?').run(existing.id);
         clearSynthCheckpoint(existing.id);
         if (existing.file_path && fs.existsSync(existing.file_path)) {
@@ -3029,6 +2914,7 @@ const server = http.createServer(async (req, res) => {
 workerHub.attach(server);
 
 server.listen(PORT, HOST, () => {
+  restoreDatasetQueue(workerHub);
   console.log(`[Edda] Control Plane listening at http://${HOST}:${PORT}`);
   console.log(`[Edda] Default base model: ${DEFAULT_BASE_MODEL}`);
   console.log(`[Edda] Worker WebSocket endpoint: ws://${HOST}:${PORT}/ws/worker`);

@@ -59,9 +59,47 @@ export interface BookRendering {
   templateVersion:number;
 }
 
+export interface LaneStatus {
+  initial:number;retry:number;gpuOnline:boolean;paused:boolean;
+  review?:'cutting'|'active'|'waiting'|'paused';reviewBook?:string;gpuBook?:string;
+  cutCurrent?:number;cutTotal?:number;
+  statsUnavailable?:boolean;
+  tracks?:{
+    gpu?:{position?:number;done?:number;pending?:number;retries?:number};
+    cut?:{position?:number;current?:number;total?:number};
+    alignment?:{position?:number;scanned:number;total?:number;aligned?:number};
+    preparing?:{position?:number};
+  };
+}
+
+export function gpuStep(d:DraftWindow) {
+  return d.operation==='preview'?'本地剧情初稿':'预提炼初稿';
+}
+
+export interface DraftWindow {
+  operation?:'sealed'|'preview';
+  bookName?:string;
+  remainingBooks?:number;
+  recovering?:boolean;
+  skipped?:number;
+  resumeAt:number;
+  current:number;
+  total:number;
+  drafted:number;
+  waiting:boolean;
+}
+
 export interface BookJob {
   bounds?:BookBoundary[];
   boundaryHash?:string;
+  boundaryScope?:{count:number;chars:number;batches:number};
+  workCheck?:{
+    starts:Pick<BookBoundary,'line'|'name'|'heading'>[];
+    decisions:{line:number;decision:'merge'|'split'|'uncertain';reason:string}[];
+    conflict:boolean;confirmed?:boolean;
+  };
+  reusedReviews?:number;
+  sceneStats?:{cached:number;formatRetries:number;splitBatches:number};
   paragraphCount?:number;
   hasArchive?:boolean;
   workCount?:number;
@@ -74,11 +112,12 @@ export interface BookJob {
   id:string;
   name:string;
   filename:string;
-  status:'scanning'|'ready'|'reviewing'|'reviewed'|'planning'|'extracting'|'done'|'paused'|'failed'|'excluded';
+  status:'scanning'|'ready'|'queued'|'reviewing'|'reviewed'|'planning'|'extracting'|'done'|'paused'|'failed'|'excluded';
+  ahead?:number;
   channel?:{model:string;canonical?:string;host:string;version:string};
   sha256:string;
   params?:BookOptions;
-  progress:{current:number;total:number};
+  progress:{current:number;total:number;kept?:number;extracted?:number;retries?:number;plotEngine?:string;peakBatch?:number;draftWindow?:DraftWindow};
   chunks?:number;
   chars?:number;
   cleaning?:{removedChars:number};
@@ -94,6 +133,7 @@ export interface BookJob {
   heldSceneCount?:number;
   synthStats?:{totalProcessed:number;keptNovelSamples:number;skippedFailed:number;skippedLowQuality:number;
     maxTokens:number;overBudget:number;mixedReplayCount:number;reused:number;splitCount?:number;refusedCuts?:number;
+    retries?:number;plotEngine?:string;peakBatch?:number;
     positions?:Record<string,number>;review?:{apiCalls:number;cached:number};
     failures?:{index:number;reason:string}[]};
   cptId?:string;

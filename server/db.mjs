@@ -278,6 +278,10 @@ CREATE TABLE IF NOT EXISTS plot_artifacts (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_plot_source ON plot_artifacts(source_id, prose_hash, kind, created_at DESC);
+CREATE TABLE IF NOT EXISTS sft_token_counts (
+  cache_key TEXT PRIMARY KEY,
+  counts TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS book_jobs (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

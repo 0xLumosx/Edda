@@ -1,4 +1,5 @@
-import { checkProbe } from '../lib/trainingProbe';
+import { checkProbe, reviewProbe } from '../lib/trainingProbe';
+import { focusReview, ProbeResult } from './ReviewLocations';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -6,6 +7,8 @@ import {
   ArrowRight,
   ArrowsClockwise,
   ArrowUp,
+  CaretDown,
+  CaretRight,
   Check,
   Copy,
   Pause,
@@ -29,10 +32,14 @@ import type {
   TrainingSample,
 } from '../types';
 import { LineChart } from './LineChart';
+import { PlotMonitor, usePlotMonitor } from './PlotMonitor';
+import { gpuDisplayName, liveEngine } from '../lib/gpuLabels';
+import { gpuRows, OfflineGpuNodes, type KnownGpu } from './OfflineGpuNodes';
 
 interface MonitorViewProps {
   currentUser: AuthUser;
   workers: GpuWorker[];
+  offlineGpus: KnownGpu[];
   runs: TrainingRun[];
   queuePaused: boolean;
   onQueuePausedChange: (paused: boolean) => void;
@@ -86,9 +93,116 @@ function formatEta(sec: number | null): string {
   return `${m}m ${s}s`;
 }
 
+function TrainingSamples({ samples,config }: { samples: TrainingSample[];config:RunDetailResponse['run']['config'] }) {
+  const [reports,setReports]=useState<Record<string,string[]>>({});
+  const [busyStep,setBusyStep]=useState<number|null>(null);
+  const [problem,setProblem]=useState('');
+  const request=useRef<AbortController|null>(null);
+  useEffect(()=>()=>request.current?.abort(),[]);
+  const list = useRef<HTMLDivElement>(null);
+  const id = React.useId();
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const rows = useMemo(() => samples.map(sample => ({
+    sample,
+    // Live samples may arrive out of step order or share a step across variants.
+    key: `${sample.step}:${sample.ts}:${sample.variant ?? ''}`,
+    check: checkProbe(sample.prompt, sample.output, sample.variant),
+  })), [samples]);
+  const pending = rows.flatMap(({check,key}, i) => check.alerts.length || reports[key]?.length ? [i] : []);
+  const needsReview=(step:number)=>rows.filter(r=>r.sample.step===step && reports[r.key]===undefined &&
+      r.sample.prompt.includes('【待文风改写的剧情逻辑初稿】'));
+  const assess=async(step:number)=>{
+    if(request.current)return;
+    const chosen=needsReview(step);
+    if(!chosen.length||!window.confirm('将本步 '+chosen.length+' 篇改写试写的题干、前文与输出发送给已配置的编辑脑，核对逻辑和停笔。每篇调用一次，按量计费。结果仅在本页保留，不影响训练。'))return;
+    const ctrl=new AbortController();
+    request.current=ctrl;setBusyStep(step);setProblem('');
+    try{
+      for(const {sample:s,key} of chosen){
+        ctrl.signal.throwIfAborted();
+        const report = await reviewProbe(s.prompt, s.output, config, async messages =>
+          (await api.editorComplete({
+            messages,temperature:0.1,maxTokens:1300,prefer:'editor_api',requireEditor:true,
+          }, ctrl.signal)).content);
+        ctrl.signal.throwIfAborted();
+        setReports(prev=>({...prev,[key]:report}));
+      }
+    }catch(e){if(!ctrl.signal.aborted)setProblem('本组未核完，已完成的篇目会保留。'+(e as Error).message);}
+    finally{request.current=null;setBusyStep(null);}
+  };
+
+  function showSample(key: string, open: boolean) {
+    setExpanded(prev => {
+      const next = new Set(prev);
+      if (open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  function openPending(after = -1) {
+    const idx = pending.find(i => i > after);
+    if (idx === undefined) return;
+    showSample(rows[idx].key, true);
+    focusReview(list.current?.querySelector<HTMLButtonElement>(`[data-sample="${idx}"] .sample-toggle`) ?? null);
+  }
+
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <h2 className="panel-title">训练期试写样本演化</h2>
+        <span className="panel-meta tabular">{rows.length} 次采样</span>
+      </div>
+      <p className="sample-prompt-line">
+        待复核 {pending.length} / {rows.length} 篇。重合字数为本篇题干与正文去掉标点和空白后，最长连续相同片段的长度。提示不影响训练。
+        {pending.length > 0 && <button type="button" className="link-btn"
+          onClick={() => openPending()}>展开首篇待复核试写</button>}
+        {busyStep!==null && <button type="button" className="link-btn" onClick={()=>request.current?.abort()}>停止核对 Step {busyStep}</button>}
+        {problem && <span role="alert">{problem}</span>}
+      </p>
+      <div className="sample-list" ref={list}>
+        {rows.map(({sample: s, key, check: q}, idx) => {
+          const open = expanded.has(key);
+          const bodyId = `${id}-sample-${idx}`;
+          return (
+            <div key={key} className="sample-item" data-sample={idx}>
+              <div className="sample-item-head">
+                <div className="sample-summary tabular">
+                  <strong>Step {s.step} · {s.variant || '历史试写'} · <span>{q.chars} 字</span></strong>
+                  {(q.alerts.length > 0 || !!reports[key]?.length) && <span className="sample-alert">待复核</span>}
+                  {reports[key] && <span>逻辑疑点 {reports[key].length}</span>}
+                  <div>
+                    <span>内部重复 {q.repeat} 字</span> · <span>输入重合 {q.copy} 字</span> · <span>对白相似 {q.dialogue}%</span>
+                  </div>
+                </div>
+                <button type="button" className="link-btn sample-toggle" aria-expanded={open}
+                  aria-controls={bodyId} onClick={() => showSample(key, !open)}>
+                  {open ? '收起' : '展开'}<span className="sr-only">第 {idx + 1} 篇试写</span>
+                  {open ? <CaretDown size={14} aria-hidden /> : <CaretRight size={14} aria-hidden />}
+                </button>
+              </div>
+              <div id={bodyId} hidden={!open}>
+                {open && <>
+                  <ProbeResult prompt={s.prompt} output={s.output} alerts={q.alerts} overlap={q.overlap}/>
+                  {reports[key]?.map((reason,i)=><p key={i} className="field-hint">{reason}</p>)}
+                  {needsReview(s.step).length>0 && <button type="button" className="link-btn"
+                    disabled={busyStep!==null} onClick={()=>void assess(s.step)}>核对本步剩余 {needsReview(s.step).length} 篇逻辑（按量计费）</button>}
+                  {pending.includes(idx) && idx !== pending.at(-1) &&
+                    <button type="button" className="link-btn" onClick={() => openPending(idx)}>展开下一篇待复核试写</button>}
+                </>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export const MonitorView: React.FC<MonitorViewProps> = ({
   currentUser,
   workers,
+  offlineGpus: rememberedGpus,
   runs,
   queuePaused,
   onQueuePausedChange,
@@ -104,9 +218,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   showToast,
 }) => {
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
-  const sampleChecks = useMemo(
-    () => detail?.samples.map(s => checkProbe(s.prompt, s.output, s.variant)) ?? [], [detail?.samples]
-  );
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [clearingQueue, setClearingQueue] = useState(false);
@@ -115,10 +226,22 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingSaving, setRenamingSaving] = useState(false);
+  const page = useRef<HTMLDivElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const [showBackToTop, setShowBackToTop] = useState(false);
   const logViewport = useRef<HTMLDivElement | null>(null);
   const followLogs = useRef(true);
   const fetchSeqRef = useRef(0);
   const isAdmin = currentUser.role === 'admin';
+  const plot = usePlotMonitor(isAdmin);
+  // A new browser may have never seen a currently disconnected batch member.
+  const labels = new Map(rememberedGpus.map(node => [node.id, node]));
+  for (const { id, label } of plot.queue?.plotRouting?.active?.selected ?? []) {
+    if (!labels.has(id)) labels.set(id, { id, name: gpuDisplayName(id, label), gpuName: label, role: 'infer' });
+  }
+  for (const worker of workers) labels.delete(worker.id);
+  const offlineGpus = [...labels.values()];
+  const telemetryRows = gpuRows(workers, offlineGpus);
 
   const activeRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
   const queuedRuns = useMemo(
@@ -483,11 +606,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   );
 
   return (
-    <div className="page-scroll">
+    <div className="page-scroll monitor-scroll" ref={page}
+      onScroll={e => setShowBackToTop(e.currentTarget.scrollTop > 160)}>
       <div className="page-container">
         <header className="page-header">
           <div>
-            <h1 className="page-title">团队训练与 GPU 监测</h1>
+            <h1 className="page-title" ref={title} tabIndex={-1}>团队训练与 GPU 监测</h1>
             <p className="page-desc">
               实时追踪各算力节点的显存、算力利用率以及团队全部训练队列的 Loss 曲线与试写演化；训练完成后产物自动对全员开放试写。
             </p>
@@ -498,16 +622,24 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         <section className="panel" style={{ marginBottom: 18 }}>
           <div className="panel-head">
             <h2 className="panel-title">GPU 节点遥测</h2>
-            <span className="panel-meta tabular">{workers.length} 台在线</span>
+            <span className="panel-meta tabular">
+              {workers.length} 台在线{offlineGpus.length > 0 && ` · ${offlineGpus.length} 台离线`}
+            </span>
           </div>
 
-          {workers.length === 0 ? (
+          {isAdmin && <PlotMonitor workers={workers} {...plot} />}
+          {workers.length === 0 && offlineGpus.length === 0 ? (
             <div className="empty-inline">
               暂无在线 GPU 节点。管理员可在「节点与权限」复制接入命令并启动推理或训练节点。
             </div>
           ) : (
             <div className="worker-telemetry-list">
-              {workers.map((w) => {
+              {telemetryRows.map((w) => {
+                if (!('telemetryHistory' in w)) {
+                  return <div key={w.id} className="worker-telemetry-row">
+                    <OfflineGpuNodes nodes={[w]} />
+                  </div>;
+                }
                 const latest = w.latestTelemetry;
                 const vramUsedGb = latest ? (latest.vramUsedMb / 1024).toFixed(1) : '0.0';
                 const vramTotalGb = ((latest?.vramTotalMb || w.vramTotalMb || 1) / 1024).toFixed(1);
@@ -547,14 +679,14 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 ];
 
                 return (
-                  <div key={w.id} className="worker-telemetry-row">
+                  <div key={w.id} className={w.status === 'error' ? 'worker-telemetry-row worker-telemetry-row--error' : 'worker-telemetry-row'}>
                     <div className="worker-telemetry-info">
                       <div className="worker-name-line">
                         <span className={`status-dot ${dotClass}`} />
                         <strong className="worker-name">{w.name}</strong>
                         <span className="model-tag">{w.gpuName}</span>
                         <span className="model-tag mono">{w.role}</span>
-                        {w.engine && <span className="model-tag mono">{w.engine}</span>}
+                        {liveEngine(w) && <span className="model-tag mono">{liveEngine(w)}</span>}
                       </div>
                       <div className="worker-metrics-strip">
                         <div className="metric-kv">
@@ -1285,37 +1417,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 </div>
 
                 {/* Periodic Novel Sample Evolution */}
-                {detail && detail.samples.length > 0 && (
-                  <div className="panel">
-                    <div className="panel-head">
-                      <h2 className="panel-title">训练期试写样本演化</h2>
-                      <span className="panel-meta tabular">{detail.samples.length} 次采样</span>
-                    </div>
-                    <p className="sample-prompt-line">
-                      待复核 {sampleChecks.filter(q => q.alerts.length).length} / {sampleChecks.length} 篇。重合字数为本篇题干与正文去掉标点和空白后，最长连续相同片段的长度。提示不影响训练。
-                    </p>
-                    <div className="sample-list">
-                      {detail.samples.map((s, idx) => {
-                        const q = sampleChecks[idx];
-                        return (
-                          <div key={idx} className="sample-item">
-                            <div className="sample-item-head mono">
-                              Step {s.step} · {s.variant || '历史试写'} · {q.chars} 字 · 内部重复 {q.repeat} 字 · 输入重合 {q.copy} 字 · 对白相似 {q.dialogue}%
-                            </div>
-                            {q.alerts.length > 0 && (
-                              <p className="sample-prompt-line" style={{ color: 'var(--status-warn)' }}>
-                                待复核　{q.alerts.join('，')}
-                              </p>
-                            )}
-                            <details className="probe-preview"><summary>本篇题干与重合片段</summary><pre>{s.prompt}</pre>
-                              {q.overlap && <p>最长连续重合　{q.overlap}</p>}
-                            </details>
-                            <div className="sample-item-prose">{s.output}</div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                {detail && detail.run.id === activeRunId && detail.samples.length > 0 && (
+                  <TrainingSamples key={detail.run.id} samples={detail.samples} config={detail.run.config} />
                 )}
 
                 {/* Live Training Logs */}
@@ -1350,6 +1453,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           </section>
         </div>
       </div>
+      {showBackToTop && (
+        <button type="button" className="icon-btn monitor-back-top" aria-label="回到顶部" title="回到顶部"
+          onClick={() => {
+            title.current?.focus({ preventScroll: true });
+            const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            page.current?.scrollTo({ top: 0, behavior: reduceMotion ? 'instant' : 'smooth' });
+          }}>
+          <ArrowLineUp size={20} weight="bold" aria-hidden />
+        </button>
+      )}
     </div>
   );
 };

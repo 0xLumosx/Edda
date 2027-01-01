@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
+import {PlotSlots,scheduledWorkers,plotCapacity,colabType} from './plotRouting.mjs';
 import { DEFAULT_BASE_MODEL, LORAS_DIR, db, getSetting, getStorageConfigForWorker, setSetting } from './db.mjs';
 
 const MAX_TELEMETRY_POINTS = 120;
@@ -23,6 +25,7 @@ class WorkerHub {
   constructor() {
     /** @type {Map<string, any>} */
     this.workers = new Map();
+    this.plotSlots=new PlotSlots();
     /** @type {Map<string, any>} */
     this.disconnectedRuns = new Map();
     /** @type {Map<string, any>} */
@@ -345,9 +348,11 @@ class WorkerHub {
           workCorpus: msg.workCorpus === 1,
           rewriteProbe: msg.rewriteProbe === 1,
           sceneTraining: msg.sceneTraining === 1,
+          plotBatch: Number.isInteger(msg.plotBatch) ? Math.max(0,Math.min(8,msg.plotBatch)) : 0,
+          plotEngine: ['transformers','vllm'].includes(msg.plotEngine)?msg.plotEngine:null,
           bootId: msg.bootId ? String(msg.bootId) : prev?.bootId || null,
           ws,
-          name: String(msg.name || workerId),
+          name: colabType(workerId) ? 'Colab '+colabType(workerId) : String(msg.name || workerId),
           role: ['both', 'train', 'infer'].includes(msg.role) ? msg.role : 'both',
           engine: String(msg.engine || 'transformers'),
           gpuName: String(msg.gpuName || 'Unknown GPU'),
@@ -370,6 +375,13 @@ class WorkerHub {
         };
         this.workers.set(workerId, worker);
         if (prev && prev.ws && prev.ws !== ws) {
+          // A replacement socket can register before the old close arrives.
+          for(const [id,state] of this.activeInferences) {
+            if(state.internal && state.plot && state.workerId===workerId) {
+              this.activeInferences.delete(id);
+              state.reject(Object.assign(Error('提炼节点已重连'),{code:'PLOT_DISCONNECTED'}));
+            }
+          }
           try {
             prev.ws.terminate();
           } catch {
@@ -392,6 +404,7 @@ class WorkerHub {
         console.log(
           `[Edda Hub] Worker connected: ${worker.name} (${worker.gpuName}, role=${worker.role}, engine=${worker.engine}, model=${worker.baseModel})`
         );
+        this.plotSlots.pump();
         this.broadcastWorkersToAll();
         this.dispatchQueue();
         return;
@@ -399,7 +412,7 @@ class WorkerHub {
 
       if (!workerId) return;
       const worker = this.workers.get(workerId);
-      if (!worker) return;
+      if (!worker || worker.ws!==ws) return;
       worker.lastSeenAt = Date.now();
 
       // Reliable ordered training event deduplication & acknowledgment
@@ -527,7 +540,7 @@ class WorkerHub {
 
       if (type === 'infer_chunk') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (!reqState) return;
+        if (!reqState || reqState.workerId!==workerId) return;
         const text = String(msg.content || '');
         if (reqState.internal) {
           reqState.chunks.push(text);
@@ -548,9 +561,17 @@ class WorkerHub {
 
       if (type === 'infer_done') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (!reqState) return;
+        if (!reqState || reqState.workerId!==workerId) return;
         this.activeInferences.delete(msg.requestId);
         if (reqState.internal) {
+          if(reqState.plot && msg.finishReason && msg.finishReason!=='stop') {
+            reqState.reject(Object.assign(Error('提炼输出未完整结束，已保留断点'),{code:'PLOT_INCOMPLETE'}));
+            return;
+          }
+          if(reqState.plot && msg.plotEngine)reqState.onPlot?.({
+            engine:msg.plotEngine==='vllm'?'vllm':'transformers',
+            batch:Math.max(1,Math.min(8,Number(msg.plotBatch)||1)),
+          });
           reqState.resolve(reqState.chunks.join(''));
           return;
         }
@@ -577,7 +598,7 @@ class WorkerHub {
 
       if (type === 'infer_error') {
         const reqState = this.activeInferences.get(msg.requestId);
-        if (!reqState) return;
+        if (!reqState || reqState.workerId!==workerId) return;
         this.activeInferences.delete(msg.requestId);
         const errText = String(msg.error || '推理出错');
         if (reqState.internal) {
@@ -978,7 +999,7 @@ class WorkerHub {
           if (st.workerId === workerId) {
             this.activeInferences.delete(reqId);
             if (st.internal) {
-              st.reject(new Error('GPU 节点已断开连接'));
+              st.reject(Object.assign(new Error('GPU 节点已断开连接'),{code:'PLOT_DISCONNECTED'}));
             } else if (st.res && !st.res.writableEnded) {
               st.res.write(`data: ${JSON.stringify({ error: 'GPU 节点已断开连接' })}\n\n`);
               st.res.end();
@@ -1031,6 +1052,8 @@ class WorkerHub {
       workCorpus: w.workCorpus,
       rewriteProbe: w.rewriteProbe,
       sceneTraining: w.sceneTraining,
+      plotBatch: w.plotBatch,
+      plotEngine: w.plotEngine,
       engine: w.engine,
       gpuName: w.gpuName,
       vramTotalMb: w.vramTotalMb,
@@ -1065,9 +1088,11 @@ class WorkerHub {
     );
   }
 
-  pickInferenceWorker({ targetBaseModel = null, targetFullKey = null, requireExactMatch = false } = {}) {
+  pickInferenceWorker({ targetBaseModel = null, targetFullKey = null, requireExactMatch = false, workerId = null, schedule } = {}) {
+    if(schedule)return scheduledWorkers(this.listOnlineInferenceWorkers(),schedule)[0]||null;
     const candidates = this.listOnlineInferenceWorkers().filter(
-      (w) => w.status !== 'training' && w.status !== 'loading_model' && w.status !== 'switching_model'
+      (w) => (!workerId || (w.id === workerId && ['idle','inferring'].includes(w.status))) &&
+        w.status !== 'training' && w.status !== 'loading_model' && w.status !== 'switching_model'
     );
     if (candidates.length === 0) return null;
 
@@ -1392,8 +1417,59 @@ class WorkerHub {
     };
   }
 
-  runCompletionOnce({ messages, temperature = 0.3, topP = 0.9, maxTokens = 900, enableThinking = false, signal = null }) {
-    const worker = this.pickInferenceWorker();
+  loadingInferenceWorker() {
+    return this.listOnlineInferenceWorkers().find(w=>w.status==='loading_model' && !w.activeRunId);
+  }
+
+  plotWindow(workerId,schedule) {
+    // Keep the original bounded producer and review windows. If the second
+    // card reconnects mid-book the existing window can feed it immediately.
+    if(schedule?.partnerId)return 16;
+    const worker=this.pickInferenceWorker({workerId,schedule}) || (!workerId && !schedule && this.loadingInferenceWorker());
+    if(!worker?.plotBatch)return 1;
+    const window=plotCapacity(worker);
+    return worker.plotEngine==='vllm'?2*window:window;
+  }
+
+  async runPlotCompletion(args) {
+    const {workerId,schedule,signal}=args;
+    let fixed;
+    if(!schedule) {
+      fixed=this.pickInferenceWorker({workerId});
+      if(!fixed && !workerId && this.loadingInferenceWorker()) {
+        const until=Date.now()+120_000;
+        while(!fixed && this.loadingInferenceWorker() && Date.now()<until) {
+          await delay(500,undefined,{signal:signal??undefined});
+          fixed=this.pickInferenceWorker();
+        }
+      }
+      if(!fixed)throw Error(workerId?'指定的推理节点已离线，任务已暂停':'当前没有空闲的推理 GPU 节点');
+    }
+    const candidates=()=>{
+      if(schedule)return scheduledWorkers(this.listOnlineInferenceWorkers(),schedule);
+      if(this.workers.get(fixed.id)!==fixed || fixed.ws.readyState!==1 ||
+        !['idle','inferring'].includes(fixed.status))throw Error('提炼节点已切换或离线，请从断点继续');
+      return [fixed];
+    };
+    for(let attempt=0;;attempt++) {
+      try {
+        return await this.plotSlots.run(candidates,async worker=>{
+          const result=await this.runCompletionOnce({...args,enableThinking:false,plot:!!worker.plotBatch},worker);
+          worker.plotFinished=(worker.plotFinished||0)+1;
+          return result;
+        },signal,args.plotIndex);
+      } catch(err) {
+        if(signal?.aborted)throw err;
+        // Retry only an abandoned transport. Invalid model output and paid
+        // review failures still follow their original, bounded quality gates.
+        if(!schedule || err.code!=='PLOT_DISCONNECTED' || attempt>=2)throw err;
+      }
+    }
+  }
+
+  runCompletionOnce({ messages, temperature = 0.3, topP = 0.9, maxTokens = 900, enableThinking = false, signal = null,
+    plot=false,bulk=false,onPlot }, selected=null) {
+    const worker = selected || this.pickInferenceWorker();
     if (!worker) {
       return Promise.reject(new Error('当前没有空闲的推理 GPU 节点'));
     }
@@ -1431,10 +1507,10 @@ class WorkerHub {
           cleanup();
           reject(new Error('在线推理节点响应超时'));
         }
-      }, 180_000);
+      }, plot && worker.plotEngine==='vllm' ? 480_000 : 180_000);
 
       this.activeInferences.set(requestId, {
-        internal: true,
+        internal: true,plot,onPlot,
         workerId: worker.id,
         chunks: [],
         resolve: (val) => {
@@ -1447,20 +1523,25 @@ class WorkerHub {
         },
       });
 
-      worker.ws.send(
-        JSON.stringify({
+      try {
+        worker.ws.send(JSON.stringify({
           type: 'infer_start',
           requestId,
           model: worker.activeModelKey || worker.baseModel,
           adapterInfo: null,
+          ...(plot ? {purpose:'sft_plot',bulk:Boolean(bulk),minP:0,presencePenalty:0,dryMultiplier:0} : {}),
           messages,
           temperature,
           topP,
           repetitionPenalty: 1.02,
           maxTokens,
           enableThinking,
-        })
-      );
+        }));
+      } catch(error) {
+        this.activeInferences.delete(requestId);
+        cleanup();
+        reject(error);
+      }
     });
   }
 

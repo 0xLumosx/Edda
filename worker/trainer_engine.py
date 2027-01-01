@@ -19,6 +19,7 @@ import random
 import re
 import threading
 import time
+from array import array
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -307,15 +308,86 @@ def _apply_chat(tokenizer, msgs: List[Dict[str, str]], add_generation_prompt: bo
         )
 
 
+class _TokenRows:
+    """Unpadded rows. Every target is the input with a single ignored prefix."""
+    def __init__(self, paired=False):
+        self.paired = paired
+        self.tokens = array("i")
+        self.offsets = array("Q", [0])
+        self.prefixes = array("I")
+
+    def append(self, ids, prefix=0, rejected=None):
+        if self.paired != (rejected is not None):
+            raise ValueError("Expected a matching chosen/rejected pair")
+        for seq in (ids, rejected) if self.paired else (ids,):
+            if not 0 <= prefix <= len(seq):
+                raise ValueError("Invalid prompt length")
+            self.tokens.extend(seq)
+            self.offsets.append(len(self.tokens))
+        self.prefixes.append(prefix)
+
+    def finalize(self):
+        # Allocate once, after tokenization. Training and tail validation can
+        # share this CPU storage while shuffling only their own row indices.
+        if isinstance(self.tokens, array) and self.tokens:
+            if self.tokens.itemsize != 4:
+                raise ValueError("Expected 32-bit token IDs")
+            self.tokens = torch.frombuffer(self.tokens, dtype=torch.int32).clone()
+
+    def __len__(self):
+        return len(self.prefixes)
+
+    def __getitem__(self, i):
+        prefix = self.prefixes[i]
+        if i < 0:
+            i += len(self)
+        row = {}
+        sides = ("chosen_", "rejected_") if self.paired else ("",)
+        for k, side in enumerate(sides):
+            j = len(sides) * i + k
+            ids = self.tokens[self.offsets[j]:self.offsets[j + 1]].tolist()
+            row[side + "input_ids"] = ids
+            row[side + "attention_mask"] = [1] * len(ids)
+            row[side + "labels"] = [-100] * prefix + ids[prefix:]
+        return row
+
+
 class TokenizedCausalDataset(Dataset):
-    def __init__(self, items: List[Dict[str, Any]]):
+    def __init__(self, items, order=None):
         self.items = items
+        self.order = order
+        self.margins = None
 
     def __len__(self) -> int:
-        return len(self.items)
+        return len(self.items) if self.order is None else len(self.order)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
-        return self.items[idx]
+        row = self.items[idx if self.order is None else self.order[idx]]
+        if self.margins is not None:
+            row["reference_margin"] = self.margins[idx]
+        return row
+
+    def set_margin(self, idx, value):
+        if self.order is None:
+            self.items[idx]["reference_margin"] = value
+        else:
+            if self.margins is None:
+                self.margins = array("d", [0.0]) * len(self)
+            self.margins[idx] = value
+
+
+_HEAD_CHUNK = 512
+
+
+def _active_chunks(labels, size=_HEAD_CHUNK):
+    """Compute a bit per nonempty shifted target chunk before device transfer."""
+    bits = 0
+    for row in labels:
+        for index, start in enumerate(range(1, len(row), size)):
+            end = min(len(row), start + size)
+            if row[start:end].count(-100) != end - start:
+                bits |= 1 << index
+    return bits
 
 
 class CausalLMCollator:
@@ -323,7 +395,7 @@ class CausalLMCollator:
         self.pad_token_id = pad_token_id
         self.pad_to_multiple_of = pad_to_multiple_of
 
-    def __call__(self, features: List[Dict[str, List[int]]]) -> Dict[str, torch.Tensor]:
+    def __call__(self, features: List[Dict[str, List[int]]]) -> Dict[str, Any]:
         max_len = max(len(f["input_ids"]) for f in features)
         if self.pad_to_multiple_of > 1:
             rem = max_len % self.pad_to_multiple_of
@@ -337,11 +409,14 @@ class CausalLMCollator:
             batch_attention.append(f["attention_mask"] + [0] * pad_len)
             batch_labels.append(f["labels"] + [-100] * pad_len)
 
-        return {
+        batch = {
             "input_ids": torch.tensor(batch_input_ids, dtype=torch.long),
             "attention_mask": torch.tensor(batch_attention, dtype=torch.long),
             "labels": torch.tensor(batch_labels, dtype=torch.long),
         }
+        if max_len > _HEAD_CHUNK:
+            batch["_edda_chunks"] = _active_chunks(batch_labels)
+        return batch
 
 
 class DpoCollator:
@@ -367,7 +442,7 @@ class DpoCollator:
             torch.tensor(out_lbl, dtype=torch.long),
         )
 
-    def __call__(self, features: List[Dict[str, List[int]]]) -> Dict[str, torch.Tensor]:
+    def __call__(self, features: List[Dict[str, List[int]]]) -> Dict[str, Any]:
         c_ids, c_mask, c_lbl = self._pad_group(
             [f["chosen_input_ids"] for f in features],
             [f["chosen_attention_mask"] for f in features],
@@ -388,6 +463,9 @@ class DpoCollator:
         }
         if "reference_margin" in features[0]:
             batch["reference_margin"] = torch.tensor([r["reference_margin"] for r in features], dtype=torch.float32)
+        for side in ("chosen", "rejected"):
+            if batch[side + "_labels"].shape[1] > _HEAD_CHUNK:
+                batch[side + "_chunks"] = _active_chunks([r[side + "_labels"] for r in features])
         return batch
 
 
@@ -417,11 +495,17 @@ class ChunkedCausalLMTrainer(Trainer):
     from ~10 GiB down to <0.6 GiB with mathematically identical gradients.
     """
 
-    def __init__(self, *args, lm_chunk_size: int = 512, **kwargs):
+    def __init__(self, *args, lm_chunk_size: int = _HEAD_CHUNK, **kwargs):
         super().__init__(*args, **kwargs)
         self.lm_chunk_size = max(128, int(lm_chunk_size))
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        # Never pass private CPU metadata to a model, including fallback models.
+        if "_edda_chunks" in inputs:
+            inputs = dict(inputs)
+            active = inputs.pop("_edda_chunks")
+        else:
+            active = None
         labels = inputs.get("labels")
         input_ids = inputs.get("input_ids")
         allow_chunked = (not return_outputs) or bool(getattr(self.args, "prediction_loss_only", False))
@@ -442,6 +526,8 @@ class ChunkedCausalLMTrainer(Trainer):
                 model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
             )
 
+        if active is None or self.lm_chunk_size != _HEAD_CHUNK:
+            active = _active_chunks(labels.detach().cpu().tolist(), self.lm_chunk_size)
         attention_mask = inputs.get("attention_mask")
         backbone_out = backbone(
             input_ids=input_ids,
@@ -456,7 +542,7 @@ class ChunkedCausalLMTrainer(Trainer):
 
         valid_mask = shift_labels != -100
         valid_tokens = valid_mask.sum()
-        if valid_tokens.item() == 0:
+        if not active:
             zero_loss = shift_hidden.sum() * 0.0
             return (zero_loss, {"loss": zero_loss}) if return_outputs else zero_loss
 
@@ -476,7 +562,7 @@ class ChunkedCausalLMTrainer(Trainer):
         for start in range(0, seq_len, self.lm_chunk_size):
             end = min(seq_len, start + self.lm_chunk_size)
             l_chunk = shift_labels[:, start:end]
-            if not (l_chunk != -100).any().item():
+            if not (active & (1 << (start // self.lm_chunk_size))):
                 continue
             h_chunk = shift_hidden[:, start:end, :]
             if use_ckpt:
@@ -521,8 +607,9 @@ def _chunked_sequence_logps(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     labels: torch.Tensor,
-    chunk_size: int = 512,
+    chunk_size: int = _HEAD_CHUNK,
     average_log_prob: bool = True,
+    active: Optional[int] = None,
 ) -> torch.Tensor:
     """Computes sequence logps in chunks over lm_head to avoid 150k-vocab logits OOM on long novels."""
     backbone, lm_head = _resolve_causal_backbone_and_head(model)
@@ -530,6 +617,8 @@ def _chunked_sequence_logps(
         out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
         return _sequence_logps(out.logits, labels, average_log_prob=average_log_prob)
 
+    if active is None or chunk_size != _HEAD_CHUNK:
+        active = _active_chunks(labels.detach().cpu().tolist(), chunk_size)
     backbone_out = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
     hidden = backbone_out[0] if isinstance(backbone_out, tuple) else backbone_out.last_hidden_state
     shift_hidden = hidden[:, :-1, :]
@@ -550,7 +639,7 @@ def _chunked_sequence_logps(
     for start in range(0, seq_len, chunk_size):
         end = min(seq_len, start + chunk_size)
         l_chunk = shift_labels[:, start:end]
-        if not (l_chunk != -100).any().item():
+        if not (active & (1 << (start // chunk_size))):
             continue
         h_chunk = shift_hidden[:, start:end, :]
         if use_ckpt:
@@ -575,20 +664,22 @@ def _cache_reference_margins(model, datasets, collator, should_stop, log):
             for ds in datasets:
                 if ds is None:
                     continue
-                for item in ds.items:
+                for idx in range(len(ds)):
                     if should_stop():
                         return False
-                    batch = collator([item])
+                    batch = collator([ds[idx]])
                     scores = []
                     for side in ("chosen", "rejected"):
                         scores.append(_chunked_sequence_logps(
                             model, *[batch[side + "_" + k].to(model.device)
-                                     for k in ("input_ids", "attention_mask", "labels")]
-                        ).item())
-                    margin = scores[0] - scores[1]
+                                     for k in ("input_ids", "attention_mask", "labels")],
+                            active=batch.get(side + "_chunks")
+                        ))
+                    chosen, rejected = torch.cat(scores).tolist()
+                    margin = chosen - rejected
                     if not math.isfinite(margin):
                         raise ValueError("偏好参考分数异常，请检查权重和训练精度")
-                    item["reference_margin"] = margin
+                    ds.set_margin(idx, margin)
                     count += 1
                     if count % 50 == 0:
                         log(f"[DPO] 已计算 {count} 对初始策略分差")
@@ -632,6 +723,7 @@ class DpoLoraTrainer(Trainer):
             inputs["chosen_attention_mask"],
             inputs["chosen_labels"],
             average_log_prob=True,
+            active=inputs.get("chosen_chunks"),
         )
         pi_rejected = _chunked_sequence_logps(
             model,
@@ -639,6 +731,7 @@ class DpoLoraTrainer(Trainer):
             inputs["rejected_attention_mask"],
             inputs["rejected_labels"],
             average_log_prob=True,
+            active=inputs.get("rejected_chunks"),
         )
 
         logits_diff = (pi_chosen - pi_rejected) - inputs["reference_margin"].to(pi_chosen.device)
@@ -910,22 +1003,22 @@ def _log_dataset_stats(stats: Dict[str, Any], cutoff_len: int, log: Callable[[st
             )
 
 
-def _split_train_val(encoded: List[Dict[str, Any]], val_size: float, seed: int):
+def _split_train_val(encoded: _TokenRows, val_size: float, seed: int):
     """
     Uses contiguous tail split for validation BEFORE shuffling train_ds.
     Prevents sequential chunk leakage (adjacent novel chunks sharing context/names/tails)
     so eval_loss reliably reflects true generalization and overfitting.
     """
     val_ds = None
-    train_items = list(encoded)
+    train_items = array("Q", range(len(encoded)))
     if val_size > 0 and len(train_items) >= 5:
         n_val = max(1, int(round(len(train_items) * min(0.3, val_size))))
         if len(train_items) - n_val >= 2:
-            val_ds = TokenizedCausalDataset(train_items[-n_val:])
+            val_ds = TokenizedCausalDataset(encoded, train_items[-n_val:])
             train_items = train_items[:-n_val]
     rng = random.Random(seed)
     rng.shuffle(train_items)
-    return TokenizedCausalDataset(train_items), val_ds
+    return TokenizedCausalDataset(encoded, train_items), val_ds
 
 
 def _build_causal_datasets(
@@ -939,7 +1032,7 @@ def _build_causal_datasets(
     val_size: float,
     seed: int,
 ) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset], Dict[str, Any]]:
-    encoded: List[Dict[str, List[int]]] = []
+    encoded = _TokenRows()
     primary_eos, stop_ids = _resolve_stop_token_ids(tokenizer)
     stats: Dict[str, Any] = {
         "mode": effective_mode,
@@ -961,7 +1054,7 @@ def _build_causal_datasets(
 
     if effective_mode == "cpt":
         if packing:
-            all_ids: List[int] = []
+            all_ids = array("i")
             raw_docs = 0
             total_tokens = 0
 
@@ -971,8 +1064,8 @@ def _build_causal_datasets(
                 for i in range(0, len(all_ids), cutoff_len):
                     chunk = all_ids[i : i + cutoff_len]
                     if len(chunk) >= 16:
-                        encoded.append({"input_ids": chunk, "attention_mask": [1] * len(chunk), "labels": list(chunk)})
-                all_ids.clear()
+                        encoded.append(chunk)
+                del all_ids[:]
 
             for rec in records:
                 # An EOS does not block causal attention across a removed sentence.
@@ -1023,7 +1116,7 @@ def _build_causal_datasets(
                     if eos_ok:
                         stats["eos_preserved_on_trunc"] += 1
                 if len(ids) >= 8:
-                    encoded.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": list(ids)})
+                    encoded.append(ids)
     else:
         sys_prompt_counts: Dict[str, int] = {}
         io_overlaps: List[float] = []
@@ -1142,8 +1235,7 @@ def _build_causal_datasets(
             task = (rec.get("edda") or {}).get("task", "legacy")
             totals = stats.setdefault("task_tokens", {})
             totals[task] = totals.get(task, 0) + len(full_ids) - prompt_len
-            labels = [-100] * prompt_len + full_ids[prompt_len:] if prompt_msgs else list(full_ids)
-            encoded.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
+            encoded.append(full_ids, prompt_len if prompt_msgs else 0)
 
         if sys_prompt_counts:
             stats["primary_system_prompt"] = max(sys_prompt_counts.items(), key=lambda kv: kv[1])[0]
@@ -1167,7 +1259,7 @@ def _build_dpo_datasets(
     val_size: float,
     seed: int,
 ) -> Tuple[TokenizedCausalDataset, Optional[TokenizedCausalDataset], Dict[str, Any]]:
-    encoded: List[Dict[str, List[int]]] = []
+    encoded = _TokenRows(paired=True)
     primary_eos, stop_ids = _resolve_stop_token_ids(tokenizer)
     stats: Dict[str, Any] = {
         "mode": "dpo",
@@ -1238,16 +1330,7 @@ def _build_dpo_datasets(
             stats["dropped_prompt_too_long"] += 1
             continue
 
-        encoded.append(
-            {
-                "chosen_input_ids": c_ids,
-                "chosen_attention_mask": [1] * len(c_ids),
-                "chosen_labels": [-100] * prompt_len + c_ids[prompt_len:],
-                "rejected_input_ids": r_ids,
-                "rejected_attention_mask": [1] * len(r_ids),
-                "rejected_labels": [-100] * prompt_len + r_ids[prompt_len:],
-            }
-        )
+        encoded.append(c_ids, prompt_len, r_ids)
 
     if not encoded:
         raise ValueError("数据集中没有解析出有效的 DPO 偏好对（需要 prompt / chosen / rejected 且不超过截断长度）。")
@@ -1473,6 +1556,7 @@ class EddaTrainerCallback(TrainerCallback):
         self.paired_probe = False
         self.probe_seed = 42
         self.suite = (probe or {}).get("suite")
+        self.last_suite_step = None
         self.snapshot_dir = None
         self.snapshot_interval = 0
         self.fixed_seed = False
@@ -1625,7 +1709,10 @@ class EddaTrainerCallback(TrainerCallback):
             and step % self.sample_steps == 0
             and model is not None
         ):
-            self._generate_sample(model, step)
+            main = self._generate_sample(model, step)
+            stride = int((self.suite or {}).get("interval", 0))
+            if stride > 0 and step % (self.sample_steps * stride) == 0:
+                self.run_suite(model, step, main_sampled=main is not None)
         return control
 
     def _generate_sample(self, model, step: int, tag: str = "") -> Optional[Dict[str, Any]]:
@@ -1636,6 +1723,8 @@ class EddaTrainerCallback(TrainerCallback):
 
     def run_suite(self, model, step, main_sampled):
         if not self.suite or self.sample_protocol_mode != "scheme_a_rewrite":
+            return
+        if self.last_suite_step == step:
             return
         saved = (self.sample_system_prompt, self.sample_prompt, self.sample_max_tokens, self.probe_seed)
         try:
@@ -1653,6 +1742,7 @@ class EddaTrainerCallback(TrainerCallback):
                     self.probe_seed = seed
                     title = case["name"] if case else "主试写"
                     self._sample_once(model, step, f"{title} · 种子 {seed}", True)
+            self.last_suite_step = step
         finally:
             self.fixed_seed = False
             self.sample_system_prompt, self.sample_prompt, self.sample_max_tokens, self.probe_seed = saved
@@ -2129,6 +2219,10 @@ def _execute_strategy_core(
         log("[Dataset] 普通数据按行或打包块切分，未验证跨阶段作品隔离。")
         train_ds, val_ds, ds_stats = encode_split(records, val_size)
 
+    del records, partitions
+    train_ds.items.finalize()
+    if val_ds is not None and val_ds.items is not train_ds.items:
+        val_ds.items.finalize()
     _log_dataset_stats(ds_stats, cutoff_len, log)
     log(
         f"[Dataset] Prepared {len(train_ds)} train samples"

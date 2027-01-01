@@ -60,6 +60,11 @@ export EDDA_MODELS_DIR="${EDDA_MODELS_DIR:-${EDDA_DATA_ROOT}/models}"
 export USE_HUB_KERNELS="${USE_HUB_KERNELS:-0}"
 CACHE_DIR="${EDDA_CACHE_DIR:-${EDDA_DATA_ROOT}/edda_cache}"
 MAX_MODEL_LEN="${EDDA_MAX_MODEL_LEN:-24576}"
+# Optional, separately provisioned environment for bulk extraction only.
+# An explicit empty override keeps the normal batched Transformers backend.
+if [[ -z "${EDDA_PLOT_VLLM_PYTHON+x}" && -x "${CACHE_DIR}/plot-vllm/bin/python" ]]; then
+  export EDDA_PLOT_VLLM_PYTHON="${CACHE_DIR}/plot-vllm/bin/python"
+fi
 
 if [[ -n "${GPU_INDEX}" ]]; then
   export CUDA_VISIBLE_DEVICES="${GPU_INDEX}"
@@ -122,6 +127,13 @@ if command -v tmux >/dev/null 2>&1; then
   tmux kill-session -t "${TMUX_NAME}" 2>/dev/null || true
   printf -v QUOTED_CMD '%q ' "${CMD[@]}"
   ENV_PREFIX="HF_ENDPOINT='${HF_ENDPOINT}' HF_HOME='${HF_HOME}' EDDA_MODEL_SOURCE='${EDDA_MODEL_SOURCE}' EDDA_MODELS_DIR='${EDDA_MODELS_DIR}' USE_HUB_KERNELS='${USE_HUB_KERNELS}'"
+  # tmux may predate the caller's environment. Forward the plot-only settings.
+  for setting in EDDA_PLOT_BATCH EDDA_PLOT_VLLM_PYTHON EDDA_VLLM_GPU_UTIL EDDA_VLLM_QUANT; do
+    if [[ -n "${!setting+x}" ]]; then
+      printf -v quoted_setting '%q' "${!setting}"
+      ENV_PREFIX+=" ${setting}=${quoted_setting}"
+    fi
+  done
   if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     ENV_PREFIX="${ENV_PREFIX} CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}'"
   fi

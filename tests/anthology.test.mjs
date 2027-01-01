@@ -76,3 +76,21 @@ test('a very short or empty remainder cannot become a whole validation work',()=
   assert.ok(ready.group && ready.group.works.length===3);
   assert.ok(ready.rows.every(row=>row.bookWork.name!==names[2]));
 });
+
+test('a prologue and first chapter stay together and plain titles before new numbering are detected',()=>{
+  const lines=['序幕',body(0),'第一章 出发',body(1),'第二章 晚风',body(2),'潮汐','一',body(3),'归途','1',body(1)];
+  const starts=detectWorks(lines,['港口',...lines].join('\n'),'短篇选');
+  assert.deepEqual(starts.map(s=>[s.name,s.line,s.heading]),[['港口',1,false],['潮汐',7,true],['归途',10,true]]);
+  const anthology=sectionRows(lines,starts);
+  assert.equal(anthology.bounds.length,3);
+  assert.ok(anthology.rows.every(r=>!r.text.includes('潮汐')&&!r.text.includes('归途')));
+  assert.equal(detectWorks(['楔子',body(0),'第一回',body(1),'第二回',body(2)],'','武侠').length,1);
+});
+
+test('a signed preface before chapter one does not split a novel',()=>{
+  for(const date of ['二〇一三年十二月','1998年 6 月 12 日','一九七六年秋']) {
+    const lines=['前言',body(0),date,'第一章 出发',body(1)];
+    assert.equal(detectWorks(lines,lines.join('\n'),'单部小说').length,1);
+  }
+  assert.equal(detectWorks([body(0),'《二〇二四年》','一',body(1)],'','有明确篇名').length,2);
+});

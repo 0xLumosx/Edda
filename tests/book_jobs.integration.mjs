@@ -15,7 +15,9 @@ const {buildStyleRewriteMessages}=await import('../src/lib/writingFlow.ts');
 const admin=registerUser({username:'bookadmin',password:'test-password'});
 const user=registerUser({username:'bookowner',password:'test-password',inviteCode:createInviteCode(admin.id)});
 assert.equal(user.role,'collaborator');
-const active=new Set(['scanning','reviewing','planning','extracting']);
+const {sftQueue,scanQueue}=await import('../server/sftQueue.mjs');
+const {queueView}=await import('../server/sftJobs.mjs');
+const active=new Set(['scanning','queued','reviewing','planning','extracting']);
 const wait=async id=>{
   for (let i=0;i<1500;i++) {
     const job=getJob(user.id,id);
@@ -63,7 +65,8 @@ globalThis.fetch=async(url,opt)=>{
   if(input.task){
     sceneRequests.push(input);
     assert.ok(!JSON.stringify(input).includes('只在存疑句出现的标识'));
-    const result=input.task==='scene_boundaries' ? {segments:[{end:input.sentences.length,position:'single',reason:'单场完整'}]} :
+    const result=input.task==='work_boundaries'?{results:input.items.map(({line})=>({line,decision:'merge',reason:'章节延续'}))}:
+      input.task==='scene_boundaries' ? {segments:[{end:input.sentences.length,position:'single',reason:'单场完整'}]} :
       {verdict:'accept',reason:'核对完成',answerEnd:0,draftEnd:0,newScene:false};
     return Response.json({model:'deepseek-chat',choices:[{finish_reason:'stop',message:{content:JSON.stringify(result)}}]});
   }
@@ -94,6 +97,27 @@ const deps={complete:async messages=>{
 },notify:()=>{}};
 const options={provider:'worker',cutoffLen:1800};
 const start=upload(text);
+async function jobRequest(who,method,id='',readJsonBody=()=>({})) {
+  let status,body;
+  await bookEndpoint({user:who,method,pathname:'/api/book-jobs'+(id?'/'+id:''),readJsonBody,
+    sendJson:(_,code,data)=>{status=code;body=data;}});
+  return {status,body};
+}
+const localWaiting=upload('仅排队验证本地校对的独立队列和停止行为。');
+assert.equal(localWaiting.status,'queued');
+assert.equal(localWaiting.ahead,1);
+assert.equal(queueView(user.id).total,0);
+assert.deepEqual(queueView(user.id).scans.items.map(i=>[i.id,i.position]),[[start.id,0],[localWaiting.id,1]]);
+assert.deepEqual(queueView(admin.id).scans.others.map(i=>[i.name,i.position]),[[start.name,0],[localWaiting.name,1]]);
+assert.ok(!JSON.stringify(queueView(admin.id).scans).includes(start.id));
+assert.equal((await jobRequest(admin,'POST',localWaiting.id+'/stop')).status,404);
+assert.equal((await jobRequest(user,'POST',localWaiting.id+'/stop')).body.status,'paused');
+assert.equal(scanQueue.size,1);
+const entries=db.prepare('SELECT task,request FROM dataset_queue ORDER BY seq');
+assert.deepEqual(entries.all().map(r=>r.task),['book:'+start.id]);
+assert.equal(JSON.parse(entries.get().request).op,'scan');
+assert.equal((await jobRequest(user,'DELETE',start.id)).status,409);
+console.log('PASS independent scan queue, shared titles and positions, private IDs and owner cancellation');
 assert.equal(getJob(admin.id,start.id),null);
 const endpoint=async (who,action,method='GET')=>{
   let status,bytes;
@@ -107,13 +131,46 @@ assert.equal((await endpoint(admin,'confirm','POST')).status,404);
 assert.deepEqual((await endpoint(user,'original')).bytes,Buffer.from(text));
 let job=await wait(start.id);
 assert.equal(job.status,'ready',job.error);
+assert.equal((await jobRequest(admin,'DELETE',start.id)).status,404);
+const raced=await jobRequest(user,'POST',start.id+'/confirm',async()=>{
+  assert.equal((await jobRequest(user,'DELETE',start.id)).status,200);
+  return {};
+});
+assert.equal(raced.status,404);
+assert.equal(getJob(user.id,start.id),null);
+assert.equal((await endpoint(user,'original')).status,404);
+assert.equal((await jobRequest(user,'DELETE',start.id)).status,404);
+assert.equal(upload(text).status,'ready');
+assert.deepEqual((await endpoint(user,'original')).bytes,Buffer.from(text));
+job=getJob(user.id,start.id);
 assert.ok(job.edits.length>12 && job.edits.some(e=>e.before==='以'&&e.offset===3));
 assert.throws(()=>confirmBook(job,options,deps),/DeepSeek/);
 setSetting('editor_api_enabled','1');
 assert.throws(()=>confirmBook(job,options,deps),/外发范围/);
 const consent={...options,consent:true,sceneConsent:true,channelVersion:upload(text).channel.version};
 assert.throws(()=>confirmBook(job,{...consent,sceneConsent:false},deps),/场景切分/);
-confirmBook(job,consent,deps);
+const blocker=Promise.withResolvers();
+sftQueue.enqueue({userId:admin.id,key:'dataset:other',controller:new AbortController(),
+  describe:()=>({name:'not visible'}),run:()=>blocker.promise});
+assert.equal(confirmBook(job,consent,deps).status,'queued');
+assert.equal(confirmBook(getJob(user.id,job.id),consent,deps).ahead,1);
+assert.equal(sftQueue.size,2);
+const confirmed=JSON.parse(entries.get().request);
+assert.equal(confirmed.sceneConsent,true);
+assert.equal(confirmed.op,'confirm');
+assert.ok(!JSON.stringify(confirmed).includes(left));
+assert.equal(sftQueue.forUser(user.id).items.length,1);
+assert.equal((await jobRequest(admin,'POST',job.id+'/stop')).status,404);
+assert.equal((await jobRequest(user,'POST',job.id+'/stop')).body.status,'paused');
+assert.equal(sftQueue.size,1);
+assert.equal(confirmBook(getJob(user.id,job.id),consent,deps).status,'queued');
+assert.equal((await jobRequest(user,'DELETE',job.id)).status,200);
+assert.equal(sftQueue.size,1);
+assert.equal(entries.all().length,0);
+assert.equal(upload(text).status,'paused');
+assert.equal(calls,0);
+assert.equal(confirmBook(getJob(user.id,job.id),consent,deps).status,'queued');
+blocker.resolve();
 job=await wait(job.id);
 assert.equal(job.status,'failed');
 assert.match(job.error,/429/);
@@ -127,12 +184,27 @@ assert.equal(job.summary.excluded.length,1);
 assert.equal(job.summary.corrections,2);
 assert.equal(calls,3);
 assert.deepEqual(reviewCalls[1],reviewCalls[2]);
+console.log('PASS shared queue, confirmation dedup, owner cancel, delete while waiting, restore, no early external calls');
 fault=true;
 confirmBook(job,consent,deps);
 job=await wait(job.id);
 assert.equal(job.status,'failed',JSON.stringify(job.synthStats));
 assert.match(job.error,/模拟中断/);
 assert.equal(db.prepare('SELECT count(*) n FROM datasets').get().n,0);
+const oldRevision=job.boundaryHash;
+const oldSource=job.source.id;
+const reviseFailed=()=>jobRequest(user,'POST',job.id+'/boundaries',()=>({
+  boundaryHash:oldRevision,starts:[{name:'渡口',line:1,heading:false}]}));
+assert.equal((await reviseFailed()).status,200);
+job=await wait(job.id);
+assert.equal(job.status,'ready',job.error);
+assert.equal(job.reusedReviews,job.edits.length);
+assert.equal(job.source,undefined);
+assert.deepEqual(job.legacySources,[oldSource]);
+assert.notEqual(job.boundaryHash,oldRevision);
+assert.equal((await reviseFailed()).status,400);
+assert.deepEqual((await endpoint(user,'original')).bytes,Buffer.from(text));
+console.log('PASS failed job boundary adjustment retains verified corrections and lineage, rejects stale requests');
 fault=false;
 confirmBook(job,consent,deps);
 confirmBook(getJob(user.id,job.id),consent,deps);
@@ -183,7 +255,7 @@ const many=path.join(process.env.EDDA_DATA_DIR,'many.jsonl');
 const source=Array.from({length:121},(_,i)=>({text:String.fromCodePoint(0x5a00+i)+clearText,chapterStart:true}));
 fs.writeFileSync(many,source.map(r=>JSON.stringify(r)).join('\n'));
 const result=await synthesizeMemoryAlignedSft({userId:user.id,datasetRow:{id:'many',name:'整本',file_path:many},
-  wholeBook:true,cutoffLen:1800,maxSamples:120,mixGeneralReplay:false,runWorkerCompletion:deps.complete});
+  wholeBook:true,cutoffLen:1800,maxSamples:120,mixGeneralReplay:false,plotWindow:8,runWorkerCompletion:deps.complete});
 assert.equal(result.synthStats.totalProcessed,121);
 assert.equal(result.saved.sampleCount,121);
 assert.equal(JSON.parse(fs.readFileSync(result.saved.filePath,'utf8').trim().split('\n').at(-1)).messages.at(-1).content,source.at(-1).text);
@@ -226,9 +298,22 @@ multi=await wait(multi.id);
 assert.equal(multi.bounds.length,4);
 assert.equal(calls,priorCalls);
 const checkpoint=requests.length,sceneStart=sceneRequests.length;
-confirmBook(multi,{...consent,boundaryHash:multi.boundaryHash},deps);
+let livePlots=0,peakPlots=0;
+confirmBook(multi,{...consent,boundaryHash:multi.boundaryHash},{...deps,plotWindow:()=>8,
+  complete:async(messages,opts)=>{
+    assert.equal(opts.bulk,false);
+    const batch=++livePlots;
+    peakPlots=Math.max(peakPlots,batch);
+    await new Promise(resolve=>setTimeout(resolve,55-10*batch));
+    livePlots--;
+    opts.onPlot({engine:'transformers',batch});
+    return deps.complete(messages);
+  }});
 multi=await wait(multi.id);
 assert.equal(multi.status,'done',multi.error);
+assert.equal(peakPlots,3);
+assert.equal(multi.synthStats.peakBatch,3);
+assert.equal(multi.synthStats.plotEngine,'transformers');
 const rawGroup=load(multi.cptId),answerGroup=load(multi.sftId);
 assert.equal(rawGroup.length,3);
 assert.equal(answerGroup.length,3);
@@ -247,7 +332,19 @@ for(const a of answerGroup){
 }
 assert.equal(await revise(user,bounds),400);
 assert.equal(confirmBook(multi,consent,deps).sftId,multi.sftId);
-assert.ok(fs.existsSync(path.join(process.env.EDDA_DATA_DIR,'book-jobs',multi.id,'retained.jsonl')));
+assert.ok(fs.existsSync(path.join(process.env.EDDA_DATA_DIR,'book-jobs',multi.id,'revisions',multi.revision,'retained.jsonl')));
+const restart=await wait(upload('序章\n'+right+'\n第一章\n'+left+'\n第一章\n'+right).id);
+assert.equal(restart.boundaryScope.count,1);
+const beforeReview=calls;
+confirmBook(restart,{...consent,boundaryHash:restart.boundaryHash,workConsent:true},deps);
+const proposal=await wait(restart.id);
+assert.equal(proposal.status,'paused',proposal.error);
+assert.equal(proposal.bounds.length,2);
+assert.equal(proposal.workCheck.starts.length,1);
+assert.equal(proposal.workCheck.conflict,true);
+assert.throws(()=>confirmBook(proposal,{...consent,boundaryHash:proposal.boundaryHash},deps),/边界建议/);
+assert.equal(calls,beforeReview);
+console.log('PASS work review asks before applying a change and suspends further processing');
 process.env.EDDA_MACBERT_DIR=path.join(process.env.EDDA_DATA_DIR,'missing');
 const missing=await wait(upload(clearText+'雨停了。').id);
 assert.match(missing.error,/未安装/);
@@ -271,7 +368,10 @@ const current=await render(user,multi.id,1800);
 assert.equal(current.status,200,current.error);
 assert.ok(current.reused);
 assert.equal(current.version.id,multi.sftId);
-const variant=await render(user,multi.id,2560);
+const rendering=render(user,multi.id,2560);
+await Promise.resolve();
+assert.equal((await jobRequest(user,'DELETE',multi.id)).status,409);
+const variant=await rendering;
 assert.equal(variant.status,200,variant.error);
 assert.ok(!variant.reused);
 assert.equal(variant.job.sftId,multi.sftId);
@@ -290,5 +390,27 @@ assert.deepEqual(load(multi.sftId),answerGroup);
 assert.deepEqual(load(multi.cptId),rawGroup);
 assert.deepEqual(callCounts(),beforeRender);
 assert.equal(db.prepare('SELECT count(*) n FROM datasets').get().n,7);
+const snapshot=()=>db.prepare('SELECT * FROM datasets ORDER BY id').all()
+  .map(d=>[d,fs.readFileSync(d.file_path)]);
+const saved=snapshot();
+const list=async()=> (await jobRequest(user,'GET')).body.jobs.map(j=>j.id).sort();
+const beforeDelete=await list();
+assert.ok(beforeDelete.includes(multi.id));
+assert.equal((await jobRequest(admin,'DELETE',multi.id)).status,404);
+assert.equal((await jobRequest(user,'DELETE',multi.id+'/original')).status,405);
+assert.equal((await jobRequest(user,'DELETE',multi.id)).status,200);
+assert.deepEqual(await list(),beforeDelete.filter(id=>id!==multi.id));
+assert.equal((await jobRequest(user,'GET',multi.id)).status,404);
+assert.equal((await render(user,multi.id,2560)).status,404);
+assert.deepEqual(snapshot(),saved);
+const recovered=upload(anthology);
+assert.equal(recovered.status,'done');
+assert.equal(recovered.cptId,multi.cptId);
+assert.equal(recovered.sftId,multi.sftId);
+assert.equal((await render(user,multi.id,2560)).version.id,variant.version.id);
+assert.deepEqual(await list(),beforeDelete);
+assert.deepEqual(snapshot(),saved);
+assert.deepEqual(callCounts(),beforeRender);
+console.log('PASS delete only own inactive job, recover on identical upload, no changed files or extra calls');
 console.log('PASS local budget rerender, owner, idempotency, provenance, no external calls, intact original pair');
 console.log('PASS offline CSC, byte archive, access, structured review, faults, gap isolation, QC, tokenizer, atomic pairs and retries');

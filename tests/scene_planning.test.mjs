@@ -150,3 +150,114 @@ test('stale or malformed reviews cannot be charged against a completed cache ent
     await assert.rejects(requestReviewJson(official,'校验',{},signal),/模型/);
   } finally{globalThis.fetch=orig;}
 });
+
+test('format failures retry once then bisect by sentence; cached routing and accepted siblings survive 429',async()=>{
+  const cfg={baseUrl:'https://editor.invalid/v1',apiKey:'dummy',model:'deepseek-chat',ready:true};
+  const folder=process.env.EDDA_DATA_DIR;
+  const retained=[source(A+B+C+D)];
+  const rows=sceneInput(retained).cleaned;
+  const request=()=>makeSceneReviewer({cfg,folder,signal});
+  const plan=reviewer=>planBookScenes({rows,retained,reviewer});
+  const orig=globalThis.fetch;
+  let blocked=true;
+  const sizes=[];
+  try {
+    globalThis.fetch=async(_,opts)=>{
+      const body=JSON.parse(opts.body);
+      const p=JSON.parse(body.messages[1].content),n=p.sentences.length;
+      sizes.push(n);
+      if(sizes.length===2) assert.match(body.messages[0].content,/只覆盖到第 3 句/);
+      if(n===2 && p.before && blocked){blocked=false;return new Response('',{status:429});}
+      if(n===2) {
+        assert.deepEqual(p.sentences.map(([i])=>i),[1,2]);
+        if(p.before) assert.ok(p.before.endsWith(B)); else assert.ok(p.after.startsWith(C));
+      }
+      const content=pack([[n===4?3:2,p.before?'ending':'opening']]);
+      return Response.json({model:cfg.model,choices:[{finish_reason:'stop',message:{content}}]});
+    };
+    const one=request();
+    await assert.rejects(plan(one),/第 1\/1 批（原批第 3～4 句）.*429/);
+    assert.equal(one.stats.formatRetries,1);
+    assert.equal(one.stats.splitBatches,1);
+    const two=request();
+    const result=await plan(two);
+    assert.deepEqual(sizes,[4,4,2,2,2]);
+    assert.equal(two.stats.cached,1);
+    assert.deepEqual(result.map(r=>r.text),[A+B,C+D]);
+    assert.deepEqual(result.map(r=>r.bookScene.position),['opening','ending']);
+    assert.deepEqual(await plan(request()),result);
+    assert.equal(sizes.length,5);
+  }finally{globalThis.fetch=orig;}
+});
+
+test('terminal failure names original sentence range and cannot skip a sentence or trust a rewrite',async()=>{
+  const retained=[source(A+B+C+D)];
+  const rows=sceneInput(retained).cleaned;
+  let calls=0;
+  await assert.rejects(planBookScenes({rows,retained,reviewer:{
+    ask:async(_,p,parse)=>{calls++;return parse(pack([[p.sentences.length+1,'single']]));},
+  }}),/原批第 1～1 句.*结束于第 2 句.*断点/);
+  assert.equal(calls,6);
+  let n=0;
+  const fresh=await planBookScenes({rows,retained,reviewer:{
+    ask:async(_,p,parse)=>parse(n++?pack([[4,'single']]):'{"segments":[{"end":4,"position":"single","reason":"对照","text":"改写"}]}'),
+  }});
+  assert.equal(n,2);
+  assert.equal(fresh[0].text,A+B+C+D);
+});
+
+test('reused plots bind to the new CPT and re-check alignment only when the ending changes',async()=>{
+  let calls=0,checks=0;
+  const rows=[source(A,0,{bookScene:{position:'single'}})];
+  const spec={rows,sourceId:'original-source',options:opts,budget:mockBudget(),signal,
+    complete:async()=>{calls++;return draft(a);},
+    reviewer:{ask:async(_,p,parse)=>{checks++;return parse(JSON.stringify(decision()));}}};
+  const first=await buildBookSamples(spec);
+  const moved=await buildBookSamples({...spec,sourceId:'revision',legacyIds:['other','original-source']});
+  const p=getPlot(moved.records[0].sftBudget.plotId);
+  assert.equal(calls,1);assert.equal(checks,1);
+  assert.equal(p.source.id,'revision');
+  assert.equal(p.origin.reusedPlotId,first.records[0].sftBudget.plotId);
+  const changed=[source(A,0,{bookScene:{position:'opening'}})];
+  await buildBookSamples({...spec,rows:changed,sourceId:'revision-2',legacyIds:['revision']});
+  assert.equal(calls,1);assert.equal(checks,2);
+});
+
+test('a split must account for every source character, with one corresponding record per accepted span',async()=>{
+  const {verifyCoverage}=await import('../server/sceneTraining.mjs');
+  const rows=[source(A+'\n'+B),source(C)];
+  const left={index:0,offset:0,chars:A.length,kind:'accepted',plotId:'a'};
+  const right={index:0,offset:A.length+1,chars:B.length,kind:'low',reason:'too short'};
+  const last={index:1,offset:0,chars:C.length,kind:'accepted',plotId:'c'};
+  const audit=[left,right,last];
+  const records=[A,C].map((content,i)=>({sftBudget:{plotId:i?'c':'a'},messages:[{role:'assistant',content}]}));
+  assert.deepEqual(verifyCoverage(rows,audit,records),{sourceRows:2,accepted:2,excluded:1});
+  for(const bad of [[left,last],[right,last],[left,left,last],[left,right],
+    [left,{...right,offset:A.length-1},last],[left,{...right,reason:''},last],[left,right,last,last]]) {
+    assert.throws(()=>verifyCoverage(rows,bad,records),/未发布/);
+  }
+  assert.throws(()=>verifyCoverage(rows,audit,[...records].reverse()),/未发布/);
+  assert.throws(()=>verifyCoverage(rows,audit,records.slice(1)),/未发布/);
+  assert.throws(()=>verifyCoverage([source(A+'漏'+B),source(C)],audit,records),/未发布/);
+});
+
+test('a stale review count cannot conceal a missing ID, duplicate or original-location mismatch',async()=>{
+  const {reviewedIds}=await import('../server/deepseekReview.mjs');
+  const rows=[source('借位，兵蚁。')];
+  const edits=[{id:'a',index:0,offset:0,before:'借',after:'进'},{id:'b',index:0,offset:3,before:'兵',after:'蚂'}];
+  const [x,y]=edits.map(e=>({...e,decision:'keep',reason:'专名'}));
+  assert.deepEqual([...reviewedIds(rows,edits,[y])],['b']);
+  for(const results of [[x,x],[x,{...y,id:'c'}],[x,{...y,offset:1}],[x,{...y,decision:'unknown'}]]) {
+    assert.throws(()=>reviewedIds(rows,edits,results),/复核断点/);
+  }
+  assert.throws(()=>reviewedIds([source('借位，蚂蚁。')],edits,[x,y]),/复核断点/);
+});
+
+test('non-contiguous child scene IDs never reach the stream even for repeated identical sentences',async()=>{
+  const retained=[source(A+A)],rows=sceneInput(retained).cleaned;
+  const unit={position:'single',reason:'核定',from:0,end:1};
+  for(const list of [[unit],[unit,unit],[{...unit,from:1,end:2}]]) {
+    const reviewer={ask:async()=>list};
+    await assert.rejects(planBookScenes({rows,retained,reviewer,onRows:()=>assert.fail('emitted invalid batch')}),/句序|未覆盖/);
+  }
+});

@@ -3,6 +3,11 @@ import path from 'node:path';
 import {hash} from './plotStore.mjs';
 import {requestReviewJson,reviewChannel} from './deepseekReview.mjs';
 import {complete,heading} from './sceneCorpus.mjs';
+import {limitCalls} from './plotPipeline.mjs';
+
+const reviewSlot=limitCalls(2);
+// Keep the next scene boundary moving even when both alignment slots are busy.
+const planningSlot=limitCalls(1);
 
 export const SCENE_VERSION=1;
 const decisionTypes=new Set(['opening','middle','ending','single','hold']);
@@ -14,52 +19,100 @@ const instruction=[
   '只返回 JSON {"segments":[{"end":8,"position":"single","reason":"简述边界依据，40字内"}]}。end 必须是输入里存在的整数，不计算字符偏移。最后 end 等于最后一个编号。',
 ].join('\n');
 
+class SceneFormatError extends Error {
+  constructor(reason) {
+    super('场景标注'+reason+'，断点已保留。');
+    this.reason=reason;
+  }
+}
+
 export function validateSegments(raw,count) {
-  const invalid=()=>{throw Error('场景标注缺项、编号越界或包含正文改动，断点已保留。');};
+  const invalid=reason=>{throw new SceneFormatError(reason);};
   let obj;
-  try { obj=JSON.parse(raw); } catch { invalid(); }
-  if(!obj || Object.keys(obj).length!==1 || !Array.isArray(obj.segments) || !count) invalid();
+  try { obj=JSON.parse(raw); } catch { invalid('未返回可解析的 JSON'); }
+  if (!obj || !Array.isArray(obj.segments)) invalid('缺少 segments 数组');
+  if (Object.keys(obj).length!==1) invalid('顶层包含额外字段');
+  if (!count || !obj.segments.length) invalid('没有返回分段');
   let from=0;
-  const list=obj.segments.map(item=>{
-    if (!item || Object.keys(item).length!==3 || !decisionTypes.has(item.position) ||
-        !Number.isSafeInteger(item.end) || item.end<=from || item.end>count ||
-        typeof item.reason!=='string' || !item.reason.trim() || item.reason.length>160) invalid();
+  const list=obj.segments.map((item,i)=>{
+    const label='第 '+(i+1)+' 段';
+    if (!item || !['end','position','reason'].every(k=>Object.hasOwn(item,k))) invalid(label+'缺少 end、position 或 reason');
+    if (Object.keys(item).length!==3) invalid(label+'包含额外字段，只接受结束句号、位置和理由');
+    if (!decisionTypes.has(item.position)) invalid(label+'的 position 不在允许范围内');
+    if (!Number.isSafeInteger(item.end)) invalid(label+'的 end 不是整数');
+    if (item.end<=from || item.end>count) invalid(label+'结束于第 '+item.end+' 句，应在第 '+(from+1)+'～'+count+' 句之间');
+    if (typeof item.reason!=='string' || !item.reason.trim() || item.reason.length>160) invalid(label+'的理由为空或过长');
     const row={...item,from};
     from=item.end;
     return row;
   });
-  if(from!==count) invalid();
+  if (from!==count) invalid('只覆盖到第 '+from+' 句，共 '+count+' 句');
   return list;
 }
 
 // Plans and alignment judgments survive budget/template changes. An invalid
 // reply cannot populate the cache. All paths are relative to this owner's job.
-export function makeSceneReviewer({folder,cfg,signal}) {
+export function makeSceneReviewer({folder,cfg,signal,cacheOnly=false}) {
   const channel=reviewChannel(cfg);
   if (!channel) throw Error('需要已配置的 DeepSeek 复核渠道');
   const dir=path.join(folder,'scene-review');
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  const stats={apiCalls:0,cached:0,models:{}};
-  const ask=async(system,payload,parse)=>{
+  const stats={apiCalls:0,cached:0,models:{},formatRetries:0,splitBatches:0};
+  const keyFor=(system,payload)=>hash(JSON.stringify([SCENE_VERSION,channel.version,system,payload]));
+  // Remember a failed parent's routing only. Each valid child is separately
+  // checked and cached, so an interruption never re-bills an accepted sibling.
+  const splitPath=payload=>path.join(dir,keyFor(instruction,payload)+'.split');
+  function divide(payload,at) {
+    const file=splitPath(payload);
+    if (at===undefined) {
+      if (!fs.existsSync(file)) return 0;
+      const n=Number(fs.readFileSync(file,'utf8'));
+      return Number.isSafeInteger(n)&&n>0&&n<payload.sentences.length?n:0;
+    }
+    fs.writeFileSync(file+'.partial',String(at),{mode:0o600});
+    fs.renameSync(file+'.partial',file);
+  }
+  const pending=new Map();
+  const ask=async(system,payload,parse,requestSystem=system)=>{
     signal.throwIfAborted();
-    const key=hash(JSON.stringify([SCENE_VERSION,channel.version,system,payload]));
+    const key=keyFor(system,payload);
     const file=path.join(dir,key+'.json');
     if (fs.existsSync(file)) {
       stats.cached++;
       return parse(fs.readFileSync(file,'utf8'));
     }
-    stats.apiCalls++;
-    const raw=await requestReviewJson(cfg,system,payload,signal,model=>{
-      stats.models[model]=(stats.models[model]||0)+1;
+    if(cacheOnly)throw Object.assign(Error('等待场景切分'),{code:'SCENE_CACHE_MISS'});
+    if(pending.has(key)) {
+      stats.cached++;
+      return parse((await pending.get(key)).raw);
+    }
+    const schedule=system===instruction?planningSlot:reviewSlot;
+    const result=schedule(async()=>{
+      signal.throwIfAborted();
+      stats.apiCalls++;
+      const raw=await requestReviewJson(cfg,requestSystem,payload,signal,(model,usage)=>{
+        stats.models[model]=(stats.models[model]||0)+1;
+        if(usage) {
+          stats.usage??={};
+          const tally=stats.usage[system===instruction?'planning':'alignment']??={calls:0,hit:0,miss:0,output:0};
+          tally.calls++;
+          tally.hit+=Number(usage.prompt_cache_hit_tokens||0);
+          tally.miss+=Number(usage.prompt_cache_miss_tokens??usage.prompt_tokens??0);
+          tally.output+=Number(usage.completion_tokens||0);
+        }
+      });
+      const data=parse(raw); // Invalid or incomplete decisions must never reach the cache.
+      const tmp=file+'.partial';
+      fs.writeFileSync(tmp,raw,{mode:0o600});
+      fs.renameSync(tmp,file);
+      signal.throwIfAborted();
+      return {raw,data};
     });
-    const data=parse(raw);
-    const tmp=file+'.partial';
-    fs.writeFileSync(tmp,raw,{mode:0o600});
-    fs.renameSync(tmp,file);
-    signal.throwIfAborted();
-    return data;
+    pending.set(key,result);
+    try{return (await result).data;}
+    finally{pending.delete(key);}
   };
-  return {ask,stats};
+  return {ask,stats,divide};
 }
 
 export function sceneInput(rows) {
@@ -183,15 +236,89 @@ export function sceneScope(rows) {
     b.units.reduce((s,u)=>s+u.text.length,0),0)};
 }
 
-export async function planBookScenes({rows,retained,reviewer,progress=()=>{}}) {
+function childBatch(payload,from,to) {
+  const all=payload.sentences;
+  const join=rows=>rows.map(([,s])=>s).join('');
+  return {...payload,
+    before:(payload.before+join(all.slice(0,from))).slice(-240),
+    sentences:all.slice(from,to).map(([,s],i)=>[i+1,s]),
+    after:(join(all.slice(to))+payload.after).slice(0,240),
+  };
+}
+
+function splitPoint(sentences) {
+  const total=sentences.reduce((n,[,s])=>n+s.length,0);
+  let left=0,best=1,distance=Infinity;
+  for(let i=1;i<sentences.length;i++) {
+    left+=sentences[i-1][1].length;
+    const d=Math.abs(total-2*left);
+    if(d<distance) {distance=d;best=i;}
+  }
+  return best;
+}
+
+async function sceneDecisions(reviewer,payload,batch,offset=0,depth=0) {
+  const n=payload.sentences.length;
+  const where='场景标注第 '+batch+' 批（原批第 '+(offset+1)+'～'+(offset+n)+' 句）';
+  let at=reviewer.divide?.(payload);
+  if (!at) {
+    let reason='';
+    for(let attempt=0;attempt<2;attempt++) {
+      const system=attempt ? instruction+'\n上次结果未通过校验。'+reason+'。本批只标注 sentences 中的 1 至 '+n+
+        ' 句，最后一段 end 必须为 '+n+'。只返回 segments 数组所在的 JSON 对象。' : instruction;
+      if (attempt && reviewer.stats) reviewer.stats.formatRetries++;
+      try {
+        const segments=await reviewer.ask(instruction,payload,raw=>validateSegments(raw,n),system);
+        return segments.map(m=>({...m,from:m.from+offset,end:m.end+offset}));
+      } catch (err) {
+        if (err instanceof SceneFormatError) reason=err.reason;
+        else if (err?.code==='REVIEW_LENGTH') reason='响应超出生成上限';
+        else {
+          if (err?.name==='AbortError'||err?.code==='SCENE_CACHE_MISS') throw err;
+          const problem=Error(where+'未完成。'+String(err.message||'服务异常').slice(0,160));
+          if(err?.code==='REVIEW_TRANSPORT')Object.assign(problem,{code:err.code,retryAfter:err.retryAfter});
+          throw problem;
+        }
+      }
+    }
+    // With at most two levels a malformed response cannot cause an unbounded
+    // cascade of paid requests. Do not skip, repair or invent a missing end.
+    if (depth>=2 || n<2) throw Error(where+'连续两次未通过。'+reason+'。已保留断点，请重试。');
+    at=splitPoint(payload.sentences);
+    reviewer.divide?.(payload,at);
+  }
+  if (reviewer.stats) reviewer.stats.splitBatches++;
+  const left=await sceneDecisions(reviewer,childBatch(payload,0,at),batch,offset,depth+1);
+  const right=await sceneDecisions(reviewer,childBatch(payload,at,n),batch,offset+at,depth+1);
+  return [...left,...right];
+}
+
+export async function planBookScenes({rows,retained,reviewer,progress=()=>{},onRows}) {
   if (rows.some(r=>r.edda?.split==='test')) throw Error('测试作品不能送往场景标注');
   const batches=batchesFor(rows);
-  const segments=[];
+  const segments=[],output=[];
+  const linked=(a,b)=>Boolean(a && b && a.block===b.block && !a.skip && !b.skip && more(a.position) && continues(b.position));
+  // The last segment can only be sealed once we know its right neighbour.
+  function flush(end) {
+    const start=output.length;
+    for(let i=start;i<end;i++) {
+      const s=segments[i],open=!linked(segments[i-1],s),last=!linked(s,segments[i+1]);
+      output.push({text:s.text,bookWork:s.row.bookWork,chapterStart:open,gapBefore:open,
+        bookSpan:s.row.bookSpan,bookScene:{version:SCENE_VERSION,sources:s.sources,position:position(open,last),
+          decision:s.position,reason:s.reason,skip:s.skip},...(s.row.edda?{edda:{...s.row.edda,works:undefined}}:{})});
+    }
+    if(!start && output.length && rows[0]?.edda?.works) output[0].edda.works=rows[0].edda.works;
+    if(output.length>start) onRows?.(output.slice(start));
+  }
   for(const [i,b] of batches.entries()) {
     progress(i,batches.length);
     if (b.units.some(u=>u.text.length>6000)) throw Error('正文中存在超长无句界段落，请检查原件。');
-    const list=await reviewer.ask(instruction,b.payload,r=>validateSegments(r,b.units.length));
+    const list=await sceneDecisions(reviewer,b.payload,(i+1)+'/'+batches.length);
+    let next=0;
     for(const m of list) {
+      if(m.from!==next || !Number.isSafeInteger(m.end) || m.end<=next || m.end>b.units.length)
+        throw Error('第 '+(i+1)+' 批场景句序重叠或不连续，未提交');
+      next=m.end;
       const units=b.units.slice(m.from,m.end);
       const sources=sourceFor(units);
       const text=recoverText(retained,sources);
@@ -200,16 +327,11 @@ export async function planBookScenes({rows,retained,reviewer,progress=()=>{}}) {
         !complete(text)?'没有完整句末':'';
       segments.push({block:b.block,row,text,sources,position:m.position,reason:m.reason,skip});
     }
+    if(next!==b.units.length)throw Error('第 '+(i+1)+' 批场景未覆盖全部原句，未提交');
+    flush(segments.length-1);
     progress(i+1,batches.length);
   }
-  const linked=(a,b)=>Boolean(a && b && a.block===b.block && !a.skip && !b.skip && more(a.position) && continues(b.position));
-  const output=segments.map((s,i)=>{
-    const open=!linked(segments[i-1],s),end=!linked(s,segments[i+1]);
-    return {text:s.text,bookWork:s.row.bookWork,chapterStart:open,gapBefore:open,
-      bookSpan:s.row.bookSpan,bookScene:{version:SCENE_VERSION,sources:s.sources,position:position(open,end),
-        decision:s.position,reason:s.reason,skip:s.skip},...(s.row.edda?{edda:{...s.row.edda,works:undefined}}:{})};
-  });
-  if(output.length && rows[0]?.edda?.works) output[0].edda.works=rows[0].edda.works;
+  flush(segments.length);
   // Restore every retained character exactly once. Newlines may change at
   // source-row joins, but a work, a split or a gap is never bridged.
   const key=r=>String(r.bookWork?.index)+'/'+String(r.edda?.work)+'/'+String(r.edda?.split);

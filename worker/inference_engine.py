@@ -416,7 +416,9 @@ class EddaInferenceEngine:
         self.loaded_loras: Dict[str, str] = {}
         self.adapter_base_scalings: Dict[str, Dict[str, float]] = {}
         self.precision_mode = "unloaded"
-        self.gpu_lock = threading.Lock()
+        # A temporary plot engine restores previously mounted adapters under
+        # the same device lock before handing the model back to writing.
+        self.gpu_lock = threading.RLock()
 
     @staticmethod
     def hardware_info() -> Dict[str, Any]:
@@ -824,7 +826,10 @@ class VllmInferenceEngine:
         self.active_model_key: Optional[str] = None
         self.max_model_len = max_model_len
         self.proc: Optional[subprocess.Popen] = None
+        self.gpu_memory_utilization = float(os.environ.get("EDDA_VLLM_GPU_UTIL", "0.88"))
         self.port: Optional[int] = None
+        self.plot_python = None
+        self.plot_slots = 4
         self.loaded_loras: Dict[str, str] = {}
         self.precision_mode = "unloaded"
         self.gpu_lock = threading.Lock()
@@ -847,7 +852,7 @@ class VllmInferenceEngine:
         resolved_source = resolve_model_source(self.active_model_path)
         self.port = _find_free_port()
         cmd = [
-            sys.executable,
+            self.plot_python or sys.executable,
             "-m",
             "vllm.entrypoints.openai.api_server",
             "--model",
@@ -863,10 +868,12 @@ class VllmInferenceEngine:
             "--enable-prefix-caching",
             "--trust-remote-code",
             "--gpu-memory-utilization",
-            os.environ.get("EDDA_VLLM_GPU_UTIL", "0.88"),
+            str(self.gpu_memory_utilization),
         ]
 
-        if not self.active_model_key:
+        if self.plot_python:
+            cmd.extend(["--max-num-seqs", str(self.plot_slots), "--enforce-eager"])
+        elif not self.active_model_key:
             cmd.extend(["--enable-lora", "--max-lora-rank", "128", "--max-loras", "8"])
 
         dtype_str = "bfloat16" if cc_major >= 8 else "float16"
@@ -885,7 +892,14 @@ class VllmInferenceEngine:
             self.precision_mode = f"vllm-{dtype_str}"
 
         env = os.environ.copy()
-        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "False" if self.plot_python else "True"
+        if self.plot_python:
+            env.pop("PYTHONPATH", None)
+            env["PATH"] = str(Path(self.plot_python).parent) + os.pathsep + env.get("PATH", "")
+            env["VIRTUAL_ENV"] = str(Path(self.plot_python).parent.parent)
+            env["VLLM_NO_USAGE_STATS"] = "1"
+            env["VLLM_LOGGING_LEVEL"] = "WARNING"
+            env["HF_HUB_OFFLINE"] = "1"
 
         print(f"[Edda Infer:vllm] Launching vLLM server on 127.0.0.1:{self.port} ({self.active_model_path})...", flush=True)
         self.proc = subprocess.Popen(cmd, env=env)

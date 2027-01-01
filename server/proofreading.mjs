@@ -5,7 +5,7 @@ import {stripJsonFence,buildDraftExtractionMessages,normalizeNarrativePov,stripF
 import {draftIssue,scanLegacy,sourceIndex} from './plotMigration.mjs';
 import {getPlot,hash,norm,rememberPlot,findPlot,saveImport} from './plotStore.mjs';
 import {createBudget,fitMessages} from './sftBudget.mjs';
-import {buildStyleRewriteMessages} from '../src/lib/writingFlow.ts';
+import {trainingVariants} from '../src/lib/writingFlow.ts';
 
 const version=1;
 const rules=new Map(Object.entries({
@@ -245,10 +245,10 @@ export async function publishProof(input,{userId,runWorkerCompletion,preview=fal
           const rewrite=kind==='rewrite'||kind==='rejected';
           const task=rewrite?'rewrite':kind;
           const targetChars=answer.replace(/\s+/gu,'').length,sceneEnd=source.sceneEnd;
-          const variants=[...new Set([source.prev,source.prev.slice(-80),''])].map(prevStyledTail=>{
+          const variants=rewrite?trainingVariants({plainDraft:fields.plainDraft,prevStyledTail:source.prev,
+            narrativePov:normalizeNarrativePov(fields.narrativePov,answer),styleNote:fields.styleNote,targetChars,sceneEnd},answer):
+            [...new Set([source.prev,source.prev.slice(-80),''])].map(prevStyledTail=>{
             const last={role:'assistant',content:answer};
-            if (rewrite) return [...buildStyleRewriteMessages({plainDraft:fields.plainDraft,prevStyledTail,
-              narrativePov:normalizeNarrativePov(fields.narrativePov,answer),styleNote:fields.styleNote,targetChars,sceneEnd}),last];
             const u=old.messages.at(-2);
             const content=syncField(u.content,hits,original.rows).replace(/(【上一段[^\n]*】\s*)[\s\S]*?(?=【叙事人称)/u,(_,heading)=>prevStyledTail?heading+prevStyledTail+'\n\n':'');
             return [...old.messages.slice(0,-2),{role:'user',content},last];

@@ -92,7 +92,31 @@ try {
   long[1].content = letters(0x8000,900)+long[1].content;
   const fitted = await fitMessages(budget,[long,short]);
   assert.deepEqual(fitted.messages,short);
+  const variants = [long,short,...a.map(r=>r.messages),...b.map(r=>r.messages)];
+  const concurrent = await Promise.all(variants.map(m=>budget.measure(m)));
+  for(const [i,m] of variants.entries())assert.deepEqual(concurrent[i],await budget.measure(m));
 } finally {budget.close();}
+// A manual extraction can split a long early item while the GPU is already
+// answering later ones. That must not change supervision or previous tails.
+const batchRows = [selected.rows[0],...books.flatMap(x=>x.rows.slice(1))];
+save(batchRows);
+let inflight=0,high=0;
+const extract=async width=>run(1800,{datasetRow:{...datasetRow,id:'budget_'+width},plotWindow:width,
+  runWorkerCompletion:async m=>{
+    high=Math.max(high,++inflight);
+    await new Promise(resolve=>setTimeout(resolve,m[1].content.includes('十四秒')?65:7));
+    inflight--;
+    return runWorkerCompletion(m);
+  }});
+const reference=await extract(1);
+assert.equal(high,1);
+const parallel=await extract(4);
+assert.ok(high>1 && high<=4);
+assert.ok(parallel.synthStats.splitCount>0);
+const inspect=r=>load(r).map(({messages,sftBudget:{tokens}})=>({messages,tokens}));
+assert.deepEqual(inspect(parallel),inspect(reference));
+assert.equal(compact(load(parallel).map(r=>r.messages.at(-1).content).join('')),compact(batchRows.map(r=>r.text).join('')));
+console.log('PASS concurrent official tokenizer, manual split, ordered messages, peak',high);
 save([{text:letters(0x6100,970)+'。'}]);
 await assert.rejects(run(1800),/自然分界/);
 await assert.rejects(run(1800,{targetModel:'Qwen/Qwen3-missing'}),/未安装/);

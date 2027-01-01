@@ -3,9 +3,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { DATA_DIR, DEFAULT_BASE_MODEL } from './db.mjs';
+import { createHash } from 'node:crypto';
+import { db, DATA_DIR, DEFAULT_BASE_MODEL } from './db.mjs';
+import {limitCalls} from './plotPipeline.mjs';
 
 export const REWRITE_VERSION = 4;
+const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 
 export function splitNatural(text) {
   const points = [...text.matchAll(/[。！？!?][”’」』）)]*|\n+/gu)]
@@ -44,17 +47,28 @@ export async function createBudget({targetModel=DEFAULT_BASE_MODEL,cutoffLen=180
   try {
     const info = await read();
     const config = {targetModel:model,cutoffLen:limit,thinking:false,templateVersion:REWRITE_VERSION,...info};
-    return {config, close:()=>child.stdin.end(), async measure(messages) {
+    // A single tokenizer subprocess returns unlabelled lines. Keep each
+    // write/read pair atomic even when preflight checks run ahead of assembly.
+    const tokenizerSlot=limitCalls(1);
+    return {config, close:()=>child.stdin.end(), measure:messages=>tokenizerSlot(async()=>{
       child.stdin.write(JSON.stringify(messages)+'\n');
       return {...config,...await read()};
-    }};
+    })};
   } catch (err) { child.kill(); throw err; }
 }
 
 export async function fitMessages(budget, variants, extra={}) {
   let last;
   for (const messages of variants) {
-    last = await budget.measure(messages);
+    const reuse=extra.task==='rewrite' && extra.plotId && budget.config?.fingerprint;
+    const key=reuse && digest([extra.plotId,budget.config.fingerprint,budget.config.targetModel,
+      budget.config.version,budget.config.thinking,REWRITE_VERSION,messages]);
+    const cached=key && db.prepare('SELECT counts FROM sft_token_counts WHERE cache_key=?').get(key);
+    last = cached ? {...budget.config,...JSON.parse(cached.counts)} : await budget.measure(messages);
+    if(key && !cached){
+      const {tokens,promptTokens,tokenHash}=last;
+      db.prepare('INSERT OR IGNORE INTO sft_token_counts VALUES (?,?)').run(key,JSON.stringify({tokens,promptTokens,tokenHash}));
+    }
     if (last.tokens <= last.cutoffLen) {
       const hasTail=messages.some(m=>m.role==='user' && m.content.startsWith('【上一段已定稿末尾'));
       const position=hasTail?(extra.sceneEnd?'ending':'middle'):(extra.sceneEnd?'single':'opening');

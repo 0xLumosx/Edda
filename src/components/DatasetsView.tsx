@@ -1,4 +1,8 @@
+import { DatasetEditor } from './DatasetEditor';
+import { splitTags, type TagMode } from '../lib/datasetTags';
+import { SftQueue } from './SftQueue';
 import { BookPanel } from './BookPanel';
+import { bookTracks } from '../lib/bookTracks';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
@@ -12,6 +16,7 @@ import {
   FileText,
   MagicWand,
   MagnifyingGlass,
+  PencilSimple,
   Sparkle,
   Stop,
   Tag,
@@ -28,7 +33,7 @@ import type {
   DatasetContentResponse,
   DatasetItem,
   EditorBrainConfig,
-  SynthCheckpointInfo,
+  SynthCheckpointInfo, SftQueueItem, SftQueueSnapshot,
   AuthUser,
 } from '../types';
 
@@ -45,14 +50,6 @@ interface DatasetsViewProps {
   showToast: (msg: string) => void;
   onStartTrainingWithDataset: (datasetId: string) => void;
 }
-
-type BatchSynthItemStatus = {
-  state: 'pending' | 'running' | 'done' | 'error';
-  current?: number;
-  total?: number;
-  error?: string;
-  outputName?: string;
-};
 
 function datasetClass(ds: DatasetItem) {
   if (ds.format==='text_cpt') return 'CPT';
@@ -115,11 +112,11 @@ function formatBytes(bytes: number): string {
 }
 
 function parseTagsInput(raw: string): string[] {
-  const parts = raw.split(/[,，、;；\n]+/);
+  const parts = splitTags(raw);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const p of parts) {
-    const clean = p.trim().replace(/^#+/, '').slice(0, 32);
+    const clean = p.slice(0, 32);
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
@@ -288,7 +285,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [makePair,setMakePair]=useState(true);
   const [openedBook,setOpenedBook]=useState<{id:string}>();
   const [proofDs,setProofDs]=useState<DatasetItem|null>(null);
-  const [activeTagFilter, setActiveTagFilter] = useState<string>('ALL');
+  const [editingDataset, setEditingDataset] = useState<DatasetItem | null>(null);
+  const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [filename, setFilename] = useState('novel_sft.jsonl');
@@ -325,7 +323,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTagInput, setBatchTagInput] = useState('');
-  const [batchTagMode, setBatchTagMode] = useState<'append' | 'replace'>('append');
+  const [batchTagMode, setBatchTagMode] = useState<TagMode>('append');
   const [batchTagSaving, setBatchTagSaving] = useState(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -346,7 +344,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [synthMode, setSynthMode] = useState<'style_rewrite' | 'outline_prose'>('style_rewrite');
   const [synthCutoff, setSynthCutoff] = useState('1800');
   const [synthModel, setSynthModel] = useState('Qwen/Qwen3-14B');
-  const [synthReport, setSynthReport] = useState<string[]>([]);
+  const [queue,setQueue] = useState<SftQueueSnapshot>({total:0,items:[],recent:[]});
+  const [queueStale,setQueueStale] = useState(false);
   const [synthMinQuality, setSynthMinQuality] = useState(3);
   const [synthMixReplay, setSynthMixReplay] = useState(true);
   const [synthMaxSamples, setSynthMaxSamples] = useState(120);
@@ -355,24 +354,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const [extBaseUrl, setExtBaseUrl] = useState('https://api.deepseek.com/v1');
   const [extModel, setExtModel] = useState('deepseek-chat');
   const [extApiKey, setExtApiKey] = useState('');
-  const [synthRunning, setSynthRunning] = useState(false);
-  const [synthProgress, setSynthProgress] = useState<{
-    fileIndex: number;
-    fileTotal: number;
-    fileName: string;
-    current: number;
-    total: number;
-    keptCount?: number;
-    reused?:number; extracted?:number;
-    skippedLowQuality?: number;
-    skippedFailed?: number;
-    resumedFrom?: number;
-  } | null>(null);
-  const [synthItemStatuses, setSynthItemStatuses] = useState<Record<string, BatchSynthItemStatus>>({});
+  const [synthSubmitting, setSynthSubmitting] = useState(false);
   const [synthError, setSynthError] = useState<string | null>(null);
-  const synthStopRef = useRef(false);
-  const synthAbortRef = useRef<AbortController | null>(null);
-  const activeSynthIdRef = useRef<string | null>(null);
   const listRequest = useRef(0);
   const wasActive = useRef(isActive);
 
@@ -381,14 +364,19 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     try {
       const [res, ckptRes] = await Promise.all([
         api.datasets(),
-        api.synthCheckpoints().catch(() => ({ checkpoints: {} })),
+        api.synthCheckpoints().catch(() => null),
       ]);
       if (request !== listRequest.current) return;
       setDatasets(res.datasets);
-      setCheckpoints(ckptRes.checkpoints || {});
+      setQueueStale(!ckptRes?.queue);
+      if (ckptRes) {
+        setCheckpoints(ckptRes.checkpoints || {});
+        if (ckptRes.queue) setQueue(ckptRes.queue);
+      }
       const validIds = new Set(res.datasets.map((d) => d.id));
       setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
     } catch (err: any) {
+      if (request === listRequest.current) setQueueStale(true);
       if (!silent && request === listRequest.current) setError(err?.message || '读取数据集列表失败');
     } finally {
       if (request === listRequest.current) setLoading(false);
@@ -413,27 +401,16 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
   useEffect(() => {
     if (!onSynthActivityChange) return;
-    if (synthRunning) {
-      onSynthActivityChange({
-        active: true,
-        current: synthProgress?.current || 0,
-        total: synthProgress?.total || 0,
-        fileName: synthProgress?.fileName || synthTargets[0]?.name || '',
-      });
+    const first = queue.items[0];
+    const tracks=bookTracks(queue);
+    if(tracks && first) {
+      onSynthActivityChange({active:true,current:0,total:0,fileName:(queueStale?'上次读数 · ':'')+
+        tracks.cards.map(c=>c.label+' '+(c.book?c.book+' · ':'')+c.status).join('\n')});
       return;
     }
-    const serverRunning = Object.values(checkpoints).find((c) => c.running);
-    if (serverRunning) {
-      onSynthActivityChange({
-        active: true,
-        current: serverRunning.completedCount || 0,
-        total: serverRunning.totalTarget || 0,
-        fileName: serverRunning.datasetName || '',
-      });
-      return;
-    }
-    onSynthActivityChange({ active: false, current: 0, total: 0, fileName: '' });
-  }, [synthRunning, synthProgress, synthTargets, checkpoints, onSynthActivityChange]);
+    onSynthActivityChange({active:!!first,current:first?.progress.current||0,total:first?.progress.total||0,
+      fileName:first ? (first.position?'排队第 '+first.position+' 位 · ':'')+first.name : ''});
+  }, [queue, queueStale, onSynthActivityChange]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -441,7 +418,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       if (e.key === 'Escape') {
         if (synthDrawerOpen) {
           setSynthDrawerOpen(false);
-          if (!synthRunning) setSynthTargets([]);
+          if (!synthSubmitting) setSynthTargets([]);
         } else if (viewerDs) {
           setViewerDs(null);
         }
@@ -449,20 +426,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [isActive, synthDrawerOpen, synthRunning, viewerDs]);
-
-  const hasServerRunningSynth = useMemo(
-    () => !synthRunning && Object.values(checkpoints).some((c) => c.running),
-    [synthRunning, checkpoints]
-  );
+  }, [isActive, synthDrawerOpen, synthSubmitting, viewerDs]);
 
   useEffect(() => {
-    if (!hasServerRunningSynth) return;
-    const timer = window.setInterval(() => {
-      loadDatasets(true);
-    }, 4000);
+    if (!queue.total && !queue.scans?.total) return;
+    const timer = window.setInterval(() => void loadDatasets(true),4000);
     return () => window.clearInterval(timer);
-  }, [hasServerRunningSynth]);
+  }, [queue.total, queue.scans?.total]);
 
   useEffect(() => {
     api
@@ -489,7 +459,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const searchResults=useMemo(()=>{
     const words=datasetQuery.normalize('NFKC').trim().toLowerCase().split(/\s+/);
     return datasets.filter(ds=>{
-      if (activeTagFilter!=='ALL' && !ds.tags?.includes(activeTagFilter)) return false;
+      if (activeTagFilter!==null && !ds.tags?.includes(activeTagFilter)) return false;
       const haystack=[ds.name,ds.filename,ds.id,ds.ownerName,ds.format,datasetClass(ds),...(ds.tags||[])]
         .join(' ').normalize('NFKC').toLowerCase();
       return words.every(w=>haystack.includes(w));
@@ -497,11 +467,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   },[datasets,datasetQuery,activeTagFilter]);
   const filteredDatasets=datasetKind==='全部'?searchResults:searchResults.filter(ds=>datasetClass(ds)===datasetKind);
   const hiddenSelections=selectedIds.filter(id=>!filteredDatasets.some(ds=>ds.id===id)).length;
-  function clearFilters() {setActiveTagFilter('ALL');setDatasetKind('全部');setDatasetQuery('');}
+  function clearFilters() {setActiveTagFilter(null);setDatasetKind('全部');setDatasetQuery('');}
 
   useEffect(() => {
-    if (activeTagFilter !== 'ALL' && !allTeamTags.some(([tag]) => tag === activeTagFilter)) {
-      setActiveTagFilter('ALL');
+    if (activeTagFilter !== null && !allTeamTags.some(([tag]) => tag === activeTagFilter)) {
+      setActiveTagFilter(null);
     }
   }, [allTeamTags, activeTagFilter]);
 
@@ -556,6 +526,25 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     () => selectedDatasets.filter((d) => d.format === 'text_cpt' && !d.preview?.[0]?.edda),
     [selectedDatasets]
   );
+  const [frameSources, setFrameSources]=useState<typeof selectedDatasets>([]);
+  const canReframe=(ds:typeof selectedDatasets[number])=>ds.format==='messages' &&
+    !!ds.preview?.some((row:any)=>row.sftBudget && (!row.edda || row.edda.stage==='sft'));
+  const frameTargets=selectedDatasets.filter(canReframe);
+  const submitFrames=async()=>{
+    if(synthSubmitting||!frameSources.length)return;
+    const cutoffLen=Number(synthCutoff);
+    if(!synthModel.trim()||!Number.isInteger(cutoffLen)||cutoffLen<256||cutoffLen>16384){
+      showToast('请填写目标模型和 256 至 16384 的整数上限');return;
+    }
+    setSynthSubmitting(true);
+    try{
+      const result=await api.enqueueSft(frameSources.map(d=>({id:d.id,outputName:d.name+' · 本地重建'})),
+        {provider:'worker',migrate:true,reframe:true,repair:false,targetModel:synthModel.trim(),cutoffLen});
+      setQueue(result.queue);setFrameSources([]);setSelectedIds([]);
+      showToast(result.accepted+' 份本地重建已排队，可在 SFT 队列查看进度');
+    }catch(e){showToast((e as Error).message);}
+    finally{setSynthSubmitting(false);}
+  };
   const allFilteredSelected =
     filteredDatasets.length > 0 && filteredDatasets.every((d) => selectedIdSet.has(d.id));
   const someFilteredSelected =
@@ -583,17 +572,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
   const closeSynthDrawer = () => {
     setSynthDrawerOpen(false);
-    if (!synthRunning) {
+    if (!synthSubmitting) {
       setSynthTargets([]);
     }
   };
 
   const openSynthesizer = (targets: DatasetItem | DatasetItem[]) => {
-    if (synthRunning) {
-      setSynthDrawerOpen(true);
-      showToast('当前已有 SFT 提炼任务在后台运行，已为你展开进度窗口');
-      return;
-    }
+    if (synthSubmitting) return;
     const list = Array.isArray(targets) ? targets : [targets];
     const eligible = list.filter(d=>!d.preview?.[0]?.edda && (d.format==='text_cpt'||(d.format==='messages' && d.plotSummary)));
     setRepairPlots(false);
@@ -601,6 +586,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       showToast('仅纯文本（text_cpt）数据集支持 AI 反向提炼 SFT');
       return;
     }
+    const duplicate = eligible.find(item=>checkpoints[item.id]?.running);
+    if (duplicate) {showToast('「'+duplicate.name+'」已在提炼队列，未重复加入');return;}
     setSynthTargets(eligible);
     setSynthDrawerOpen(true);
     if (eligible.length === 1) {
@@ -617,20 +604,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
       setSynthProvider('editor_api');
     }
     setSynthError(null);
-    setSynthProgress(null);
-    const initStatuses: Record<string, BatchSynthItemStatus> = {};
-    for (const item of eligible) {
-      const ck = checkpoints[item.id];
-      initStatuses[item.id] = ck
-        ? { state: 'pending', current: ck.completedCount, total: ck.totalTarget }
-        : { state: 'pending' };
-    }
-    setSynthItemStatuses(initStatuses);
-    synthStopRef.current = false;
   };
 
   const openMigration = async (ds:DatasetItem) => {
-    if (synthRunning) { setSynthDrawerOpen(true); return; }
+    if (synthSubmitting) { setSynthDrawerOpen(true); return; }
     setScanningId(ds.id);
     try {
       const {summary}=await api.scanPlots(ds.id);
@@ -640,217 +617,56 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
     finally { setScanningId(''); }
   };
 
-  const handleStopRemoteSynthesize = async (datasetId: string, datasetName: string) => {
+  const stopQueued = async (item:SftQueueItem) => {
     try {
-      await api.stopSynthesizeSft(datasetId);
-      showToast(`已停止「${datasetName}」的后台提炼，已完成进度已落盘保存`);
+      if (item.kind==='book') await api.stopBook(item.id);
+      else await api.stopSynthesizeSft(item.id);
+      showToast(item.position?'已请求取消排队，原有断点保留':'已请求暂停，等当前请求退出后即可续传');
       await loadDatasets(true);
-    } catch (err: any) {
-      showToast(err?.message || '停止失败');
-    }
+    } catch (e) {showToast((e as Error).message);}
   };
-
-  const handleStopSynthesize = () => {
-    synthStopRef.current = true;
-    const activeId = activeSynthIdRef.current;
-    if (activeId) {
-      api.stopSynthesizeSft(activeId).catch(() => {});
-    }
-    synthAbortRef.current?.abort();
-    showToast('已发送停止指令，已完成片段已安全落盘，随时可断点续传');
-  };
-
   const handleClearTargetCheckpoints = async () => {
     const withCkpt = synthTargets.filter((t) => checkpoints[t.id]);
     if (withCkpt.length === 0) return;
     if (!window.confirm(`确定清空 ${withCkpt.length} 份语料的本地提炼断点并从头开始吗？`)) return;
-    for (const item of withCkpt) {
-      await api.clearSynthCheckpoint(item.id).catch(() => {});
-    }
+    try {
+      for (const item of withCkpt) await api.clearSynthCheckpoint(item.id);
+      showToast('已清空断点');
+    } catch (e) {showToast((e as Error).message);}
     await loadDatasets(true);
-    setSynthItemStatuses((prev) => {
-      const next = { ...prev };
-      for (const item of withCkpt) next[item.id] = { state: 'pending' };
-      return next;
-    });
-    showToast('已清空断点');
   };
 
   const handleRunSynthesize = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (synthTargets.length === 0 || synthRunning) return;
+    if (synthTargets.length === 0 || synthSubmitting) return;
     const limit = Number(synthCutoff);
     if (!synthModel.trim() || !Number.isInteger(limit) || limit<256 || limit>16384) {
       setSynthError('请填写目标模型和 256 到 16384 之间的整数上限');
       return;
     }
-    setSynthReport([]);
-    setSynthRunning(true);
+    setSynthSubmitting(true);
     setSynthError(null);
-    synthStopRef.current = false;
-
-    const extraTags = parseTagsInput(synthExtraTagsInput);
-    const suffix = synthNameSuffix.trim() || '-SFT';
-    const created: DatasetItem[] = [];
-    const failed: string[] = [];
-    let pausedAny = false;
-
-    for (let idx = 0; idx < synthTargets.length; idx++) {
-      if (synthStopRef.current) break;
-      const ds = synthTargets[idx];
-      const outName =
-        synthTargets.length === 1
-          ? synthOutputName.trim() || `${ds.name}-SFT`
-          : `${ds.name}${suffix}`;
-      const targetCount = Math.min(synthMaxSamples, ds.sampleCount);
-      const ctrl = new AbortController();
-      synthAbortRef.current = ctrl;
-      activeSynthIdRef.current = ds.id;
-
-      setSynthProgress({
-        fileIndex: idx + 1,
-        fileTotal: synthTargets.length,
-        fileName: ds.name,
-        current: synthResume && checkpoints[ds.id] ? checkpoints[ds.id].completedCount : 0,
-        total: targetCount,
+    const suffix=synthNameSuffix.trim()||'-SFT';
+    try {
+      const items=synthTargets.map(ds=>({id:ds.id,outputName:synthTargets.length===1
+        ? synthOutputName.trim()||ds.name+'-SFT' : ds.name+suffix}));
+      const response=await api.enqueueSft(items,{
+        bookTheme:migrating?'':synthTheme.trim(),styleHint:migrating?'':synthStyleHint.trim(),
+        synthMode,migrate:migrating,repair:migrating && repairPlots,
+        targetModel:synthModel.trim(),cutoffLen:limit,minQualityScore:migrating?1:synthMinQuality,
+        mixGeneralReplay:synthMixReplay,replayRatio:synthMixReplay?0.2:0,maxSamples:synthMaxSamples,
+        extraTags:parseTagsInput(synthExtraTagsInput),resume:synthResume,provider:synthProvider,
+        externalConfig:synthProvider==='external'?{baseUrl:extBaseUrl.trim(),apiKey:extApiKey.trim(),model:extModel.trim()}:undefined,
       });
-      setSynthItemStatuses((prev) => ({
-        ...prev,
-        [ds.id]: { state: 'running', current: 0, total: targetCount, outputName: outName },
-      }));
-
-      try {
-        await api.synthesizeSftStream(
-          ds.id,
-          {
-            outputName: outName,
-            bookTheme: migrating ? '' : synthTheme.trim(),
-            styleHint: migrating ? '' : synthStyleHint.trim(),
-            synthMode, migrate:migrating, repair:migrating && repairPlots,
-            targetModel:synthModel.trim(), cutoffLen:limit,
-            minQualityScore: migrating ? 1 : synthMinQuality,
-            mixGeneralReplay: synthMixReplay,
-            replayRatio: synthMixReplay ? 0.2 : 0,
-            maxSamples: synthMaxSamples,
-            extraTags,
-            resume: synthResume,
-            provider: synthProvider,
-            externalConfig:
-              synthProvider === 'external'
-                ? {
-                    baseUrl: extBaseUrl.trim(),
-                    apiKey: extApiKey.trim(),
-                    model: extModel.trim(),
-                  }
-                : undefined,
-          },
-          (evt) => {
-            if (evt.type === 'progress') {
-              const cur = evt.current || 0;
-              const tot = evt.total || targetCount;
-              setSynthProgress({
-                fileIndex: idx + 1,
-                fileTotal: synthTargets.length,
-                fileName: ds.name,
-                current: cur,
-                total: tot,
-                keptCount: evt.keptCount, reused:evt.reused, extracted:evt.extracted,
-                skippedLowQuality: evt.skippedLowQuality,
-                skippedFailed: evt.skippedFailed,
-                resumedFrom: evt.resumedFrom,
-              });
-              setSynthItemStatuses((prev) => ({
-                ...prev,
-                [ds.id]: { state: 'running', current: cur, total: tot, outputName: outName },
-              }));
-            } else if (evt.type === 'paused') {
-              pausedAny = true;
-              setSynthItemStatuses((prev) => ({
-                ...prev,
-                [ds.id]: {
-                  state: 'pending',
-                  current: evt.completedCount || 0,
-                  total: evt.totalTarget || targetCount,
-                  outputName: outName,
-                },
-              }));
-            } else if (evt.type === 'done' && evt.dataset) {
-              created.push(evt.dataset);
-              const stats = evt.synthStats;
-              if (stats?.maxTokens) {
-                const details = stats.failures?.slice(0,4).map(e=>'第 '+(e.index+1)+' 段 '+e.reason).join('。');
-                const info = [ds.name+'　复用 '+stats.reused+' 条，新提炼 '+stats.extracted+' 条，编辑请求 '+stats.apiCalls+' 次，待补提 '+stats.needsRepair+' 条，未匹配 '+stats.unmatched+' 条，异常 '+stats.invalid+' 条。最长 '+stats.maxTokens+' / '+limit+' tokens，重拆 '+stats.splitCount+' 次，超限跳过 '+stats.overBudget+' 段，回放跳过 '+stats.skippedReplay+' 条，质检未通过 '+stats.skippedFailed+' 条（含超限）',details].filter(Boolean).join('。');
-                setSynthReport(old=>[...old,info]);
-              }
-              setDatasets((prev) => mergeDatasetsById([evt.dataset!], prev));
-              setCheckpoints((prev) => {
-                const next = { ...prev };
-                delete next[ds.id];
-                return next;
-              });
-              setSynthItemStatuses((prev) => ({
-                ...prev,
-                [ds.id]: {
-                  state: 'done',
-                  current: evt.dataset!.sampleCount,
-                  total: evt.dataset!.sampleCount,
-                  outputName: evt.dataset!.name,
-                },
-              }));
-            }
-          },
-          ctrl.signal
-        );
-      } catch (err: any) {
-        if (err?.name === 'AbortError' || synthStopRef.current) {
-          pausedAny = true;
-          setSynthItemStatuses((prev) => ({
-            ...prev,
-            [ds.id]: {
-              ...prev[ds.id],
-              state: 'pending',
-              outputName: outName,
-            },
-          }));
-          break;
-        }
-        const msg = err?.message || '反向提炼失败（已完成片段已自动落盘保存）';
-        failed.push(`${ds.name}：${msg}`);
-        setSynthItemStatuses((prev) => ({
-          ...prev,
-          [ds.id]: { state: 'error', error: msg, outputName: outName },
-        }));
-      } finally {
-        synthAbortRef.current = null;
-        activeSynthIdRef.current = null;
-      }
-    }
-
-    setSynthRunning(false);
-    await loadDatasets(true);
-
-    if (created.length > 0) {
-      if (synthTargets.length === 1) {
-        showToast(`反向提炼完成：已生成「${created[0].name}」（${created[0].sampleCount} 条 SFT）`);
-      } else {
-        const totalSamples = created.reduce((acc, d) => acc + d.sampleCount, 0);
-        showToast(
-          `批量提炼完成：成功 ${created.length} / ${synthTargets.length} 份（共 ${totalSamples} 条 SFT）`
-        );
-      }
-    } else if (pausedAny) {
-      showToast('已暂停提炼，已完成进度已落盘保存，下次点击「继续提炼」即可断点续传');
-    }
-
-    if (failed.length > 0) {
-      const errMsg = failed.join('；');
-      setSynthError(errMsg);
-      showToast(`SFT 提炼异常：${errMsg}`);
-    } else if (!pausedAny && !synthStopRef.current) {
+      setQueue(response.queue);
       setSynthDrawerOpen(false);
       setSynthTargets([]);
       setSelectedIds([]);
-    }
+      showToast('已提交 '+response.accepted+' 份，进度可在「SFT 提炼与核对队列」查看');
+      await loadDatasets(true);
+    } catch(err) {
+      setSynthError((err as Error).message);
+    } finally {setSynthSubmitting(false);}
   };
 
   const prepareWorks = async () => {
@@ -908,11 +724,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
   const handleBatchTagSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedIds.length === 0 || batchTagSaving) return;
-    const tags = parseTagsInput(batchTagInput);
-    if (batchTagMode === 'append' && tags.length === 0) {
+    const tags = splitTags(batchTagInput);
+    if (batchTagMode !== 'replace' && tags.length === 0) {
       showToast('请先输入至少一个标签');
       return;
     }
+    if (!tags.length && !window.confirm('没有输入新标签。点「确定」将清空所选数据集的标签，无权编辑的数据集会跳过。')) return;
     setBatchTagSaving(true);
     try {
       const res = await api.batchTagDatasets({
@@ -1679,7 +1496,8 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 )}
               </div>
             </form>
-            <BookPanel key={currentUser.id} open={openedBook} refresh={()=>void loadDatasets(true)} />
+            <BookPanel key={currentUser.id} open={openedBook} refresh={()=>void loadDatasets(true)} showToast={showToast}
+              queue={queue} stale={queueStale} />
           </section>
 
           {/* Right: Shared Dataset list */}
@@ -1697,6 +1515,16 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
               </span>
             </div>
 
+            <SftQueue queue={queue} stale={queueStale} datasets={datasets} openBook={id=>setOpenedBook({id})} stop={stopQueued}
+              isAdmin={isAdmin} refresh={()=>loadDatasets(true)} showToast={showToast}
+              retry={(id,reframe)=>{
+                const ds=datasets.find(d=>d.id===id);
+                if (!ds) {showToast('源数据集已不在列表中');return;}
+                if (reframe) setFrameSources([ds]);
+                else if (ds.format==='messages') void openMigration(ds);
+                else openSynthesizer(ds);
+              }} />
+
             <div className="ds-filter-tools">
               <div className="segmented" role="group" aria-label="数据类型">
                 {['全部','CPT','SFT','DPO',...(datasets.some(d=>datasetClass(d)==='其他')?['其他']:[])].map(kind=>(
@@ -1712,64 +1540,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   onChange={e=>setDatasetQuery(e.target.value)} />
               </label>
             </div>
-            {synthRunning && !synthDrawerOpen && (
-              <div className="ds-bg-synth-bar" role="status" aria-live="polite">
-                <div className="ds-bg-synth-main">
-                  <div className="ds-bg-synth-title-row">
-                    <span className="status-dot status-dot--streaming" />
-                    <span className="ds-bg-synth-title">
-                      后台正在提炼 SFT：
-                      {synthProgress?.fileTotal && synthProgress.fileTotal > 1
-                        ? `第 ${synthProgress.fileIndex}/${synthProgress.fileTotal} 份 · ${synthProgress.fileName}`
-                        : synthProgress?.fileName || synthTargets[0]?.name || '处理中'}
-                    </span>
-                    <span className="panel-meta mono tabular">
-                      {synthProgress?.current || 0} / {synthProgress?.total || 0}
-                      {synthProgress?.keptCount !== undefined
-                        ? ` · 保留 ${synthProgress.keptCount}`
-                        : ''}
-                    </span>
-                  </div>
-                  <div className="progress-track" style={{ marginTop: 6 }}>
-                    <div
-                      className="progress-fill"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round(
-                            ((synthProgress?.current || 0) / Math.max(1, synthProgress?.total || 1)) * 100
-                          )
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-                <div className="ds-bg-synth-actions">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setSynthDrawerOpen(true)}
-                  >
-                    展开进度
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost ds-danger-btn"
-                    onClick={handleStopSynthesize}
-                  >
-                    <Stop size={13} weight="fill" />
-                    <span>停止</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
             {allTeamTags.length > 0 && (
               <div className="tag-filter-bar" role="tablist" aria-label="按标签筛选数据集">
                 <button
                   type="button"
-                  className={`tag-filter-pill ${activeTagFilter === 'ALL' ? 'is-active' : ''}`}
-                  onClick={() => setActiveTagFilter('ALL')}
+                  className={`tag-filter-pill ${activeTagFilter === null ? 'is-active' : ''}`}
+                  onClick={() => setActiveTagFilter(null)}
                 >
                   全部 ({datasets.length})
                 </button>
@@ -1808,6 +1584,9 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
                   {selectedIds.length > 0 && (
                     <div className="toolbar-group" style={{ flexWrap: 'wrap' }}>
+                      {!!frameTargets.length && <button type="button" className="btn" onClick={()=>setFrameSources(frameTargets)}>
+                        本地重建 SFT（{frameTargets.length}）
+                      </button>}
                       <button type="button" className="btn" disabled={grouping || selectedTextCptDatasets.length < 2}
                         title="至少选三部独立原文，可同时选择对应的 Messages 改写数据"
                         onClick={prepareWorks}>
@@ -1873,13 +1652,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 {selectedIds.length > 0 && (
                   <p className="field-hint">按作品分组需至少三部互不重叠的作品，已确认边界的合集可和其他原文一起选，可同时选对应的 Messages 或偏好对，正例需能匹配原文。将分别生成 CPT、续写与收束、长上下文和偏好数据。</p>
                 )}
-                {synthReport.map((s,i)=><p key={i} className="field-hint" role="status">{s}</p>)}
+
                 {groupSummary && <p className="field-hint" role="status">{groupSummary}</p>}
                 {batchTagOpen && selectedIds.length > 0 && (
                   <form className="ds-batch-tag-form" onSubmit={handleBatchTagSubmit}>
                     <input
                       className="minimal-input"
                       style={{ flex: 1, minWidth: 160, height: 30 }}
+                      aria-label="批量编辑标签"
                       value={batchTagInput}
                       onChange={(e) => setBatchTagInput(e.target.value)}
                       placeholder="输入标签，逗号分隔（如：白描长篇, 第一卷）"
@@ -1891,6 +1671,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         onClick={() => setBatchTagMode('append')}
                       >
                         追加
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-item ${batchTagMode === 'remove' ? 'is-active' : ''}`}
+                        onClick={() => setBatchTagMode('remove')}
+                      >
+                        移除
                       </button>
                       <button
                         type="button"
@@ -1952,11 +1739,11 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                               className="model-tag model-tag--lora mono"
                               title={
                                 checkpoints[ds.id].running
-                                  ? '服务端正在后台提炼并逐段落盘'
+                                  ? '服务端已接收任务，按顺序提炼并逐段落盘'
                                   : '已逐段落盘保存进度，点击继续提炼即可断点续传'
                               }
                             >
-                              {checkpoints[ds.id].running ? '后台提炼中 ' : '断点 '}
+                              {checkpoints[ds.id].queued ? '排队中 ' : checkpoints[ds.id].running ? '后台提炼中 ' : '断点 '}
                               {checkpoints[ds.id].completedCount}/{checkpoints[ds.id].totalTarget}
                             </span>
                           )}
@@ -1980,6 +1767,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                           >
                             <DownloadSimple size={14} />
                           </a>
+                          {canReframe(ds) && <button type="button" className="btn btn--ghost"
+                            disabled={!!checkpoints[ds.id]?.running} onClick={()=>setFrameSources([ds])}>
+                            本地重建
+                          </button>}
                           {ds.format === 'messages' && !ds.preview?.[0]?.edda && (
                             <button type="button" className="btn btn--ghost" disabled={!!scanningId}
                               onClick={()=>void openMigration(ds)} title="先核对原文和旧草稿，不调用编辑脑">
@@ -1988,15 +1779,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                             </button>
                           )}
                           {ds.format === 'text_cpt' && !ds.preview?.[0]?.edda && (
-                            checkpoints[ds.id]?.running && !synthRunning ? (
-                              <button
-                                type="button"
-                                className="btn btn--ghost ds-danger-btn"
-                                onClick={() => handleStopRemoteSynthesize(ds.id, ds.name)}
-                                title="停止当前服务端后台提炼（已完成片段会保留断点）"
-                              >
-                                <Stop size={13} weight="fill" />
-                                <span>停止后台提炼</span>
+                            checkpoints[ds.id]?.running ? (
+                              <button type="button" className="btn btn--ghost" disabled={!checkpoints[ds.id].owned}
+                                onClick={()=>{
+                                  const item=queue.items.find(i=>i.kind==='dataset'&&i.id===ds.id);
+                                  if(item)void stopQueued(item);
+                                }}>
+                                <Stop size={13} weight="fill"/>
+                                {checkpoints[ds.id].owned ? (checkpoints[ds.id].queued?'取消排队':'暂停提炼'):'已在队列'}
                               </button>
                             ) : (
                               <button
@@ -2007,7 +1797,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                               >
                                 <MagicWand size={14} />
                                 <span>
-                                  {synthRunning && synthTargets.some((t) => t.id === ds.id)
+                                  {synthSubmitting && synthTargets.some((t) => t.id === ds.id)
                                     ? '查看进度'
                                     : checkpoints[ds.id]
                                       ? '继续提炼'
@@ -2040,6 +1830,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
                       <div className="row-item-meta">
                         <strong>{datasetClass(ds)}</strong>
+                        {(ds.isOwner || isAdmin) && (
+                          <button type="button" className="link-btn ds-edit-trigger" onClick={() => setEditingDataset(ds)}
+                            aria-label={`编辑 ${ds.name} 的名称和标签`} aria-haspopup="dialog">
+                            <PencilSimple size={14}/>编辑名称和标签
+                          </button>
+                        )}
                         {(ds.format==='text_cpt' && !ds.preview?.[0]?.edda || ds.proofRevision) &&
                           <button type="button" className="link-btn" onClick={()=>setProofDs(ds)}>
                             {ds.proofRevision?'校订记录':'错字与 OCR 校对'}
@@ -2062,7 +1858,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                               key={t}
                               type="button"
                               className={`ds-tag ${activeTagFilter === t ? 'is-active' : ''}`}
-                              onClick={() => setActiveTagFilter(activeTagFilter === t ? 'ALL' : t)}
+                              onClick={() => setActiveTagFilter(activeTagFilter === t ? null : t)}
                               title={`按标签「${t}」筛选`}
                             >
                               <Tag size={10} />
@@ -2090,6 +1886,14 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
         </div>
       </div>
 
+      {editingDataset && <DatasetEditor dataset={editingDataset} teamTags={allTeamTags.map(([t])=>t)}
+        close={()=>setEditingDataset(null)}
+        saved={updated=>{
+          setDatasets(rows=>rows.map(row=>row.id===updated.id ? {...row,...updated} : row));
+          setEditingDataset(null);
+          showToast('已保存「'+updated.name+'」');
+          void loadDatasets(true);
+        }}/>}
       {proofDs && <ProofDrawer source={proofDs} datasets={datasets} close={()=>setProofDs(null)}
         refresh={()=>void loadDatasets(true)} />}
 
@@ -2188,6 +1992,25 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
         </>
       )}
 
+      {frameSources.length>0 && <>
+        <div className="inspector-backdrop" onClick={()=>!synthSubmitting&&setFrameSources([])}/>
+        <aside className="inspector-drawer" aria-label="本地重建 SFT">
+          <div style={{padding:24,display:'grid',gap:18,overflowY:'auto'}}>
+            <h2 className="panel-title">用已有剧情重建 {frameSources.length} 份 SFT</h2>
+            <p className="field-hint">{frameSources.map(d=>d.name).join('、')}</p>
+            <p>沿用已保存的剧情和原著答案，按写作时的模板生成副本。只带入能核实来源的前文。不会重新提炼或调用外部 API。</p>
+            <label className="field-group">目标 Qwen3 模型
+              <input className="minimal-input" value={synthModel} onChange={e=>setSynthModel(e.target.value)}/></label>
+            <label className="field-group">完整对话上限（tokens）
+              <input className="minimal-input" type="number" min="256" max="16384" value={synthCutoff} onChange={e=>setSynthCutoff(e.target.value)}/></label>
+            <p className="field-hint">用官方分词器逐条校验。超限时先缩短前文，仍超限会报告行号，整份不发布。副本保留作品分区，单独标为“本地重建 SFT”，不加入旧训练标签。</p>
+            <div className="toolbar-group">
+              <button className="btn" disabled={synthSubmitting} onClick={()=>setFrameSources([])}>取消</button>
+              <button className="btn btn--primary" disabled={synthSubmitting} onClick={submitFrames}>排队重建</button>
+            </div>
+          </div>
+        </aside>
+      </>}
       {/* Slide-over Reverse-Outline Memory-Aligned SFT Synthesizer Drawer (Single & Batch) */}
       {synthDrawerOpen && synthTargets.length > 0 && (
         <>
@@ -2213,23 +2036,12 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 </span>
               </div>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                {synthRunning && (
-                  <button
-                    type="button"
-                    className="btn btn--ghost"
-                    style={{ height: 28, padding: '0 10px', fontSize: 12 }}
-                    onClick={closeSynthDrawer}
-                    title="收起窗口，提炼任务在后台继续运行不丢进度"
-                  >
-                    后台运行
-                  </button>
-                )}
                 <button
                   type="button"
                   className="icon-btn"
                   onClick={closeSynthDrawer}
-                  aria-label={synthRunning ? '收起到后台' : '关闭'}
-                  title={synthRunning ? '收起到后台继续提炼' : '关闭窗口'}
+                  aria-label="关闭"
+                  title="关闭窗口"
                 >
                   <X size={15} />
                 </button>
@@ -2243,7 +2055,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 <span>未匹配 {migration.unmatched}　异常 {migration.invalid}。这些样本留在原数据集，不调用编辑脑。</span>
                 <p className="field-hint">{Object.entries(migration.reasons).map(([k,v])=>k+' '+v).join('　')}</p>
                 <label className="check-pill">
-                  <input type="checkbox" checked={repairPlots} onChange={e=>setRepairPlots(e.target.checked)} disabled={synthRunning} />
+                  <input type="checkbox" checked={repairPlots} onChange={e=>setRepairPlots(e.target.checked)} disabled={synthSubmitting} />
                   补提炼可定位的不合格段和重切后缺少草稿的片段（可能产生费用）
                 </label>
                 <p className="field-hint">默认只复用已有剧情，按当前模板和预算生成新数据集。已保存的剧情独立于断点。</p>
@@ -2256,7 +2068,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 <button
                   type="button"
                   className={`segmented-item ${synthMode === 'style_rewrite' ? 'is-active' : ''}`}
-                  disabled={synthRunning}
+                  disabled={synthSubmitting}
                   onClick={() => {
                     setSynthMode('style_rewrite');
                     if (synthTargets.length === 1) {
@@ -2269,7 +2081,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 <button
                   type="button"
                   className={`segmented-item ${synthMode === 'outline_prose' ? 'is-active' : ''}`}
-                  disabled={synthRunning}
+                  disabled={synthSubmitting}
                   onClick={() => {
                     setSynthMode('outline_prose');
                     if (synthTargets.length === 1) {
@@ -2291,13 +2103,13 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
             <div className="form-row-2">
               <label className="field-group">
                 <span className="field-label">训练底座与官方分词器</span>
-                <input className="minimal-input" value={synthModel} disabled={synthRunning}
+                <input className="minimal-input" value={synthModel} disabled={synthSubmitting}
                   onChange={e=>setSynthModel(e.target.value)} />
               </label>
               <label className="field-group">
                 <span className="field-label">完整样本上限 cutoff_len</span>
                 <input className="minimal-input mono" type="number" min={256} max={16384} step={1}
-                  value={synthCutoff} disabled={synthRunning} onChange={e=>setSynthCutoff(e.target.value)} />
+                  value={synthCutoff} disabled={synthSubmitting} onChange={e=>setSynthCutoff(e.target.value)} />
               </label>
             </div>
             <p className="field-hint">按完整对话和结束标记计数，关闭思考。超限先缩短衔接，再沿自然边界重拆原文并分别提炼。更换上限、分词器或模板会重新计量，合格剧情继续复用。</p>
@@ -2308,7 +2120,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     <input
                       type="checkbox"
                       checked={synthResume}
-                      disabled={synthRunning}
+                      disabled={synthSubmitting}
                       onChange={(e) => setSynthResume(e.target.checked)}
                     />
                     <span>
@@ -2323,7 +2135,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   <button
                     type="button"
                     className="link-btn"
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                     onClick={handleClearTargetCheckpoints}
                   >
                     清空旧断点
@@ -2334,28 +2146,10 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
 
             {synthTargets.length > 1 && (
               <div className="ds-synth-queue">
-                {synthTargets.map((item, idx) => {
-                  const st = synthItemStatuses[item.id] || { state: 'pending' };
-                  return (
-                    <div key={item.id} className="ds-synth-queue-row">
-                      <span className="ds-synth-queue-name">
-                        {idx + 1}. {item.name}
-                      </span>
-                      <span
-                        className={`ds-synth-status ds-synth-status--${st.state} mono`}
-                        title={st.error || ''}
-                      >
-                        {st.state === 'pending'
-                          ? `等待中 (${Math.min(synthMaxSamples, item.sampleCount)} 段)`
-                          : st.state === 'running'
-                            ? `提炼中 ${st.current || 0}/${st.total || 0}`
-                            : st.state === 'done'
-                              ? `已完成 (${st.current || 0} 条)`
-                              : '失败'}
-                      </span>
-                    </div>
-                  );
-                })}
+                {synthTargets.map((item,idx)=><div key={item.id} className="ds-synth-queue-row">
+                  <span className="ds-synth-queue-name">{idx+1}. {item.name}</span>
+                  <span className="ds-synth-status mono">最多 {Math.min(synthMaxSamples,item.sampleCount)} 段</span>
+                </div>)}
               </div>
             )}
 
@@ -2379,7 +2173,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     className="minimal-input"
                     value={synthOutputName}
                     onChange={(e) => setSynthOutputName(e.target.value)}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   />
                 </div>
               ) : (
@@ -2393,7 +2187,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     value={synthNameSuffix}
                     onChange={(e) => setSynthNameSuffix(e.target.value)}
                     placeholder="-SFT"
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   />
                 </div>
               )}
@@ -2408,7 +2202,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   value={synthExtraTagsInput}
                   onChange={(e) => setSynthExtraTagsInput(e.target.value)}
                   placeholder="例如：SFT, 第一批"
-                  disabled={synthRunning}
+                  disabled={synthSubmitting}
                 />
               </div>
 
@@ -2423,7 +2217,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                   value={synthTheme}
                   onChange={(e) => setSynthTheme(e.target.value)}
                   placeholder="例如：北方旧港的代际沉默与真相追寻"
-                  disabled={synthRunning}
+                  disabled={synthSubmitting}
                 />
               </div>
 
@@ -2438,7 +2232,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     value={synthStyleHint}
                     onChange={(e) => setSynthStyleHint(e.target.value)}
                     placeholder="例：刘慈欣硬科幻（写作时输同名即可触发，不输也生效）"
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   />
                 </div>
                 <div className="field-group">
@@ -2453,7 +2247,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     className="minimal-input mono"
                     value={synthMaxSamples}
                     onChange={(e) => setSynthMaxSamples(Math.max(1, Math.min(2000, Number(e.target.value) || 120)))}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   />
                 </div>
               </div>
@@ -2471,7 +2265,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     className="minimal-input mono"
                     value={synthMinQuality}
                     onChange={(e) => setSynthMinQuality(Math.max(1, Math.min(5, Number(e.target.value) || 3)))}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   />
                 </div>
                 <div className="field-group" style={{ justifyContent: 'flex-end' }}>
@@ -2479,7 +2273,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     <input
                       type="checkbox"
                       checked={synthMixReplay}
-                      disabled={synthRunning}
+                      disabled={synthSubmitting}
                       onChange={(e) => setSynthMixReplay(e.target.checked)}
                     />
                     <span>自动混入约 20% 中文逻辑/多轮防遗忘回放样本</span>
@@ -2496,7 +2290,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     type="button"
                     className={`segmented-item ${synthProvider === 'editor_api' ? 'is-active' : ''}`}
                     onClick={() => setSynthProvider('editor_api')}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   >
                     {editorBrain?.ready ? `编辑脑 API (${editorBrain.model})` : '已配置编辑脑 (DeepSeek)'}
                   </button>
@@ -2504,7 +2298,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     type="button"
                     className={`segmented-item ${synthProvider === 'worker' ? 'is-active' : ''}`}
                     onClick={() => setSynthProvider('worker')}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   >
                     本地推理节点
                   </button>
@@ -2512,7 +2306,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                     type="button"
                     className={`segmented-item ${synthProvider === 'external' ? 'is-active' : ''}`}
                     onClick={() => setSynthProvider('external')}
-                    disabled={synthRunning}
+                    disabled={synthSubmitting}
                   >
                     临时自定义 API
                   </button>
@@ -2537,7 +2331,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         value={extBaseUrl}
                         onChange={(e) => setExtBaseUrl(e.target.value)}
                         placeholder="https://api.deepseek.com/v1"
-                        disabled={synthRunning}
+                        disabled={synthSubmitting}
                       />
                     </div>
                     <div className="field-group">
@@ -2550,7 +2344,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                         value={extModel}
                         onChange={(e) => setExtModel(e.target.value)}
                         placeholder="deepseek-chat 或 qwen-plus"
-                        disabled={synthRunning}
+                        disabled={synthSubmitting}
                       />
                     </div>
                   </div>
@@ -2565,76 +2359,27 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                       value={extApiKey}
                       onChange={(e) => setExtApiKey(e.target.value)}
                       placeholder="sk-..."
-                      disabled={synthRunning}
+                      disabled={synthSubmitting}
                     />
                   </div>
                 </div>
               )}
 
               </>}
-              {synthProgress && (
-                <div className="progress-block">
-                  <div className="progress-meta">
-                    <span>
-                      {synthProgress.fileTotal > 1
-                        ? `第 ${synthProgress.fileIndex}/${synthProgress.fileTotal} 份 · ${synthProgress.fileName}`
-                        : synthProgress.resumedFrom
-                          ? `已从第 ${synthProgress.resumedFrom} 段续传，正在逐段落盘…`
-                          : '正在逐段提炼并落盘…'}
-                    </span>
-                    <span className="mono">
-                      {synthProgress.current} / {synthProgress.total}
-                      {synthProgress.reused !== undefined && ' · 复用 '+synthProgress.reused+' / 新提炼 '+synthProgress.extracted}
-                      {synthProgress.keptCount !== undefined
-                        ? ` · 保留 ${synthProgress.keptCount} / 滤除 ${(synthProgress.skippedLowQuality || 0) + (synthProgress.skippedFailed || 0)}`
-                        : ''}
-                    </span>
-                  </div>
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round((synthProgress.current / Math.max(1, synthProgress.total)) * 100)
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
+              <p className="field-hint">确认后按顺序加入团队队列，轮到时自动开始。关闭网页后继续处理。调用外部模型可能产生费用。</p>
               <div className="toolbar-group">
                 <button
                   type="submit"
                   className="btn btn--primary"
                   style={{ flex: 1 }}
-                  disabled={synthRunning || ((!migrating || repairPlots) && synthProvider === 'editor_api' && !editorBrain?.ready)}
+                  disabled={synthSubmitting || ((!migrating || repairPlots) && synthProvider === 'editor_api' && !editorBrain?.ready)}
                 >
                   <MagicWand size={14} />
                   <span>
-                    {synthRunning
-                      ? '正在提炼…'
-                      : migrating ? (repairPlots ? '补提异常段并重建' : '只复用已有剧情并重建')
-                      : synthTargets.some((t) => checkpoints[t.id]) && synthResume
-                        ? synthTargets.length > 1
-                          ? `继续批量提炼 ${synthTargets.length} 份`
-                          : '从断点继续提炼并入库'
-                        : synthTargets.length > 1
-                          ? `开始批量提炼 ${synthTargets.length} 份并入库`
-                          : '开始反向提炼并入库'}
+                    {synthSubmitting ? '正在提交…' : migrating ? (repairPlots?'排队补提异常段并重建':'排队复用已有剧情并重建')
+                      : synthTargets.length>1 ? '加入提炼队列（'+synthTargets.length+' 份）' : '加入提炼队列'}
                   </span>
                 </button>
-                {synthRunning && (
-                  <button
-                    type="button"
-                    className="btn btn--ghost ds-danger-btn"
-                    onClick={handleStopSynthesize}
-                  >
-                    <Stop size={14} weight="fill" />
-                    <span>手动停止（保存进度）</span>
-                  </button>
-                )}
               </div>
             </form>
           </aside>

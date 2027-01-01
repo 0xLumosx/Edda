@@ -1,4 +1,4 @@
-import { buildStyleRewriteMessages } from '../src/lib/writingFlow.ts';
+import { trainingVariants } from '../src/lib/writingFlow.ts';
 export { STYLE_REWRITE_SYSTEM_BASE } from '../src/lib/writingFlow.ts';
 import { missingQuantities } from '../src/lib/proseQuality.ts';
 import { findPlot, getPlot, getImport, rememberPlot } from './plotStore.mjs';
@@ -9,6 +9,7 @@ import path from 'node:path';
 import { DATASETS_DIR } from './db.mjs';
 import { saveDatasetRecords, stripLeadingChapterHeading } from './datasets.mjs';
 import { interleaveGeneralReplay } from './replayAnchors.mjs';
+import { draftBounds, validDraftReply, useBulkPlots } from './plotPipeline.mjs';
 
 const SYNTH_CKPT_DIR = path.join(DATASETS_DIR, '.synth_checkpoints');
 
@@ -551,7 +552,8 @@ export function detectNarrativePovFallback(prose) {
   return '第三人称';
 }
 
-export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',bookTheme=''}) {
+export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',bookTheme='',bounds}) {
+  const range=bounds ? bounds.floor+'～'+bounds.ceiling+' 字' : '原著的 35%～60%';
   return [
     {
       role: 'system',
@@ -560,7 +562,7 @@ export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',book
         '请阅读给定的原著小说片段，完成两件事，并严格只输出一个合法 JSON 对象（不要任何 Markdown 解释文字）：\n' +
         '1. 质量把关：判断该片段是否具有清晰的情节/场景/描写/推演价值且值得用于文风训练。如果全是过场废话、乱码、目录、单纯碎片对话且无文风价值，设 "keep": false。\n' +
         '2. 信息瓶颈压缩去风格改写（plainDraft）：将原著改写并压缩成一份【干瘪、紧凑、平实客观的剧情事实骨架草稿】，刻意拉开与原著的表达差距，防止微调模型学成照抄输入。\n' +
-        '   - 篇幅硬要求：plainDraft 字数必须压缩在原著的 35%～60% 之间（严禁写成与原著等长！）。\n' +
+        '   - 篇幅硬要求：plainDraft 字数必须压缩在'+range+' 之间（严禁写成与原著等长！）。\n' +
         '   - 彻底打碎句式（严禁照抄开头与逐句同义替换）：先通读全段，保持事件先后，改用不同句式重述，严禁沿用原著开头十余字或连续照抄任意20字以上片段。\n' +
         '   - 保留戏剧张力与信息边界、删光文学修辞：剥离原著的比喻、意象渲染与作者节奏，但必须清楚写明人物真实意图、谁对谁隐瞒/撒谎、谁知道/不知道什么、否定与条件关系、以及本场核心冲突落点。\n' +
         '   - 直接对话改间接转述：将引号原话改为包含说话人、对象与潜台词意图的间接转述（仅专有名词、关键数字和决定结局的短语可保留），严禁整句照搬原台词。\n' +
@@ -573,7 +575,7 @@ export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',book
         '  "skipReason": "若 keep 为 false 或分数低于 3，简述原因；否则留空",\n' +
         '  "narrativePov": "仅看引号外叙述正文，以「第一人称」「第三人称」或「第二人称」开头",\n' +
         '  "sceneGoal": "仅凭本段概括场景目标与停笔动作，不添加后文",\n' +
-        '  "plainDraft": "压缩去风格后的剧情分镜逻辑草稿（字数为原著的 35%～60%，若 keep 为 false 可留空）"\n' +
+        '  "plainDraft": "压缩去风格后的剧情分镜逻辑草稿（字数为'+range+'，若 keep 为 false 可留空）"\n' +
         '}\n' +
         '注意：不要保留或生成任何 [1]、[2]、注： 等脚注标记，不要在 plainDraft 中输出章节标题。',
     },
@@ -583,7 +585,7 @@ export function buildDraftExtractionMessages({prose,i,sceneEnd,styleHint='',book
         (styleHint ? `【目标作家文风参考】${styleHint}\n` : '') +
         (bookTheme ? `【作品主题参考】${bookTheme}\n` : '') +
         (sceneEnd ? "此处为章末，明确停笔动作。\n" : "此处在章中，只写本段，禁止替后文收束。\n") +
-        `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字；plainDraft 目标约 ${Math.max(80, Math.round(prose.length * 0.45))} 字）】\n${buildProseExcerptForExtraction(prose)}`,
+        `【原著正文片段（第 ${i + 1} 段，共 ${prose.length} 字；plainDraft 目标约 ${bounds?.target ?? Math.max(80, Math.round(prose.length * 0.45))} 字）】\n${buildProseExcerptForExtraction(prose)}`,
     },
   ];
 }
@@ -737,8 +739,11 @@ async function synthesizeWithBudget({
   provider = 'worker', // 'editor_api' | 'external' | 'worker'
   externalConfig = null,
   resume = true,
+  retainUntilPublished = false,
+  onFreshStart,
   signal = null,
   runWorkerCompletion,
+  plotWindow=1,
   onProgress,
 }) {
   if (!datasetRow?.file_path || !fs.existsSync(datasetRow.file_path)) {
@@ -837,6 +842,7 @@ async function synthesizeWithBudget({
   const { jsonlPath, metaPath } = getCkptPaths(datasetRow.id);
   if (!resume) {
     clearSynthCheckpoint(datasetRow.id);
+    onFreshStart?.();
   }
 
   // Restore persisted per-chunk progress ONLY when mode, prompt version, style/theme config, AND chunk hash match
@@ -975,6 +981,10 @@ async function synthesizeWithBudget({
     });
   }
 
+  const bulk=plotWindow>1 && provider==='worker' && effectiveMode==='style_rewrite' && !migrate &&
+    useBulkPlots(targetChunks,(item,i)=>!byIndex.has(i) && !item.auxiliary &&
+      !findPlot(item.sourceId||datasetRow.id,item.prose,'rewrite') &&
+      !(resume && findPlot(item.sourceId||datasetRow.id,item.prose,'failed_rewrite')));
   const runLlmCall = async (messages, { temperature = 0.25, maxTokens = 2000 } = {}) => {
     if (migrate && !repair) throw new Error('仅复用模式禁止调用编辑脑');
     apiCalls++;
@@ -992,7 +1002,7 @@ async function synthesizeWithBudget({
         signal,
       });
     }
-    return runWorkerCompletion(messages, { temperature, maxTokens });
+    return runWorkerCompletion(messages, { temperature, maxTokens, bulk });
   };
 
   const cleanField = (val, fallback = '') => stripInlineFootnoteMarkers(String(val || fallback)).trim();
@@ -1013,6 +1023,104 @@ async function synthesizeWithBudget({
     return false;
   };
 
+  // Only the independent draft is prepared early. The mutable split list and
+  // checkpoint indexes stay in the original serial loop. Keys are chunk objects,
+  // not indexes: a split earlier in the list must never retarget a reply.
+  async function extractDraft(chunkItem,i) {
+      const prose=chunkItem.prose;
+      const targetMaxTokens = Math.min(3072, Math.max(1200, Math.round(prose.length * 1.4) + 400));
+      let parsed=null, validRewrite=false, lastRejectReason='', previous=0;
+      for (let attempt=0;attempt<3;attempt++) {
+        signal?.throwIfAborted();
+        const bounds=draftBounds(prose.length,previous,attempt,lastRejectReason);
+        const messages=buildDraftExtractionMessages({prose,i,sceneEnd:chunkItem.sceneEnd,styleHint,bookTheme,bounds});
+        if(attempt) {
+          messages[0].content+='\n上次未通过的原因是 '+lastRejectReason+'。'+bounds.hint;
+          retries++;
+        }
+        let rawReply;
+        try {
+          rawReply=await runLlmCall(messages,{temperature:attempt?0.48:0.35,maxTokens:targetMaxTokens});
+        } catch(err) {
+          if(signal?.aborted || err.name==='AbortError' || attempt===2)throw err;
+          lastRejectReason='提炼请求未完成，重新按原文生成';
+          continue;
+        }
+        try {parsed = JSON.parse(stripJsonFence(rawReply));}
+        catch {parsed=null;}
+        if(!validDraftReply(parsed)) {
+          if(attempt===2)throw Error('提炼接口未返回完整的 JSON 剧情和评分，已保留断点');
+          lastRejectReason = '提炼格式不完整，请按要求返回合法 JSON，含剧情和 1 到 5 的整数评分';
+          previous=0;
+          continue;
+        }
+
+        const keepFlag = parsed?.keep !== false;
+        const score = Number(parsed?.qualityScore ?? 3);
+        if (!keepFlag || (Number.isFinite(score) && score < qualityFloor)) {
+          validRewrite = true; // Intentionally filtered out as low-quality
+          break;
+        }
+
+        const draftText = stripFootnoteAnnotations(cleanField(parsed?.plainDraft));
+        previous = draftText.length;
+        const lenRatio = draftText.length / Math.max(1, prose.length);
+        const maxLenRatio = prose.length < 300 ? 0.74 : 0.68;
+        const { overlap4, overlap6, prefixMatch, longestMatch, copiedSnippets } = measureDraftCopyOverlap(draftText, prose);
+
+        if (draftText.length < 60) {
+          lastRejectReason = 'plainDraft 为空或过短';
+          continue;
+        }
+        if (lenRatio < 0.28 || lenRatio > maxLenRatio) {
+          lastRejectReason = `plainDraft 长度占比 ${Math.round(lenRatio * 100)}% 超出压缩目标（要求 28%–${Math.round(maxLenRatio * 100)}%）`;
+          continue;
+        }
+        if (overlap4 > 0.32 || overlap6 > 0.18 || prefixMatch >= 16 || longestMatch >= 20) {
+          const leakHint = copiedSnippets.length > 0 ? `，检测到照抄片段如「${copiedSnippets.join('」「')}」` : '';
+          lastRejectReason =
+            `plainDraft 与原著逐字雷同过高（4-gram=${Math.round(overlap4 * 100)}%, 6-gram=${Math.round(overlap6 * 100)}%, ` +
+            `开头重合=${prefixMatch}字, 最长连续重合=${longestMatch}字${leakHint}）`;
+          continue;
+        }
+
+        const missing = missingQuantities(prose,draftText);
+        const invented = missingQuantities(draftText,prose);
+        if (missing.length || invented.length) {
+          lastRejectReason = '量值不一致，缺少 ' + missing.join('、') + '，多出 ' + invented.join('、');
+          continue;
+        }
+        parsed._cleanPlainDraft = draftText;
+        validRewrite = true;
+        break;
+      }
+
+      return {validRewrite,parsed,lastRejectReason};
+  }
+  const ahead=new Map();
+  const width=provider==='worker' && !migrate && effectiveMode==='style_rewrite'
+    ? Math.min(16,Math.max(1,plotWindow|0)) : 1;
+  let retries=0;
+  function fillDrafts(index) {
+    for(let j=index;j<targetChunks.length && j<index+width;j++) {
+      const item=targetChunks[j];
+      if(ahead.has(item)||byIndex.has(j)||item.auxiliary)continue;
+      const text=item.prose;
+      if(j!==index && (text.length>PROSE_EXTRACT_MAX_CHARS || findPlot(datasetRow.id,text,'rewrite') ||
+        (resume && findPlot(datasetRow.id,text,'failed_rewrite')) ||
+        splitNatural(text)?.some(piece=>findPlot(datasetRow.id,piece,'rewrite'))))continue;
+      const task=async()=>{
+        if(j!==index) {
+          const check=await budget.measure([{role:'user',content:'续写'},{role:'assistant',content:text}]);
+          if(check.tokens>budget.config.cutoffLen)return null;
+        }
+        return extractDraft(item,j);
+      };
+      ahead.set(item,task().catch(error=>({error})));
+    }
+  }
+
+  try {
   for (let i = 0; i < targetChunks.length; i++) {
     if (byIndex.has(i)) continue;
     if (signal?.aborted) {
@@ -1086,95 +1194,20 @@ async function synthesizeWithBudget({
     });
 
     if (effectiveMode === 'style_rewrite') {
-      const targetMaxTokens = Math.min(3072, Math.max(1200, Math.round(prose.length * 1.4) + 400));
-      const extractMessages = buildDraftExtractionMessages({prose,i,sceneEnd:chunkItem.sceneEnd,styleHint,bookTheme});
-
-      let parsed = cached ? {...cached.fields,_cleanPlainDraft:cached.fields.plainDraft} : null;
-      let validRewrite = Boolean(cached);
-      let lastRejectReason = '';
-
-      for (let attempt = 0; !cached && attempt < 3; attempt++) {
-        let rawReply = '';
-        try {
-          const retryMessages =
-            attempt === 0
-              ? extractMessages
-              : [
-                  ...extractMessages,
-                  {
-                    role: 'user',
-                    content:
-                      `上一次输出未通过质检（原因：${lastRejectReason}）。` +
-                      `请严格输出合法 JSON：必须彻底打碎原著句式、删去比喻修辞、将直接引语改为间接转述，且 plainDraft 字数严格压缩在原著的 35%–60% 之间（约 ${Math.max(80, Math.round(prose.length * 0.45))} 字），4字重合率必须低于 35%！`,
-                  },
-                ];
-          rawReply = await runLlmCall(retryMessages, {
-            temperature: attempt === 0 ? 0.35 : 0.48,
-            maxTokens: targetMaxTokens,
-          });
-        } catch (err) {
-          if (err?.name === 'AbortError' || signal?.aborted) {
-            writeMeta();
-            return {
-              paused: true,
-              completedCount: byIndex.size,
-              totalTarget: targetChunks.length,
-            };
-          }
-          if (attempt === 2) {
-            writeMeta();
-            throw err;
-          }
-          continue;
+      let result;
+      if(cached)result={parsed:{...cached.fields,_cleanPlainDraft:cached.fields.plainDraft},validRewrite:true};
+      else {
+        fillDrafts(i);
+        result=await ahead.get(chunkItem);
+        ahead.delete(chunkItem);
+        if (signal?.aborted || result?.error?.name==='AbortError') {
+          writeMeta();
+          return {paused:true,completedCount:byIndex.size,totalTarget:targetChunks.length};
         }
-
-        try {
-          parsed = JSON.parse(stripJsonFence(rawReply));
-        } catch {
-          parsed = null;
-          lastRejectReason = 'JSON 格式无效或被截断';
-          continue;
-        }
-
-        const keepFlag = parsed?.keep !== false;
-        const score = Number(parsed?.qualityScore ?? 3);
-        if (!keepFlag || (Number.isFinite(score) && score < qualityFloor)) {
-          validRewrite = true; // Intentionally filtered out as low-quality
-          break;
-        }
-
-        const draftText = stripFootnoteAnnotations(cleanField(parsed?.plainDraft));
-        const lenRatio = draftText.length / Math.max(1, prose.length);
-        const maxLenRatio = prose.length < 300 ? 0.74 : 0.68;
-        const { overlap4, overlap6, prefixMatch, longestMatch, copiedSnippets } = measureDraftCopyOverlap(draftText, prose);
-
-        if (draftText.length < 60) {
-          lastRejectReason = 'plainDraft 为空或过短';
-          continue;
-        }
-        if (lenRatio < 0.28 || lenRatio > maxLenRatio) {
-          lastRejectReason = `plainDraft 长度占比 ${Math.round(lenRatio * 100)}% 超出压缩目标（要求 28%–${Math.round(maxLenRatio * 100)}%）`;
-          continue;
-        }
-        if (overlap4 > 0.32 || overlap6 > 0.18 || prefixMatch >= 16 || longestMatch >= 20) {
-          const leakHint = copiedSnippets.length > 0 ? `，检测到照抄片段如「${copiedSnippets.join('」「')}」` : '';
-          lastRejectReason =
-            `plainDraft 与原著逐字雷同过高（4-gram=${Math.round(overlap4 * 100)}%, 6-gram=${Math.round(overlap6 * 100)}%, ` +
-            `开头重合=${prefixMatch}字, 最长连续重合=${longestMatch}字${leakHint}）`;
-          continue;
-        }
-
-        const missing = missingQuantities(prose,draftText);
-        const invented = missingQuantities(draftText,prose);
-        if (missing.length || invented.length) {
-          lastRejectReason = '量值不一致，缺少 ' + missing.join('、') + '，多出 ' + invented.join('、');
-          continue;
-        }
-        parsed._cleanPlainDraft = draftText;
-        validRewrite = true;
-        break;
+        if(result?.error) {writeMeta();throw result.error;}
+        if(!result)throw Error('提炼片段与预检预算不一致，已保留断点');
       }
-
+      const {parsed,validRewrite,lastRejectReason}=result;
       if (!validRewrite || !parsed) {
         rememberPlot(source,'failed_rewrite',{reason:lastRejectReason || '提炼质检失败'},origin);
         const skipEntry = {
@@ -1234,11 +1267,8 @@ async function synthesizeWithBudget({
       const targetChars = prose.replace(/\s+/gu,'').length;
       const sceneEnd = Boolean(chunkItem.sceneEnd);
       const tail = chunkItem.prev?.trim() || '';
-      const variants = [...new Set([tail,tail.slice(-80),''])].map(prevStyledTail => [
-        ...buildStyleRewriteMessages({plainDraft:parsed._cleanPlainDraft,prevStyledTail,
-          narrativePov,styleNote:cleanField(styleHint || chunkItem.plotStyle || cached?.fields.styleNote),targetChars,sceneEnd}),
-        {role:'assistant',content:prose},
-      ]);
+      const variants = trainingVariants({plainDraft:parsed._cleanPlainDraft,prevStyledTail:tail,
+        narrativePov,styleNote:cleanField(styleHint || chunkItem.plotStyle || cached?.fields.styleNote),targetChars,sceneEnd},prose);
       const record = await fitMessages(budget,variants,{task:'rewrite',plotId,sceneEnd,targetChars});
       if (record.overflow) {
         if (splitOrSkip(i,record.overflow+' tokens 超过 '+budget.config.cutoffLen)) i--;
@@ -1434,6 +1464,9 @@ async function synthesizeWithBudget({
     });
   }
 
+  } finally {
+    await Promise.allSettled(ahead.values());
+  }
   const orderedRecords = [...byIndex.keys()]
     .sort((a, b) => a - b)
     .slice(0, targetChunks.length)
@@ -1479,9 +1512,10 @@ async function synthesizeWithBudget({
     records: finalRecords,
   });
 
-  clearSynthCheckpoint(datasetRow.id);
+  if (!retainUntilPublished) clearSynthCheckpoint(datasetRow.id);
 
   const synthStats = {
+    retries,
     synthMode: effectiveMode,
     totalProcessed: targetChunks.length,
     reused,extracted,apiCalls,unmatched:migration?.summary.unmatched || 0,invalid:migration?.summary.invalid || 0,

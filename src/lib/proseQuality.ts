@@ -51,6 +51,12 @@ function similarity(a: string, b: string) {
 function dialogueSimilarity(text: string, start: number) {
   let prev = '', end = 0, max = 0, echo = false;
   let example = '';
+  let pair: string[] = [], best = 0;
+  function record(a: string, b: string, score: number) {
+    echo = true;
+    example ||= b.slice(0,48);
+    if (score > best) { pair = [a,b]; best = score; }
+  }
   const recent: {line:string; end:number}[] = [];
   for (const m of text.matchAll(/[“「"]([^”」"\n]{1,500})(?:[”」"]|$)/gu)) {
     const value = clean(m[1]);
@@ -59,7 +65,7 @@ function dialogueSimilarity(text: string, start: number) {
       const n = Math.min(prev.length, value.length);
       const score = n >= 12 || (gap <= 12 && n >= 3 && prev === value) ? similarity(prev, value) : 0;
       max = Math.max(max, score);
-      if (n >= 8 && score >= 0.85) { echo = true; example ||= value.slice(0,48); }
+      if (n >= 8 && score >= 0.85) record(prev,value,score);
     }
     if (m.index >= start && value.length >= 8) {
       // Speakers sometimes alternate, inserting a vocative or a short answer
@@ -69,8 +75,7 @@ function dialogueSimilarity(text: string, start: number) {
         if (m.index - turn.end > 300) continue;
         const score = similarity(turn.line,value);
         if (score >= 0.85 || (score >= 0.72 && ++variants >= 2)) {
-          echo = true;
-          example ||= value.slice(0,48);
+          record(turn.line,value,score);
           max = Math.max(max,score);
         }
       }
@@ -82,7 +87,7 @@ function dialogueSimilarity(text: string, start: number) {
       if (recent.length>8) recent.shift();
     }
   }
-  return {dialogue: Math.round(max * 100), echo, example};
+  return {dialogue: Math.round(max * 100), echo, example, pair};
 }
 
 // Exact copies nearby, including ABA exchanges and repeats straddling the seam.
@@ -94,7 +99,7 @@ function localEcho(text: string, start: number) {
     const prior = seen.get(key);
     if (prior === undefined || i - prior > 160) seen.set(key, i);
     else if (i - prior >= 16) {
-      if (i + 16 > start) return true;
+      if (i + 16 > start) return key;
       seen.set(key, i);
     }
   }
@@ -118,7 +123,7 @@ function repeatedClauses(previous: string, next: string) {
       if (!/^\p{L}+$/u.test(a) || !/^\p{L}+$/u.test(b)) continue;
       const key = a+'|'+b;
       const last = seen.get(key);
-      if (last!==undefined && i-last>width && i-last<=520 && end>back.length) return true;
+      if (last!==undefined && i-last>width && i-last<=520 && end>back.length) return a+b;
       seen.set(key,i);
     }
   }
@@ -150,7 +155,7 @@ function repeatedPassage(text: string, start: number) {
         count++;
         total += m.size;
         if ((count >= 3 && total >= 27) ||
-            (count === 2 && Math.min(m.size, size) >= 14 && total >= 32 && b - m.b < 66)) return true;
+            (count === 2 && Math.min(m.size, size) >= 14 && total >= 32 && b - m.b < 66)) return text.slice(b,b+size);
         left = m.a;
         right = m.b;
       }
@@ -168,11 +173,14 @@ function alternatingLines(text: string, start: number) {
     const s = clean(m[0]);
     if (!s) continue;
     if (m.index + m[0].length > start && s.length >= 8 && s.length <= 120) {
-      if (lines.at(-1) === s) return true;
+      if (lines.at(-1) === s) return [s];
       if (s.length >= 10) {
-        let hits = 0;
+        const hits: string[] = [];
         for (const prev of lines) {
-          if (prev.length >= 10 && prev.length <= 120 && similarity(prev, s) >= 0.76 && ++hits >= 2) return true;
+          if (prev.length >= 10 && prev.length <= 120 && similarity(prev, s) >= 0.76) {
+            hits.push(prev);
+            if (hits.length >= 2) return [...hits,s];
+          }
         }
       }
     }
@@ -183,12 +191,16 @@ function alternatingLines(text: string, start: number) {
 }
 
 // Do not count repeated quoted terms separated by whole paragraphs as a dialogue loop.
-export function repetitionRuns(text: string, start = 0) {
+type Span = {start:number; end:number};
+function runMatches(text: string, start = 0, capture?:'dialogue'|'lead') {
   let last = '', end = 0, count = 0, dialogueRun = 0;
+  const spans:Span[] = [];
+  let bestEnd = 0;
   for (const m of text.matchAll(/[“「"]([^”」"\n]{1,100})[”」"]/gu)) {
     const value = clean(m[1]);
     count = value && value === last && clean(text.slice(end, m.index)).length <= 12 ? count + 1 : 1;
-    if (m.index >= start) dialogueRun = Math.max(dialogueRun, count);
+    if (capture==='dialogue') spans.push({start:m.index+1,end:m.index+1+m[1].length});
+    if (m.index >= start && count > dialogueRun) { dialogueRun = count; bestEnd = spans.length; }
     last = value;
     end = m.index + m[0].length;
   }
@@ -199,9 +211,35 @@ export function repetitionRuns(text: string, start = 0) {
     const lead = words.length >= 10 ? words.slice(0, 6) : '';
     run = lead && lead === prefix ? run + 1 : 1;
     prefix = lead;
-    if (line.index + line[0].length > start) phraseRun = Math.max(phraseRun, run);
+    if (capture==='lead') {
+      const prefix = line[0].match(/^(?:[^\p{L}\p{N}]*[\p{L}\p{N}]){6}/u)?.[0] || line[0];
+      spans.push({start:line.index+prefix.search(/[\p{L}\p{N}]/u),end:line.index+prefix.length});
+    }
+    if (line.index + line[0].length > start && run > phraseRun) {
+      phraseRun = run;
+      if (capture==='lead') bestEnd = spans.length;
+    }
   }
+  return {dialogueRun, phraseRun, spans, bestEnd};
+}
+
+export function repetitionRuns(text: string, start = 0) {
+  const {dialogueRun, phraseRun} = runMatches(text,start);
   return {dialogueRun, phraseRun};
+}
+
+// Anchor only the reported run. A one-word reply may also occur many times
+// in the surrounding narration or in other, unrelated conversations.
+export function runLocations(alert:string, prose:string, previous:string, offset:number):Span[] {
+  const kind = alert.startsWith('相同引语') ? 'dialogue' : 'lead';
+  const tail = previous.slice(-350);
+  const match = runMatches(tail+'\n'+prose,tail.length+1,kind);
+  const count = kind==='dialogue' ? match.dialogueRun : match.phraseRun;
+  if (!count || count!==Number(alert.match(/\d+/u)?.[0])) return [];
+  return match.spans.slice(match.bestEnd-count,match.bestEnd).flatMap(span=>{
+    const delta = offset-tail.length-Number(span.start>tail.length);
+    return span.start+delta<0 ? [] : [{start:span.start+delta,end:span.end+delta}];
+  });
 }
 
 function numeral(s: string) {
@@ -243,10 +281,34 @@ function crossesBoundary(previous:string, next:string) {
   for (let i=0; i<tail.length && i+20<=combined.length; i++) {
     const window = combined.slice(i,i+20);
     const hit = previous.indexOf(window);
-    if (hit >= 0 && hit+20 <= previous.length-tail.length+i) return true;
-    if (combined.indexOf(window,i+20)>=0) return true;
+    if (hit >= 0 && hit+20 <= previous.length-tail.length+i) return window;
+    if (combined.indexOf(window,i+20)>=0) return window;
   }
   return false;
+}
+
+// Reuse the checks above to find verbatim evidence in a saved draft. A prior
+// section can be external (training probe) or part of the chapter (continuation).
+export function proseMatches(alert: string, prompt: string, prose: string, previous = ''): string[] {
+  const y = clean(prose), tail = previous.slice(-350) + '\n', joined = tail + prose;
+  const n = Number(alert.match(/(\d+) 字$/u)?.[1]);
+  if (n && /^(照搬输入|与题干连续重合|内部重复|重复前文) /u.test(alert)) {
+    const source = /^(照搬输入|与题干)/u.test(alert) ? clean(prompt) : alert.startsWith('重复前文') ? clean(previous) : y;
+    for (let i = 0; i + n <= source.length; i++) {
+      const part = source.slice(i,i+n);
+      if (y.includes(part, alert.startsWith('内部重复') ? i+n : 0)) return [part];
+    }
+  }
+  if (alert.startsWith('近邻对白')) return dialogueSimilarity(joined,tail.length).pair;
+  if (alert === '近邻语句反复出现') {
+    const key = localEcho(clean(tail)+y,clean(tail).length);
+    return key ? [key] : alternatingLines(joined,tail.length) || [];
+  }
+  const back = clean(previous.slice(-900));
+  const key = alert === '相邻段落多处措辞按相同顺序重复' ? repeatedPassage(back+y,back.length)
+    : alert === '邻近段落重复了相同的两个分句' ? repeatedClauses(previous,prose)
+    : alert === '跨段重复同一长句' ? crossesBoundary(clean(previous),y) : '';
+  return key ? [key] : [];
 }
 
 export function inspectProse(prompt: string, prose: string, previous = '') {

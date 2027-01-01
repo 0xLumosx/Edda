@@ -1,3 +1,4 @@
+import type { TagMode } from './datasetTags';
 import type { BookJob, BookOptions, BookRendering } from './bookReview';
 import type {
   AdminOverview,
@@ -20,6 +21,8 @@ import type {
   RetrievedSnippet,
   RunDetailResponse,
   SynthCheckpointInfo,
+  SftQueueSnapshot,
+  PlotRouting,
   TrainMethod,
   TrainingConfig,
   TrainingRun,
@@ -191,6 +194,7 @@ export const api = {
       temperature?: number;
       maxTokens?: number;
       prefer?: 'editor_api' | 'worker';
+      requireEditor?: boolean;
     },
     signal?: AbortSignal
   ) =>
@@ -211,12 +215,15 @@ export const api = {
   scanPlots: (id:string)=>request<{summary:import('../types').PlotSummary}>(
     '/api/datasets/'+id+'/plot-scan',{method:'POST',body:'{}'}),
   bookJobs: () => request<{jobs:BookJob[]}>('/api/book-jobs'),
+  deleteBookJob: (id:string) => request<{ok:boolean}>(`/api/book-jobs/${id}`,{method:'DELETE'}),
   startBook: (payload:{filename:string;name:string;tags:string[];base64:string;encoding:string},signal:AbortSignal) =>
     request<BookJob>('/api/book-jobs',{method:'POST',body:JSON.stringify(payload),signal}),
   bookParagraphs:(id:string)=>request<{lines:string[]}>('/api/book-jobs/'+id+'/paragraphs'),
+  reviewBookBoundaries:(id:string,body:{boundaryHash?:string;channelVersion?:string;consent:boolean})=>
+    request<BookJob>('/api/book-jobs/'+id+'/boundaries',{method:'POST',body:JSON.stringify({...body,review:true})}),
   setBookBoundaries:(id:string,body:{boundaryHash?:string;starts:{name:string;line:number;heading:boolean}[]})=>
     request<BookJob>('/api/book-jobs/'+id+'/boundaries',{method:'POST',body:JSON.stringify(body)}),
-  confirmBook: (id:string,options:BookOptions & {boundaryHash?:string;consent:boolean;sceneConsent:boolean;channelVersion?:string;reviewOnly:boolean}) =>
+  confirmBook: (id:string,options:BookOptions & {boundaryHash?:string;consent:boolean;sceneConsent:boolean;workConsent?:boolean;keepBounds?:boolean;channelVersion?:string;reviewOnly:boolean}) =>
     request<BookJob>(`/api/book-jobs/${id}/confirm`,{method:'POST',body:JSON.stringify(options)}),
   renderBook: (id:string,body:Pick<BookOptions,'targetModel'|'cutoffLen'>) =>
     request<{job:BookJob;version:BookRendering;reused:boolean}>(`/api/book-jobs/${id}/render`,{method:'POST',body:JSON.stringify(body)}),
@@ -248,33 +255,44 @@ export const api = {
     return request<DatasetContentResponse>(`/api/datasets/${id}/content?${qs.toString()}`);
   },
   datasetDownloadUrl: (id: string) => `/api/datasets/${id}/download`,
+  updateDataset: (id: string, changes: {
+    name?: string; tags?: string[]; original: Pick<DatasetItem,'name'|'tags'>;
+  }) => request<{dataset: Pick<DatasetItem,'id'|'name'|'tags'>}>(`/api/datasets/${id}`, {
+    method: 'PATCH', body: JSON.stringify(changes),
+  }),
   deleteDataset: (id: string) => request<{ ok: boolean }>(`/api/datasets/${id}`, { method: 'DELETE' }),
   batchDeleteDatasets: (ids: string[]) =>
     request<{ ok: boolean; deletedIds: string[]; skippedIds: string[] }>('/api/datasets/batch-delete', {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
-  batchTagDatasets: (payload: { ids: string[]; tags: string[]; mode: 'append' | 'replace' }) =>
+  batchTagDatasets: (payload: { ids: string[]; tags: string[]; mode: TagMode }) =>
     request<{ ok: boolean; updatedIds: string[]; skippedIds: string[] }>('/api/datasets/batch-tags', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   synthCheckpoints: () =>
-    request<{ checkpoints: Record<string, SynthCheckpointInfo> }>('/api/datasets/synth-checkpoints'),
+    request<{ checkpoints: Record<string, SynthCheckpointInfo>;queue:SftQueueSnapshot }>('/api/datasets/synth-checkpoints'),
+  changePlotPair:(payload:{batchId:string;workerId:string;previousNodeIds:string[];nodeIds:string[]}) =>
+    request<PlotRouting>('/api/datasets/plot-workers',{method:'POST',body:JSON.stringify(payload)}),
+  resumePaused: (payload:{scope:'team'|'mine';revision:string;consent:boolean;channelVersion?:string;colabUntil?:number;plotPair?:{workerId:string;partnerId:string}}) =>
+    request<{accepted:number;skipped:Array<{name:string;reason:string}>}>('/api/datasets/resume-paused',{
+      method:'POST',body:JSON.stringify(payload),
+    }),
   clearSynthCheckpoint: (id: string) =>
     request<{ ok: boolean }>(`/api/datasets/${id}/synth-checkpoint`, { method: 'DELETE' }),
   stopSynthesizeSft: (id: string) =>
     request<{ ok: boolean; stopped: boolean }>(`/api/datasets/${id}/synthesize-stop`, { method: 'POST', body: '{}' }),
 
-  synthesizeSftStream: async (
-    datasetId: string,
-    payload: {
-      outputName: string;
+  enqueueSft: (
+    items: {id:string;outputName:string}[],
+    params: {
       bookTheme?: string;
       styleHint?: string;
       synthMode?: 'style_rewrite' | 'outline_prose';
       migrate?: boolean;
+      reframe?: boolean;
       repair?: boolean;
       cutoffLen?: number;
       targetModel?: string;
@@ -287,76 +305,9 @@ export const api = {
       provider: 'editor_api' | 'worker' | 'external';
       externalConfig?: { baseUrl: string; apiKey: string; model: string };
     },
-    onEvent: (evt: {
-      type: 'progress' | 'done' | 'paused' | 'error';
-      stage?: string;
-      current?: number;
-      total?: number;
-      completed?: number;
-      keptCount?: number;
-      reused?:number; extracted?:number; apiCalls?:number;
-      skippedLowQuality?: number;
-      skippedFailed?: number;
-      mixedReplayCount?: number;
-      resumedFrom?: number;
-      completedCount?: number;
-      totalTarget?: number;
-      synthStats?: {
-        synthMode: string;
-        totalProcessed: number;
-        maxTokens?: number;
-        reused?:number; extracted?:number; apiCalls?:number; unmatched?:number; invalid?:number; needsRepair?:number;
-        failures?:Array<{index:number;reason:string}>;
-        splitCount?: number;
-        overBudget?: number;
-        skippedReplay?: number;
-        budgetErrors?: Array<{index:number;reason:string}>;
-        keptNovelSamples: number;
-        skippedLowQuality: number;
-        skippedFailed: number;
-        mixedReplayCount: number;
-        totalSaved: number;
-      } | null;
-      dataset?: DatasetItem;
-      error?: string;
-    }) => void,
-    signal?: AbortSignal
-  ) => {
-    const res = await fetch(`/api/datasets/${datasetId}/synthesize-sft`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
-    });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson?.error || `反向提炼请求失败 (HTTP ${res.status})`);
-    }
-    if (!res.body) throw new Error('响应流为空');
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        try {
-          const obj = JSON.parse(line.slice(5).trim());
-          onEvent(obj);
-          if (obj.type === 'error') throw new Error(obj.error || '反向提炼失败');
-        } catch (err) {
-          if (err instanceof SyntaxError) continue;
-          throw err;
-        }
-      }
-    }
-  },
+  ) => request<{accepted:number;queue:SftQueueSnapshot}>('/api/datasets/synth-queue',{
+    method:'POST',body:JSON.stringify({items,params}),
+  }),
 
   // Team Training Runs
   runs: () => request<{ runs: TrainingRun[]; queuePaused: boolean }>('/api/runs'),

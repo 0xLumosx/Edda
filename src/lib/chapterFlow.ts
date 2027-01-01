@@ -543,6 +543,7 @@ export async function runChapter(job: ChapterJob) {
       }
     }
 
+    check();
     writtenParts += chunks.length;
     const issues = [...new Set(review.issues)];
     const record = `第 ${idx + 1} 幕　${review.state}`;
@@ -566,6 +567,9 @@ export async function runChapter(job: ChapterJob) {
   if (actual < range.min || actual > range.max) warnings.push(`新增 ${actual} 字，目标范围为 ${range.min}～${range.max} 字`);
   const final = inspectProse(prompt, continuing ? text.slice(job.existing.trimEnd().length) : text, job.existing);
   warnings.push(...final.alerts, ...final.missing.map(v => '未直接匹配要求中的量值 ' + v + '，请检查换算或遗漏'));
-  if (warnings.length) trace.push('【待复核】\n' + [...new Set(warnings)].join('\n'));
+  if (warnings.length) {
+    if (start) trace.push('【续写范围】前文 ' + start + ' 字，新增 ' + actual + ' 字');
+    trace.push('【待复核】\n' + [...new Set(warnings)].join('\n'));
+  }
   return {text, trace: trace.join('\n\n'), warnings, stopped: '', sceneReports};
 }

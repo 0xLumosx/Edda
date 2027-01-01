@@ -24,6 +24,69 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 WORKER_USER_AGENT = "EddaWorker/2.2"
 
+_bridge = None
+
+
+def configure_bridge(cache_root: Path, name: str, ws_url: str):
+    """Opt in one worker and one origin. Only reverse SSH on loopback is supported."""
+    global _bridge
+    _bridge = None
+    path = cache_root / "worker-bridge.json"
+    if not path.is_file():
+        return None
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        port = cfg["port"]
+        parsed = urllib.parse.urlsplit(ws_url)
+        if (cfg["node"] != name or cfg["server"] != ws_url or parsed.scheme != "wss"
+                or parsed.path != "/ws/worker" or parsed.query or parsed.fragment
+                or not isinstance(port, int) or not 1024 <= port <= 65535):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    _bridge = ("https://" + parsed.netloc, "http://127.0.0.1:" + str(port))
+    # WebSocket clients can inherit a cluster-wide HTTP proxy.
+    bypass = os.getenv("no_proxy") or os.getenv("NO_PROXY", "")
+    if "127.0.0.1" not in bypass.split(","):
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = (bypass + ",127.0.0.1").strip(",")
+    return f"ws://127.0.0.1:{port}/ws/worker"
+
+
+class _BridgeSession:
+    """Route only worker files over the tunnel. Retain normal chunk/retry semantics."""
+    def __init__(self, public, direct, bridge):
+        self.public = public
+        self.direct = direct
+        self.direct.trust_env = False
+        self.origin, self.local = bridge
+        self.unavailable = threading.Event()
+
+    def _request(self, method, url, **kwargs):
+        if not self.unavailable.is_set() and url.startswith((
+            self.origin + "/api/worker/datasets/", self.origin + "/api/worker/loras/"
+        )):
+            try:
+                return self.direct.request(method, self.local + url[len(self.origin):],
+                                           allow_redirects=False, **kwargs)
+            except OSError:
+                self.unavailable.set()
+                print("[Storage] SSH link unavailable; switching to HTTPS.", flush=True)
+                # Lost upload acknowledgements must pass through send_chunk's
+                # status check before replaying the final POST.
+                if method == "POST":
+                    raise
+        return self.public.request(method, url, allow_redirects=False, **kwargs)
+
+    def get(self, url, **kwargs):
+        return self._request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self._request("POST", url, **kwargs)
+
+    def close(self):
+        self.direct.close()
+        self.public.close()
+
 
 def _create_http_session(pool_size: int = 16):
     """Creates a requests.Session with HTTP Keep-Alive connection pooling when requests is available."""
@@ -36,6 +99,11 @@ def _create_http_session(pool_size: int = 16):
         sess.mount("http://", adapter)
         sess.mount("https://", adapter)
         sess.headers.update({"User-Agent": WORKER_USER_AGENT})
+        if _bridge:
+            direct = requests.Session()
+            direct.mount("http://", HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size, max_retries=0))
+            direct.headers.update({"User-Agent": WORKER_USER_AGENT})
+            return _BridgeSession(sess, direct, _bridge)
         return sess
     except Exception:
         return None

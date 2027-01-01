@@ -67,17 +67,62 @@ export function validateReview(excerpts,raw) {
   return obj.results;
 }
 
+// Check saved decisions against this revision before subtracting them from
+// pending work. Equal counts alone cannot distinguish offset drift or repeats.
+export function reviewedIds(rows,edits,results) {
+  const byId=new Map(edits.map(e=>[e.id,e]));
+  const done=new Set();
+  const fail=()=>{throw Error('复核断点与校对候选不一致，已暂停。原文和已保存的结论均已保留。');};
+  if(byId.size!==edits.length)fail();
+  for(const e of edits) {
+    const text=rows[e.index]?.text;
+    if(!text || !Number.isSafeInteger(e.offset) || e.offset<0 || !e.before ||
+        text.slice(e.offset,e.offset+e.before.length)!==e.before)fail();
+  }
+  for(const r of results) {
+    const e=byId.get(r?.id);
+    if(!e || done.has(r.id) || ['index','offset','before','after'].some(k=>r[k]!==e[k]) ||
+        !['correct','keep','uncertain'].includes(r.decision) || typeof r.reason!=='string' || !r.reason.trim())fail();
+    done.add(r.id);
+  }
+  return done;
+}
+
 export async function reviewBatch(cfg,excerpts,signal,observed) {
   const raw=await requestReviewJson(cfg,system,{excerpts},signal,observed);
   return validateReview(excerpts,raw);
 }
 
+// Record only known labels. Network errors and JSON parse messages may contain
+// URLs, headers or response text, so never log their message or stack.
+function reviewFailure(payload,start,phase,status,err) {
+  const task=['plot_alignment','scene_boundaries'].includes(payload?.task)?payload.task:
+    Array.isArray(payload?.excerpts)?'proofreading':'review';
+  const code=err?.cause?.code??err?.code;
+  const known=['ECONNRESET','ECONNREFUSED','EPIPE','EAI_AGAIN','ENOTFOUND','ETIMEDOUT','ENETUNREACH',
+    'EHOSTUNREACH','ENETDOWN','ECONNABORTED','ERR_TLS_CERT_ALTNAME_INVALID','CERT_HAS_EXPIRED',
+    'UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET'];
+  console.warn('[Edda Review]',JSON.stringify({at:new Date().toISOString(),task,phase,
+    elapsedMs:Date.now()-start,status:Number.isInteger(status)?status:undefined,
+    code:known.includes(code)?code:undefined}));
+}
+
 // All review stages pin the configured HTTPS endpoint and model. A transport
 // failure is recoverable, never a verdict or permission to switch providers.
 export async function requestReviewJson(cfg,instruction,payload,signal,observed) {
+  signal.throwIfAborted();
+  if(cfg.waitForNode) {
+    await cfg.waitForNode(signal);
+    signal.throwIfAborted();
+  }
+  // Also guard the instant of dispatch if the timer was delayed by local work.
+  if(cfg.reviewUntil && Date.now()>=cfg.reviewUntil) throw Error('已进入 DeepSeek 暂停时段');
+  if(cfg.cutsOnly && (payload?.task!=='scene_boundaries' || !Array.isArray(payload.sentences)))
+    throw Error('当前仅允许 DeepSeek 场景切分');
   const channel=reviewChannel(cfg);
   if (!channel) throw Error('请在节点与权限启用配置了 DeepSeek 模型的 HTTPS 编辑脑。复核不会切换到其他模型。');
   const timeout=AbortSignal.timeout(90000);
+  const start=Date.now();
   let response,data;
   try {
     response=await fetch(cfg.baseUrl.replace(/\/+$/,'')+'/chat/completions',{
@@ -88,14 +133,33 @@ export async function requestReviewJson(cfg,instruction,payload,signal,observed)
           {role:'user',content:typeof payload==='string'?payload:JSON.stringify(payload)}]}),
     });
     if (response.ok) data=await response.json();
-  } catch {
-    throw Error(timeout.aborted?'DeepSeek 复核超时，请稍后重试':'DeepSeek 复核中断或未返回有效 JSON，已保留完成批次');
+  } catch (err) {
+    signal.throwIfAborted();
+    const phase=timeout.aborted?'timeout':!response?'request':err instanceof SyntaxError?'json':'body';
+    reviewFailure(payload,start,phase,response?.status,err);
+    const reason={timeout:'超时',request:'请求未收到响应头',json:'响应无法解析为 JSON',body:'读取响应时中断'};
+    throw Object.assign(Error('DeepSeek 复核'+reason[phase]+'，已保留完成批次'),
+      {code:'REVIEW_TRANSPORT'});
   }
-  if (!response.ok) throw Error('DeepSeek 复核未完成（HTTP '+response.status+'），请稍后重试');
+  if (!response.ok) {
+    reviewFailure(payload,start,'http',response.status);
+    const error=Error('DeepSeek 复核未完成（HTTP '+response.status+'），请稍后重试');
+    if ([408,429,500,502,503,504].includes(response.status)) {
+      const wait=response.headers?.get('retry-after');
+      const ms=wait && (/^\d+$/.test(wait)?Number(wait)*1000:Date.parse(wait)-Date.now());
+      // A long or unrecognised provider hold must not be shortened.
+      if(!wait || (Number.isFinite(ms) && ms<=900000)) {
+        error.code='REVIEW_TRANSPORT';
+        error.retryAfter=Math.max(0,ms||0);
+      }
+    }
+    throw error;
+  }
   if (data?.model !== channel.model && !(channel.canonical && data?.model===channel.canonical)) throw Error('复核响应未确认所选 DeepSeek 模型，已暂停。请检查编辑脑模型名。');
   const answer=data?.choices?.[0];
+  if (answer?.finish_reason==='length') throw Object.assign(Error('DeepSeek 复核结果超出生成上限'),{code:'REVIEW_LENGTH'});
   if (!answer || answer.finish_reason!=='stop') throw Error('DeepSeek 复核结果不完整，请重试');
   if (typeof answer.message?.content!=='string') throw Error('DeepSeek 未返回复核内容，已暂停');
-  observed?.(data.model);
+  observed?.(data.model,data.usage);
   return answer.message.content;
 }

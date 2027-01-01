@@ -555,10 +555,11 @@ export function splitDraftForStyleRewrite(draftText: string, targetChunkChars = 
   return chunks;
 }
 
-/**
- * Matches server/memory.mjs Scheme A (`style_rewrite`) SFT training prompt 100% verbatim
- * so the fine-tuned Qwen3-14B LoRA experiences zero train-inference distribution shift.
- */
+// Shared by local SFT rebuilds, fixed probes and live writing.
+export function priorFromUser(user: string) {
+  return user.match(/^【(?:上一段已定稿末尾|前文衔接末尾)[^】]*】\s*([\s\S]*?)\n\s*【叙事人称】/u)?.[1]?.trim() || '';
+}
+
 export function buildStyleRewriteMessages(opts: {
   plainDraft: string;
   prevStyledTail?: string;
@@ -590,6 +591,15 @@ export function buildStyleRewriteMessages(opts: {
     { role: 'system', content: sysContent + goal },
     { role: 'user', content: userParts.join('\n\n') },
   ];
+}
+
+// Only shorten optional history. Keep the same instructions and full answer at every budget.
+export function trainingVariants(opts: Parameters<typeof buildStyleRewriteMessages>[0], answer: string): ChatMsg[][] {
+  const tail = (opts.prevStyledTail || '').trim().slice(-160);
+  return [...new Set([tail, tail.slice(-80), ''])].map(prevStyledTail => [
+    ...buildStyleRewriteMessages({ ...opts, prevStyledTail }),
+    { role: 'assistant', content: answer },
+  ]);
 }
 
 // First pass of a single writing segment. Probes use this exact request before any retries.

@@ -1,17 +1,30 @@
+import {gpuStep} from '../lib/bookReview';
+import {bookTracks,type BatchTracks} from '../lib/bookTracks';
+import type {SftQueueSnapshot} from '../types';
+import {BookProgress} from './BookProgress';
 import {useEffect,useRef,useState} from 'react';
-import {X} from '@phosphor-icons/react';
+import {ArrowRight,Trash,X} from '@phosphor-icons/react';
 import {api} from '../lib/api';
 import type {BookJob,BookOptions} from '../lib/bookReview';
 
 const label = {
+  queued:'等待提炼',
   scanning:'本地校对中',ready:'待确认参数',reviewing:'DeepSeek 复核中',reviewed:'已复核，待提炼',
   planning:'DeepSeek 判断场景边界',extracting:'提炼剧情并核对原文',paused:'已暂停',failed:'待重试',done:'已入库',excluded:'未入库',
 };
-const active=(j:BookJob)=>['scanning','reviewing','planning','extracting'].includes(j.status);
+const active=(j:BookJob)=>['scanning','queued','reviewing','planning','extracting'].includes(j.status);
+const stateLabel=(j:BookJob)=>j.status==='queued' ? (j.ahead?'排队第 '+j.ahead+' 位':'即将开始') :
+  active(j) && j.progress.draftWindow?'GPU 预提炼':label[j.status];
 const defaults:BookOptions={targetModel:'Qwen/Qwen3-14B',cutoffLen:1800,minQualityScore:3,
   mixGeneralReplay:false,styleHint:'',bookTheme:'',provider:'worker'};
 
-function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:BookJob)=>void}) {
+function BatchInfo({data}:{data:{plotEngine?:string;peakBatch?:number;retries?:number}}) {
+  if (!data.plotEngine) return null;
+  return <small>{data.plotEngine==='vllm'?'vLLM · 峰值并发':'Transformers · 最大批次'} {data.peakBatch} 段 · 重提 {data.retries||0} 次</small>;
+}
+
+function BookDrawer({job,close,update,batch,position,stale}:{job:BookJob;close:()=>void;update:(job:BookJob)=>void;
+    batch?:BatchTracks;position?:number;stale:boolean}) {
   const [params,setParams]=useState(job.params||defaults);
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
@@ -28,7 +41,7 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
   };
   const [lines,setLines]=useState<string[]>([]);
   const [starts,setStarts]=useState<{line:number;heading:boolean;name:string}[]>([]);
-  const adjust=async(save:boolean)=>{
+  const adjust=async(save:boolean,suggested=false)=>{
     setBusy(true);setError('');
     try{
       if(save) {
@@ -37,7 +50,7 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
       } else {
         const {lines}=await api.bookParagraphs(job.id);
         setLines(lines);
-        setStarts((job.bounds||[]).map(({line,heading,name})=>({line,heading,name})));
+        setStarts(((suggested?job.workCheck?.starts:job.bounds)||[]).map(({line,heading,name})=>({line,heading,name})));
         setEditing(true);
       }
     } catch(e){setError((e as Error).message);}
@@ -50,11 +63,18 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
   const blocked=!job.channel;
   const link='/api/book-jobs/'+job.id;
   const {progress,summary,synthStats}=job;
-  const act=async(action:'stop'|'review'|'run')=>{
+  const reviewNeeded=!!job.boundaryScope?.count && !job.workCheck;
+  const conflict=!!job.workCheck?.conflict && !job.workCheck.confirmed;
+  const act=async(action:'stop'|'review'|'run'|'check')=>{
     setBusy(true);setError('');
     try {
+      if(action==='check'){
+        update(await api.reviewBookBoundaries(job.id,{boundaryHash:job.boundaryHash,consent:true,channelVersion:job.channel?.version}));
+        return;
+      }
       update(action==='stop'?await api.stopBook(job.id):await api.confirmBook(job.id,{
-        ...params,boundaryHash:job.boundaryHash,reviewOnly:action==='review',consent:!retryScan,sceneConsent:action==='run' && !retryScan,channelVersion:job.channel?.version,
+        ...params,boundaryHash:job.boundaryHash,workConsent:reviewNeeded && !retryScan,keepBounds:conflict,
+        reviewOnly:action==='review',consent:!retryScan,sceneConsent:action==='run' && !retryScan,channelVersion:job.channel?.version,
       }));
     } catch(e) {setError((e as Error).message);}
     finally {setBusy(false);}
@@ -68,7 +88,7 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
       </div>
       <div className="proof-stack">
         <div className="proof-entry">
-          <strong>{job.name} · {label[job.status]}</strong>
+          <strong>{job.name} · {batch && position!==undefined?batch.label(position):stateLabel(job)}</strong>
           <div className="book-links">
             <a className="link-btn" download href={link+'/original'}>下载原始 TXT</a>
             {job.hasArchive && <a className="link-btn" download="校订原文.jsonl" href={link+'/retained'}>下载校订原文（含留出作品）</a>}
@@ -76,12 +96,24 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
           </div>
           {job.chars!==undefined && <span>清洗后 {job.chars.toLocaleString()} 字 · {job.chunks} 块 · {job.device?'MacBERT 已扫描':'等待本地扫描完成'}</span>}
           {job.device && <div>初筛 {job.candidates} 处 · 已复核 {job.reviewed} 处 · 未复核 {pending} 处</div>}
-          {running && <div role="status">
+          {batch && <><span>本批处理进度 · 按原排位入库</span><BookProgress batch={batch} stale={stale}/></>}
+          {!batch && job.status==='queued' && <div role="status">前面还有 {job.ahead||0} 项，轮到后自动开始。可以关闭网页。</div>}
+          {!batch && running && job.status!=='queued' && progress.draftWindow && <div role="status">
+            {progress.draftWindow.waiting?'可处理的片段已用完，等待复核':gpuStep(progress.draftWindow)+'《'+(progress.draftWindow.bookName||job.name)+'》 · '+progress.draftWindow.current+' / '+progress.draftWindow.total}
+            <small>{progress.draftWindow.recovering?'DeepSeek 暂时不可用。':''}未复核初稿暂存，按原书顺序处理。</small>
+          </div>}
+          {!batch && running && job.status!=='queued' && !progress.draftWindow && <div role="status">
             <progress value={progress.total?progress.current:undefined} max={progress.total||1}/>
             {progress.total>0 && <small>{progress.current} / {progress.total}　</small>}
+            {(job.status==='extracting'||job.status==='planning') && progress.kept!==undefined && <div>
+              <small>按原文顺序统计，已通过 {progress.kept} 条。新提炼 {progress.extracted} 次，含重试。</small>
+              <div><BatchInfo data={progress}/></div>
+            </div>}
             <small>可以关闭窗口，任务会在后台继续。</small>
           </div>}
         </div>
+        {!!job.reusedReviews && <small>调整边界后复用了 {job.reusedReviews} 处校对结论。</small>}
+        {job.sceneStats && <small>本次复用 {job.sceneStats.cached} 次标注或核对结果 · 格式重试 {job.sceneStats.formatRetries} 次 · 拆分 {job.sceneStats.splitBatches} 批</small>}
         {job.error && <div role="alert">{job.error}</div>}
         {error && <div role="alert">{error}</div>}
         {job.bounds && job.device && <section className="proof-entry" aria-label="作品边界">
@@ -102,8 +134,24 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
               {b.duplicate && <span role="alert">正文与另一作品重复，请核对边界或上传去重副本。</span>}
             </details>)}
           </div>}
-          {canRun && !job.summary && !job.reviewed && !editing &&
-            <button type="button" className="btn" disabled={busy} onClick={()=>adjust(false)}>调整篇名、拆分或合并</button>}
+          {job.workCheck && <div className="work-candidates">
+            <strong>DeepSeek 边界建议 · {job.workCheck.starts.length} 部</strong>
+            {!job.workCheck.decisions.length && <small>没有需要复核的边界，未外发正文。</small>}
+            {job.workCheck.decisions.map(d=><div key={d.line}>第 {d.line} 段 · {{split:'拆分',merge:'合并',uncertain:'存疑'}[d.decision]}　{d.reason}</div>)}
+            {conflict && <div role="alert">建议与当前边界不同或仍有存疑，尚未修改。请核对建议，或选择沿用当前边界。</div>}
+          </div>}
+          {!running && job.status!=='done' && !editing && <>
+            {!job.workCheck && (reviewNeeded || !job.boundaryScope) && <>
+              <small>边界复核会给 DeepSeek 发送章节顺序提示、候选起始段前 90 字和前后各最多 180 字，按调用计费。{reviewNeeded &&
+                '共 '+job.boundaryScope!.count+' 处，约 '+job.boundaryScope!.chars+' 字。确认外发时会先复核，有分歧时暂停。'}</small>
+              <button type="button" className="btn" disabled={busy||blocked} onClick={()=>act('check')}>仅外发复核作品边界</button>
+            </>}
+            <div className="book-links">
+              {conflict && <button type="button" className="btn btn--primary" disabled={busy} onClick={()=>adjust(false,true)}>核对建议并调整</button>}
+              <button type="button" className="btn" disabled={busy} onClick={()=>adjust(false)}>调整篇名、拆分或合并</button>
+            </div>
+            <small>应用后会在本地复扫。能对应到相同原文和上下文的校对、标注与剧情会继续使用。</small>
+          </>}
           {editing && <>
             <small>按清洗后非空段落编号，范围 1 至 {lines.length}。在起始段号下方核对该行原文。仅勾选标题时跳过该行。</small>
             <div className="work-candidates">
@@ -146,6 +194,7 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
             <a className="link-btn" href={api.datasetDownloadUrl(job.sftId)} download>下载 SFT · {job.sftCount} 条</a>
           </div>
           <span>共处理 {synthStats.totalProcessed} 段，正文通过 {synthStats.keptNovelSamples} 条，通用回放 {synthStats.mixedReplayCount} 条。</span>
+          <BatchInfo data={synthStats}/>
           {synthStats.positions && <span>开场 {synthStats.positions.opening||0} · 幕中 {synthStats.positions.middle||0} · 收尾 {synthStats.positions.ending||0} · 独立段 {synthStats.positions.single||0}</span>}
           {job.sceneVersion && <small>复用剧情 {synthStats.reused} 条，重切 {synthStats.splitCount||0} 次，未采用的切点 {synthStats.refusedCuts||0} 个。原文位置、切分及跳过原因见校对记录。</small>}
           <small>低分 {synthStats.skippedLowQuality} 条，失败 {synthStats.skippedFailed} 条，其中超长 {synthStats.overBudget} 条。最长 {synthStats.maxTokens} tokens。</small>
@@ -217,19 +266,19 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
             <span>生成数据集时，会把校订后可用于训练和验证的正文、同一作品的相邻语境和对应剧情分批发给 DeepSeek，判断换场、收尾与剧情是否对齐。测试作品不参与这两步。</span>
             {!!job.sceneEstimate && <small>按当前边界估计，场景切分约 {job.sceneEstimate.batches} 批，含相邻语境约 {job.sceneEstimate.chars.toLocaleString()} 字。逐条核对时还会发送正文和剧情，重切或纠错会增加调用。校对后以实际保留的文字为准。</small>}
             <span>{params.provider==='worker'
-              ? '剧情初稿由团队节点提炼，切分与对齐仍会外发。'
+              ? '剧情初稿由团队节点提炼，兼容节点可批量处理。切分与对齐仍会外发。'
               : '待提炼正文将连同主题和文风按段发给 DeepSeek。'}按原文生成改写训练样本，自动质检并按预算切分。</span>
             {blocked ? <span role="alert">请管理员配置并启用 DeepSeek 编辑脑，随后重新打开任务。</span>
               : <strong>{job.channel?.host} · {job.channel?.model}{job.channel?.canonical && '（官方接口也可能返回 '+job.channel.canonical+'）'}。调用按服务商价格计费，超时重试可能重复计费。</strong>}
           </div>
         </>}
         <div className="book-links">
-          {running && <button className="btn" disabled={busy} onClick={()=>act('stop')}>暂停处理</button>}
+          {running && <button className="btn" disabled={busy} onClick={()=>act('stop')}>{job.status==='queued'?'取消排队':'暂停处理'}</button>}
           {canRun && !editing && <>
             <button className="btn btn--primary" disabled={busy || (!retryScan && blocked)} onClick={()=>act('run')}>
-              {retryScan?'重试本地校对':'确认外发并生成 CPT 和 SFT'}
+              {retryScan?'重试本地校对':conflict?'沿用当前边界，确认外发并生成 CPT 和 SFT':'确认外发并生成 CPT 和 SFT'}
             </button>
-            {!retryScan && pending>0 && <button className="btn" disabled={busy||blocked} onClick={()=>act('review')}>仅确认外发复核</button>}
+            {!retryScan && pending>0 && <button className="btn" disabled={busy||blocked} onClick={()=>act('review')}>{conflict?'沿用当前边界，仅外发复核':'仅确认外发复核'}</button>}
           </>}
         </div>
       </div>
@@ -237,14 +286,40 @@ function BookDrawer({job,close,update}:{job:BookJob;close:()=>void;update:(job:B
   </>;
 }
 
-export function BookPanel({open,refresh}:{open?:{id:string};refresh:()=>void}) {
+export function BookPanel({open,refresh,showToast,queue,stale}:{open?:{id:string};refresh:()=>void;showToast:(message:string)=>void;queue:SftQueueSnapshot;stale:boolean}) {
+  const queueVersion=queue.parked?.revision;
+  const tracks=bookTracks(queue);
+  const positions=new Map(queue.items.filter(row=>row.kind==='book').map(row=>[row.id,row.position]));
   const [jobs,setJobs]=useState<BookJob[]>([]);
   const [selected,setSelected]=useState('');
+  const position=positions.get(selected);
   const [error,setError]=useState('');
   const [revision,setRevision]=useState(0);
+  const [deleting,setDeleting]=useState('');
   const latest=useRef(refresh);
   latest.current=refresh;
   const job=jobs.find(j=>j.id===selected);
+  function openJob(id:string) {
+    setSelected(id);
+    setRevision(n=>n+1);
+  }
+  async function removeJob(item:BookJob) {
+    if(deleting || (active(item) && item.status!=='queued'))return;
+    if(!window.confirm(`从我的整本处理任务中删除「${item.name}」？\n\n已入库的 CPT、SFT 和另存版本都保留。原始 TXT、校对记录和已提炼的剧情也会保留。\n\n用同一账号、同一编码重新上传相同的 TXT 可恢复任务。`))return;
+    setDeleting(item.id);
+    try {
+      await api.deleteBookJob(item.id);
+      setJobs(prev=>prev.filter(row=>row.id!==item.id));
+      setSelected(prev=>prev===item.id?'':prev);
+      showToast('已删除任务「'+item.name+'」，已入库的数据集保留。');
+      latest.current();
+    } catch(e) {
+      showToast((e as Error).message||'删除任务失败，请重试。');
+    } finally {
+      setDeleting('');
+      setRevision(n=>n+1);
+    }
+  }
   useEffect(()=>{if(open)setSelected(open.id);},[open]);
   useEffect(()=>{
     let closed=false;
@@ -262,18 +337,31 @@ export function BookPanel({open,refresh}:{open?:{id:string};refresh:()=>void}) {
     };
     void load();
     return ()=>{closed=true;window.clearTimeout(timer);};
-  },[open,revision]);
+  },[open,revision,queueVersion]);
   return <>
     {error && <button className="btn" onClick={()=>setRevision(n=>n+1)}>重新读取任务 · {error}</button>}
     {!!jobs.length && <section className="book-jobs" aria-label="我的整本处理任务">
       <h3 className="field-label">我的整本处理任务</h3>
-      {jobs.map(j=><button className="book-row" key={j.id} onClick={()=>{setSelected(j.id);setRevision(n=>n+1);}}>
-        <span>{j.name}</span><span>{label[j.status]}</span>
-      </button>)}
+      {jobs.map(j=><div className="book-row" key={j.id} role="group" aria-label={j.name}>
+        <button type="button" className="book-row-heading" onClick={()=>openJob(j.id)} disabled={deleting===j.id}>
+          <span>{j.name}</span><span>{tracks && positions.has(j.id)?tracks.label(positions.get(j.id)!):stateLabel(j)}</span>
+        </button>
+        <div className="book-row-actions">
+          <button type="button" className="btn" onClick={()=>openJob(j.id)} disabled={deleting===j.id}>
+            继续处理 <ArrowRight size={14} aria-hidden="true"/>
+          </button>
+          <button type="button" className="btn btn--ghost ds-danger-btn" onClick={()=>void removeJob(j)}
+            disabled={!!deleting||(active(j)&&j.status!=='queued')} title={j.status==='queued'?'取消排队并删除任务':active(j)?'请先在任务详情中暂停处理':undefined}>
+            <Trash size={14} aria-hidden="true"/>{deleting===j.id?'删除中…':'删除任务'}
+          </button>
+        </div>
+        {active(j) && j.status!=='queued' && <small>如需删除，请先点「继续处理」并暂停任务。</small>}
+      </div>)}
     </section>}
-    {job && <BookDrawer key={job.id} job={job} close={()=>setSelected('')} update={next=>{
+    {job && <BookDrawer key={job.id} job={job} position={position} batch={position===undefined?undefined:tracks}
+      stale={stale} close={()=>setSelected('')} update={next=>{
       setJobs(prev=>prev.map(j=>j.id===next.id?next:j));setRevision(n=>n+1);
-      if(next.status==='done') latest.current();
+      latest.current();
     }}/>}
   </>;
 }
